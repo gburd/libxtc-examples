@@ -161,6 +161,7 @@ test_wal_seg
 test_ef
 test_run
 test_keydir
+test_rowlog
 test_manifest
 test_onloop_io
 test_durable_order
