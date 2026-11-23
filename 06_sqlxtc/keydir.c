@@ -416,7 +416,8 @@ kd_tbl_of(struct kd_delta *d, uint32_t tid, int make)
 }
 
 int
-kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
+kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
+    uint32_t *replaced)
 {
 	struct kd_delta *d;
 	struct kd_tbl *t;
@@ -424,6 +425,8 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
 	void *old = NULL;
 	int rc;
 
+	if (replaced != NULL)
+		*replaced = 0;
 	if (frame == 0)
 		return XTC_E_INVAL;
 	if ((key = xtc_malloc(sizeof *key)) == NULL)
@@ -439,6 +442,8 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
 		 * value: that is how a fresh insert is told apart. */
 		rc = xtc_cskip_insert(t->rows, &key->rid,
 		    (void *)(uintptr_t)frame, &old);
+		if (rc == XTC_OK && replaced != NULL)
+			*replaced = (uint32_t)(uintptr_t)old;
 		if (rc == XTC_OK && old == NULL) {
 			xtc_atomic_fetch_add_u64(&d->rows, 1, xtc_mo_relaxed);
 			kd_lock(&d->mk);
@@ -572,6 +577,23 @@ kd_delta_next(keydir_t *kd, int frozen, uint32_t *tid, int64_t *rid,
 		*tid = want;
 		from = INT64_MIN;
 	}
+}
+
+int
+kd_delta_max(keydir_t *kd, int frozen, uint32_t tid, int64_t *rid)
+{
+	struct kd_delta *d = xtc_atomic_load_ptr(frozen ? &kd->frozen :
+	    &kd->active, xtc_mo_acquire);
+	struct kd_tbl *t;
+	void *k;
+
+	/* The rows are in descending order, so the map's minimum is the
+	 * largest rowid. */
+	if (d == NULL || (t = kd_tbl_of(d, tid, 0)) == NULL ||
+	    xtc_cskip_min(t->rows, &k, NULL) != XTC_OK)
+		return 0;
+	*rid = *(const int64_t *)k;
+	return 1;
 }
 
 void

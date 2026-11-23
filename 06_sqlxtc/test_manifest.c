@@ -195,12 +195,12 @@ t_flush_reopen(void)
 	/* Two flushes of 1000 rows over three tables; the second updates
 	 * half of the first's rows. */
 	for (i = 0; i < 1000; i++)
-		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 10000 + i) ==
+		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 10000 + i, NULL) ==
 		    XTC_OK);
 	CK(mf_flush(m, row_of, NULL, pre_boundary, kd) == XTC_OK);
 	CK(mf_nruns(m) == 1 && mf_boundary(m) == g_bnd * 1000u);
 	for (i = 0; i < 1000; i += 2)
-		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 20000 + i) ==
+		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 20000 + i, NULL) ==
 		    XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(mf_nruns(m) == 2 && exists("MANIFEST"));
@@ -228,13 +228,13 @@ t_flush_reopen(void)
 		    (i & 1u) ? 10000 + i : 20000 + i);
 	CK(bad == 0);
 	/* The next run id continues past both runs. */
-	CK(kd_delta_put(kd, 9, 1, 5) == XTC_OK);
+	CK(kd_delta_put(kd, 9, 1, 5, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(exists("rl-3.run") && mf_nruns(m) == 3);
 	/* Ids 65535 past live runs 1..3 share their buffer-manager file
 	 * numbers: the flush skips 65536..65538 and writes 65539. */
 	m->next = 1u + 65535u;
-	CK(kd_delta_put(kd, 9, 2, 6) == XTC_OK);
+	CK(kd_delta_put(kd, 9, 2, 6, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(mf_nruns(m) == 4 && !exists("rl-65536.run") &&
 	    !exists("rl-65538.run") && exists("rl-65539.run"));
@@ -406,7 +406,7 @@ t_retry(void)
 	n0 = mf_nruns(m);
 	b0 = mf_boundary(m);
 	for (i = 0; i < 200; i++)
-		CK(kd_delta_put(kd, 4, (int64_t)i, 30000 + i) == XTC_OK);
+		CK(kd_delta_put(kd, 4, (int64_t)i, 30000 + i, NULL) == XTC_OK);
 	g_fail_row = 50;
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	CK(mf_nruns(m) == n0 && mf_boundary(m) == b0 && kd_has_frozen(kd));
@@ -455,13 +455,13 @@ t_renamed(void)
 		return;
 	n0 = mf_nruns(m);
 	for (i = 0; i < 100; i++)
-		CK(kd_delta_put(kd, 5, (int64_t)i, 50000 + i) == XTC_OK);
+		CK(kd_delta_put(kd, 5, (int64_t)i, 50000 + i, NULL) == XTC_OK);
 	g_fail_dirsync = 1;
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	snprintf(name, sizeof name, "rl-%" PRIu64 ".run",
 	    m->runs[m->n - 1u].meta.runid);
 	CK(mf_nruns(m) == n0 + 1 && exists(name) && !kd_has_frozen(kd));
-	CK(kd_delta_put(kd, 5, 1000, 1) == XTC_OK);
+	CK(kd_delta_put(kd, 5, 1000, 1, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	mf_close(m);
 	kd_destroy(kd);
@@ -536,7 +536,7 @@ live_after_flush(manifest_t *m, keydir_t *kd, uint32_t round)
 	uint32_t i;
 
 	for (i = 0; i < 2000; i++)
-		CK(kd_delta_put(kd, 7, (int64_t)i, 40000 + round) == XTC_OK);
+		CK(kd_delta_put(kd, 7, (int64_t)i, 40000 + round, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	xtc_alloc_audit_stats(&n, NULL);
 	return n;
@@ -587,7 +587,7 @@ committer(void *arg)
 	for (i = 0; i < 3u * CC_ROWS; i++) {
 		k = (i * 7919u) % CC_ROWS;
 		f = 1u + id * 1000000u + i;
-		if (kd_delta_put(g_kd, 100 + id, (int64_t)k, f) == XTC_OK)
+		if (kd_delta_put(g_kd, 100 + id, (int64_t)k, f, NULL) == XTC_OK)
 			g_newest[id][k] = f;
 		if (i % 64u == 0)
 			(void)xtc_proc_sleep(500000);

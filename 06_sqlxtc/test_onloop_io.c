@@ -249,7 +249,7 @@ worker(void *arg)
 			CK(wal_commit_wa(g_wal, "commit", 6, &lsn, &wa) ==
 			    XTC_OK);
 			CK(kd_delta_put(kd, 1, (int64_t)(r * 100u + i),
-			    r * 100u + i + 1u) == XTC_OK);
+			    r * 100u + i + 1u, NULL) == XTC_OK);
 		}
 		CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 		wal_set_release(g_wal, mf_boundary(m));

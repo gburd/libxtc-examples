@@ -83,8 +83,11 @@ uint32_t kd_res_count(keydir_t *kd);
 
 /* ---- delta (the nursery) ---- */
 
-/* A commit adds RID -> frame to the active delta (replacing). */
-int  kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame);
+/* A commit adds RID -> frame to the active delta (replacing).  If
+ * replaced is not NULL it gets the frame the active delta held for the
+ * RID before (0 if none): that frame is in no delta any more. */
+int  kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
+         uint32_t *replaced);
 
 /* RID in the active delta, then the frozen one.  RCU read-side held. */
 int  kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
@@ -138,6 +141,13 @@ int  kd_has_frozen(keydir_t *kd);
  */
 int  kd_delta_next(keydir_t *kd, int frozen, uint32_t *tid, int64_t *rid,
          uint32_t *frame);
+
+/*
+ * The largest rowid of table tid in a delta (frozen = 1: the frozen one,
+ * 0: the active one): 1 with *rid, 0 if the delta holds no row of the
+ * table.  RCU read-side held.
+ */
+int  kd_delta_max(keydir_t *kd, int frozen, uint32_t tid, int64_t *rid);
 
 /* Drop the frozen delta once its rows are in an installed run; its
  * memory is retired through RCU. */

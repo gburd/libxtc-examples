@@ -590,7 +590,7 @@ commit(uint32_t i, keydir_t *kd)
 
 	memset(rec, 'a' + (int)(i % 26u), len);
 	CK(wal_commit_wa(g_wal, rec, len, &lsn, &wa) == XTC_OK);
-	CK(kd_delta_put(kd, 1, (int64_t)i, i + 1u) == XTC_OK);
+	CK(kd_delta_put(kd, 1, (int64_t)i, i + 1u, NULL) == XTC_OK);
 	snprintf(p, sizeof p, "%s/wal/wal-%08u.log", g_dir, WAL_WA_SEG(wa));
 	g_commits++;
 	if (!durable(p))

@@ -1,0 +1,111 @@
+/*-
+ * Copyright (c) 2026, The XTC Project -- All rights reserved.
+ * Use of this source code is governed by the ISC License.
+ *
+ * SPDX-License-Identifier: ISC
+ *
+ * examples/06_sqlxtc/rowlog.h
+ *	The row log's current-version store (STORAGE_DESIGN 3.5, 3.6, 5.4):
+ *	for every RID (tableid, rowid) the newest committed version, held
+ *	in a row frame and found through the keydir's delta (keydir.h).
+ *
+ *	A frame is a heap copy of one version: its commit_ts, its flags
+ *	(RL_F_DELETED for a tombstone) and its record bytes (the
+ *	xstore_rec_put encoding).  Frames are never changed: a commit
+ *	installs a new frame and the frame it replaced is freed.  The
+ *	newest version is the one with the highest commit_ts, so two
+ *	installs of one RID may arrive in either order (two blind
+ *	autocommit writes in flight at once) and the store keeps the newer.
+ *
+ *	Locking: installs and reads of one RID serialize on its stripe, an
+ *	xtc_amutex (a holder may park in the keydir's delta lock), held
+ *	with cancellation masked.  So a reader copies a frame that no one
+ *	can free under it, and a frame number reused for another RID is
+ *	never read: every read takes the frame through the RID's own
+ *	lookup under the RID's lock.
+ *
+ *	Phase (b) keeps every row of the delta resident: no flush to runs
+ *	yet in this file's callers, no eviction (phase e).
+ */
+
+#ifndef SQLXTC_ROWLOG_H
+#define SQLXTC_ROWLOG_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RL_F_DELETED 0x01u          /* the version is a tombstone */
+
+typedef struct rowlog rowlog_t;
+
+/* Create an empty store.  XTC_OK or XTC_E_NOMEM. */
+int  rl_create(rowlog_t **out);
+/* Free every frame.  NB: no install or read may be running. */
+void rl_destroy(rowlog_t *rl);
+
+/*
+ * Install the committed version (tid, rid) @ ts: flags (RL_F_DELETED or
+ * 0) and len record bytes.  With expect = RL_NEWER the version replaces
+ * the one held only if ts is higher; otherwise it replaces it only if
+ * the version held has commit_ts expect (0: the store holds none), so a
+ * caller that read the current version, wrote it somewhere else, and
+ * then installs, knows nothing replaced it meanwhile.  1 installed, 0
+ * not (a newer version is held, or the held one is not `expect`), or a
+ * negative XTC_E_*: XTC_E_INVAL for ts 0, XTC_E_NOMEM (the store is
+ * then broken: see rl_broken).
+ */
+#define RL_NEWER UINT64_MAX
+int  rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
+         uint8_t flags, const void *rec, uint32_t len, uint64_t expect);
+
+/* One version as a read returns it. */
+typedef struct rl_ver {
+	int64_t  rid;
+	uint64_t ts;
+	uint8_t  flags;
+	uint32_t len;                /* the record's full length */
+} rl_ver_t;
+
+/*
+ * The newest version of (tid, rid): 1 with *v filled and up to cap
+ * record bytes copied into buf (buf may be NULL with cap 0), 0 if the
+ * store holds none.  A tombstone is returned like any version.  Every
+ * read returns XTC_E_IO once the store is broken (rl_broken): it may
+ * miss a committed version, so no answer from it can be trusted.
+ */
+int  rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v,
+         void *buf, uint32_t cap);
+
+/*
+ * The version of the smallest rowid >= from in table tid: 1 with *v
+ * (v->rid is the rowid) and its record as rl_get, 0 if there is none.
+ * Each call is a fresh lookup, so a walk may park between calls and
+ * sees rows installed meanwhile.  XTC_E_IO as rl_get.
+ */
+int  rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v,
+         void *buf, uint32_t cap);
+
+/*
+ * The largest rowid <= upto in table tid that the store holds a version
+ * of (a tombstone counts): 1 with *rid, 0 if none, XTC_E_IO as rl_get.
+ * One probe for upto = INT64_MAX, else about 64 ordered probes.
+ */
+int  rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid);
+
+/* Versions held, and record bytes held (frame memory, approximately). */
+uint64_t rl_rows(const rowlog_t *rl);
+uint64_t rl_bytes(const rowlog_t *rl);
+
+/* 1 once an install ran out of memory, or rl_set_broken: the store may
+ * miss a committed version, and every read fails from then on. */
+int  rl_broken(const rowlog_t *rl);
+void rl_set_broken(rowlog_t *rl);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SQLXTC_ROWLOG_H */
