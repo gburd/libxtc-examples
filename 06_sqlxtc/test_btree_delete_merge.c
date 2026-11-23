@@ -25,6 +25,7 @@
  *	  make test_btree_delete_merge && ./test_btree_delete_merge
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,7 +84,7 @@ make_bm(char *path_out, uint32_t page_size, uint32_t n_frames)
 	bm_t *bm = NULL;
 	int fd;
 
-	t_tmpl(path_out, 64, "sqlxtc-btmerge");
+	t_tmpl(path_out, PATH_MAX, "sqlxtc-btmerge");
 	fd = mkstemp(path_out);
 	CHECK(fd >= 0, "mkstemp");
 	(void)close(fd);
@@ -155,7 +156,7 @@ alive_sparse(int i)
 static void
 test_shrink_and_reclaim(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	const uint32_t PAGE_SZ = 512;       /* tiny pages: deep tree fast */
 	const int N = 12000;                /* height 4 at 2.0's fanout */
 	bm_t *bm = make_bm(path, PAGE_SZ, 64);
@@ -242,7 +243,7 @@ alive_none(int i)
 static void
 test_collapse_to_root(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	const uint32_t PAGE_SZ = 512;
 	const int N = 2000;
 	bm_t *bm = make_bm(path, PAGE_SZ, 64);
@@ -365,7 +366,7 @@ alive_every_nth(int i)
 static void
 test_cascade_multilevel(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	const uint32_t PAGE_SZ = 512;
 	const int N = 12000;
 	bm_t *bm = make_bm(path, PAGE_SZ, 64);
@@ -431,7 +432,7 @@ test_cascade_multilevel(void)
 static void
 test_no_bloat_churn(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	const uint32_t PAGE_SZ = 512;
 	const int WINDOW = 1500;     /* live key window */
 	const int ROUNDS = 8;
@@ -622,7 +623,7 @@ test_concurrent_merge(void)
 {
 	xtc_exec_t *exec = NULL;
 	bm_opts_t bo = BM_OPTS_DEFAULT;
-	char path[64];
+	char path[PATH_MAX];
 	xtc_loop_t *l0;
 	int fd, i, missing = 0;
 	long w;
@@ -742,7 +743,7 @@ test_concurrent_merge(void)
 	bt_close(g_cm_bt);
 	bm_destroy(g_cm_bm);
 	(void)unlink(path);
-	{ char wal[80]; snprintf(wal, sizeof wal, "%s-wal", path); (void)unlink(wal); }
+	{ char wal[PATH_MAX + 8]; snprintf(wal, sizeof wal, "%s-wal", path); (void)unlink(wal); }
 }
 
 int
