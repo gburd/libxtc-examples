@@ -111,6 +111,10 @@ int  sx_storage_close(void);
  * durable).  The next sx_storage_open rebuilds the tree from the full
  * log.  Intended for crash-recovery tests. */
 void sx_storage_abandon(void);
+/* Opens that found the cleanly closed base failing a page checksum (the
+ * open reads every row page to load the row log, and the index
+ * catalog) and rebuilt it from the log instead. */
+uint64_t sx_storage_cksum_rebuilds(void);
 /* Buffer-pool statistics of the open store (zeroed when closed). */
 struct bm_stats;
 void sx_storage_bm_stats(struct bm_stats *out);

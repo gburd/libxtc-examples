@@ -289,6 +289,25 @@ rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
 	return hit;
 }
 
+int
+rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts)
+{
+	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
+	rl_frame_t *f;
+	uint32_t n;
+	int hit = 0;
+
+	rl_lock(m);
+	if ((n = rl_cur(rl, tid, rid)) != 0 && (f = rl_frame(rl, n)) != NULL &&
+	    f->ts == ts && (f->flags & RL_F_DELETED) &&
+	    kd_delta_del(rl->kd, tid, rid, &n)) {
+		rl_num_put(rl, n);
+		hit = 1;
+	}
+	rl_unlock(m);
+	return hit;
+}
+
 uint64_t
 rl_drop_table(rowlog_t *rl, uint32_t tid)
 {
@@ -397,6 +416,43 @@ rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid)
 			hi = mid - 1;
 	}
 	*rid = lo;
+	return 1;
+}
+
+/* 1 if some table with an id in [from, below) holds a version. */
+static int
+rl_any_tid(rowlog_t *rl, uint32_t from, uint32_t below)
+{
+	uint32_t t = from, n;
+	int64_t r = INT64_MIN;
+	int hit;
+
+	xtc_rcu_read_lock();
+	hit = kd_delta_next(rl->kd, 0, &t, &r, &n) && t < below;
+	xtc_rcu_read_unlock();
+	return hit;
+}
+
+int
+rl_max_tid(rowlog_t *rl, uint32_t below, uint32_t *tid)
+{
+	uint32_t lo = 0, hi, mid;
+
+	if (rl_broken(rl))
+		return XTC_E_IO;
+	if (below == 0 || !rl_any_tid(rl, 0, below))
+		return 0;
+	/* The largest t < below with a version: P(t) = "some table in
+	 * [t, below) holds one" is true up to the answer and false past it. */
+	hi = below - 1u;
+	while (lo < hi) {
+		mid = lo + (hi - lo + 1u) / 2u;
+		if (rl_any_tid(rl, mid, below))
+			lo = mid;
+		else
+			hi = mid - 1u;
+	}
+	*tid = lo;
 	return 1;
 }
 

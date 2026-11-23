@@ -16,7 +16,9 @@
  *	           counts match;
  *	  order    an install older than the version held changes nothing,
  *	           an install that expects a version installs only over it,
- *	           dropping a table forgets its rows alone, and a broken
+ *	           GC's forget takes only the tombstone it names,
+ *	           dropping a table forgets its rows alone, rl_max_tid
+ *	           finds the largest table below a bound, and a broken
  *	           store fails every read;
  *	  dense    rl_prev at every bound over a seeded subset of 64
  *	           consecutive rowids;
@@ -172,6 +174,7 @@ t_order(void)
 	uint8_t buf[8];
 	rl_ver_t v;
 	int64_t r;
+	uint32_t t;
 
 	CK(rl_create(&rl) == XTC_OK);
 	if (rl == NULL)
@@ -198,12 +201,27 @@ t_order(void)
 	CK(rl_next(rl, 3, INT64_MIN, &v, NULL, 0) == 0);
 	CK(rl_get(rl, 4, 1, &v, NULL, 0) == 1 && rl_rows(rl) == 1);
 	CK(rl_drop_table(rl, 3) == 0);
+	/* GC forgets a tombstone only while it is the current version. */
+	CK(rl_install(rl, 5, 1, 10, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_forget(rl, 5, 1, 9) == 0);
+	CK(rl_install(rl, 5, 2, 10, 0, "x", 1, RL_NEWER) == 1);
+	CK(rl_forget(rl, 5, 2, 10) == 0);              /* live: kept */
+	CK(rl_forget(rl, 5, 1, 10) == 1 && rl_get(rl, 5, 1, &v, NULL, 0) == 0);
+	CK(rl_drop_table(rl, 5) == 1);
+	/* The largest table id below a bound. */
+	CK(rl_install(rl, 0, 7, 9, 0, NULL, 0, RL_NEWER) == 1);
+	CK(rl_install(rl, 900, 7, 9, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_max_tid(rl, UINT32_MAX, &t) == 1 && t == 900);
+	CK(rl_max_tid(rl, 900, &t) == 1 && t == 4);
+	CK(rl_max_tid(rl, 4, &t) == 1 && t == 0);
+	CK(rl_max_tid(rl, 0, &t) == 0);
 	/* A broken store answers nothing. */
 	rl_set_broken(rl);
 	CK(rl_get(rl, 3, 5, &v, NULL, 0) == XTC_E_IO);
 	CK(rl_next(rl, 3, 0, &v, NULL, 0) == XTC_E_IO);
 	CK(rl_prev(rl, 3, 10, &r) == XTC_E_IO);
 	CK(rl_prev(rl, 3, INT64_MAX, &r) == XTC_E_IO);
+	CK(rl_max_tid(rl, UINT32_MAX, &t) == XTC_E_IO);
 	rl_destroy(rl);
 }
 

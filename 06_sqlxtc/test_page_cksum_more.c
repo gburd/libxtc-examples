@@ -16,6 +16,9 @@
  *	  repair      after a refused read: a write is refused too, the
  *	              close does not mark the base clean, and the next open
  *	              rebuilds from the log -- every row correct again;
+ *	The open reads every row page to load the row log, so it may find
+ *	the damage itself and rebuild from the log before any read: then
+ *	every row must read right (the damage noticed, never served).
  *	  superblock  page 0 damaged: the open rebuilds from the log;
  *	  oldformat   a store whose superblock says "XBT1" (1.59, no page
  *	              checksums) opens and serves every row (rebuilt from
@@ -182,19 +185,31 @@ teardown(void)
 	unlink(g_wal);
 }
 
-/* Reopen the damaged store, read the victim: it must be refused. */
+/* Reopen the damaged store.  The damage must be noticed, never served:
+ * the open reads every row page (it loads the row log), so it finds a
+ * damaged row page itself and rebuilds from the log, and then every row
+ * reads right; a page the open does not read is refused at the read. */
 static void
 expect_refused(const char *what)
 {
 	sx_db *h = NULL;
 	struct bm_stats bs;
+	uint64_t rb = sx_storage_cksum_rebuilds();
+	int r;
 
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	if (h == NULL)
 		return;
-	CK(read_row(h, VICTIM) == 0);
+	r = read_row(h, VICTIM);
 	sx_storage_bm_stats(&bs);
+	if (sx_storage_cksum_rebuilds() > rb) {
+		sx_close(h);
+		CK(all_rows_ok());
+		printf("  %s: the open rebuilt from the log\n", what);
+		return;
+	}
+	CK(r == 0);
 	CK(bs.cksum_failures >= 1);
 	printf("  %s: refused (%llu checksum failures)\n", what,
 	    (unsigned long long)bs.cksum_failures);
@@ -263,6 +278,7 @@ t_repair(void)
 	static unsigned char p[PS];
 	sx_db *h = NULL;
 	struct bm_stats bs;
+	uint64_t rb;
 	off_t pg;
 
 	setup("ckrepair");
@@ -272,7 +288,18 @@ t_repair(void)
 	p[PS - 100] ^= 0x40;              /* one bit, somewhere in the page */
 	CK(rw_page(pg, p, 1) == 0);
 
+	rb = sx_storage_cksum_rebuilds();
 	CK(sx_storage_open(g_path, 256) == SX_OK);
+	/* The open reads the row pages (the row log's load): it finds the
+	 * damage and rebuilds at once, so there is nothing to repair. */
+	if (sx_storage_cksum_rebuilds() > rb) {
+		CK(all_rows_ok());
+		CK(sx_storage_close() == SX_OK);
+		printf("  repair: the open found the damage and rebuilt all %d "
+		    "rows\n", ROWS);
+		teardown();
+		return;
+	}
 	CK(sx_open(":memory:", &h) == SX_OK);
 	if (h == NULL) { teardown(); return; }
 	CK(read_row(h, VICTIM) == 0);

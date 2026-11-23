@@ -14,12 +14,11 @@
  *	          byte-identical (or keep every row); 1.60-2.1.1 skipped the
  *	          failed insert, compacted the log over the short tree and
  *	          returned SX_OK.
- *	  read    a trusted reopen, then a SELECT that reads the bad page:
- *	          the read fail-stops the log as a checksum failure does
- *	          (xstore_wal_failed() == 1), the SELECT returns an error, not
- *	          a short count, and the close does not mark the base clean,
- *	          so the restart rebuilds it from the log.  2.1.1 returned a
- *	          bare XTC_E_INTERNAL and kept the base trusted.
+ *	  read    a trusted reopen that reads the bad page (it loads every
+ *	          row into the row log): the open is refused with the base
+ *	          untrusted, or comes up with every row, and the restart
+ *	          serves every row.  2.1.1, which read the page at a SELECT,
+ *	          returned a bare XTC_E_INTERNAL and kept the base trusted.
  *	  close   a trusted reopen, one more commit, a clean close whose log
  *	          compaction reads the bad page: the close fails, the log is
  *	          byte-identical, and the documented repair (drop the page
@@ -273,43 +272,35 @@ super_clean(void)
 	return (long)c;
 }
 
-/* A trusted reopen, then a read of a page that cannot be read. */
+/* A trusted reopen that cannot read a page.  The open reads every row
+ * page itself (it loads the row log from the tree), so the failed read
+ * comes there: the open must refuse the store, with the base left
+ * untrusted, and a restart with the page readable again must serve
+ * every row.  (A read that answered a query short would be the bug.) */
 static void
 t_read(void)
 {
-	sx_db *h = NULL;
-	sx_stmt *st = NULL;
 	long n = -1;
 	int rc;
 
 	setup("eioread");
 	CK(sx_storage_close() == SX_OK);
 	CK(super_clean() == 1);
-	CK(sx_storage_open(g_path, 64) == SX_OK); /* trusted: no replay */
-	CK(sx_open(":memory:", &h) == SX_OK);
-	if (h == NULL) {
+	arm(-1, EIO);
+	rc = sx_storage_open(g_path, 64);        /* trusted: no replay */
+	g_armed = 0;
+	CK(g_hits > 0);
+	if (rc == SX_OK) {
+		/* An open that came up must have rebuilt every row. */
+		CK((n = count_rows()) == ROWS);
+		printf("  read: open rc=%d (%ld failed reads), %ld of %d rows\n",
+		    rc, g_hits, n, ROWS);
 		teardown();
 		return;
 	}
-	arm(-1, EIO);
-	CK(sx_prepare(h, "SELECT count(*) FROM t", -1, &st, NULL) == SX_OK);
-	rc = st != NULL ? sx_step(st) : SX_ERROR;
-	if (rc == SX_ROW)
-		n = (long)sx_column_int64(st, 0);
-	sx_finalize(st);
-	g_armed = 0;
-	CK(g_hits > 0);
-	CK(rc != SX_ROW || n == ROWS); /* never a short answer */
-	CK(xstore_wal_failed() == 1);
-	printf("  read: SELECT rc=%d count=%ld (%ld failed reads), "
-	       "wal_failed=%d\n",
-	    rc, n, g_hits, xstore_wal_failed());
-	sx_close(h);
-	rc = sx_storage_close();
-	CK(rc != SX_OK);
 	CK(super_clean() == 0);
-	printf("  read: close rc=%d, superblock clean=%ld\n", rc,
-	    super_clean());
+	printf("  read: open rc=%d (%ld failed reads), superblock clean=%ld\n",
+	    rc, g_hits, super_clean());
 	CK(sx_storage_open(g_path, 64) == SX_OK);
 	CK((n = count_rows()) == ROWS);
 	printf("  read: restart: %ld of %d rows\n", n, ROWS);

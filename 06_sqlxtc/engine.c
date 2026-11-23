@@ -508,6 +508,16 @@ static int g_storage_adaptive = 0;
 #define SX_SUP_TAIL_OK   4   /* 1: the three words above are a tail */
 #define SX_SUP_IDX_GARB  5   /* stale index entries left (xstore_index_close) */
 
+/* Opens that found a trusted base failing a page checksum and rebuilt
+ * it from the log (sx_storage_cksum_rebuilds). */
+static uint64_t g_cksum_rebuilds;
+
+uint64_t
+sx_storage_cksum_rebuilds(void)
+{
+	return g_cksum_rebuilds;
+}
+
 /* The log's last LSN once the open finished: the log is then a compacted
  * dump of the base (the last clean close's, or the open's own after a
  * recovery), so a close that finds no frame appended since can keep it. */
@@ -686,10 +696,12 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	rc = xstore_index_open(g_xbt, trusted ? idxtag : 0, idxgarb, !trusted,
 	    i);
 	/* A trusted base that failed a page checksum while the open read it
-	 * (the index catalog load): drop it and rebuild from the log now,
+	 * (the row log's load, the index catalog load): drop it and rebuild
+	 * from the log now,
 	 * rather than run fail-stopped until the next restart.  The log is
 	 * complete (sx_cksum_cb kept it from being compacted). */
 	if (trusted && bm_cksum_failures(g_xbm, NULL) > 0) {
+		g_cksum_rebuilds++;
 		sx_storage_abandon();
 		/* Not a loop: this open made the clean flag durably 0 above,
 		 * so the next one takes the rebuild path. */

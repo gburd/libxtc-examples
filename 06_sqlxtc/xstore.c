@@ -1435,35 +1435,83 @@ xstore_read_errors(void)
 	return xtc_atomic_load_u64(&g_rd_errors, xtc_mo_relaxed);
 }
 
-/* Open a cursor over catalog `cat` (from its first key) for a walk of
- * its entries; one read of the row-read fault hook.  XTC_OK or the
- * error, counted. */
+static rowlog_t *xs_rl(bt_t *bt, int *err);
+
+/*
+ * A walk over catalog `cat`'s rows (table or index catalog), in rowid
+ * order, one current version per row, from the row log.  xs_cat_next
+ * hands out each row as the version-key form the callers decode: k is
+ * the row's version key (enc_vkey) and vv its stored value (flag byte,
+ * then the record), both valid until the next call.
+ */
+typedef struct xs_catw {
+	rowlog_t *rl;
+	uint32_t  cat;
+	int64_t   next;                 /* the next rowid to look past */
+	int       done;
+	uint8_t   key[XS_VKLEN];
+	uint8_t   val[1 + XS_VMAX];
+} xs_catw_t;
+
+/* Start a walk over catalog `cat`; one read of the row-read fault hook.
+ * XTC_OK or the error, counted. */
 static int
-xs_cat_open(bt_t *bt, uint32_t cat, bt_cursor_t **cur)
+xs_cat_open(bt_t *bt, uint32_t cat, xs_catw_t **out)
 {
-	uint8_t startk[XS_VKLEN];
-	int rc;
-	enc_vkey(cat, INT64_MIN, ~(uint64_t)0, startk);
-	rc = bt_cursor_open(bt, startk, XS_VKLEN, cur);
-	if (rc == XTC_OK && xs_row_fault()) {
-		bt_cursor_close(*cur);
-		*cur = NULL;
-		rc = XTC_E_IO;
+	xs_catw_t *w;
+	int rc = XTC_E_IO;
+
+	*out = NULL;
+	if ((w = malloc(sizeof *w)) == NULL)
+		return XTC_E_NOMEM;
+	if ((w->rl = xs_rl(bt, &rc)) == NULL || xs_row_fault()) {
+		free(w);
+		return xs_rd_count(rc);
 	}
-	return xs_rd_count(rc);
+	w->cat = cat;
+	w->next = INT64_MIN;
+	w->done = 0;
+	*out = w;
+	return XTC_OK;
 }
 
-/* The next entry of a catalog walk: XTC_OK, XTC_E_NOTFOUND at the end of
- * the tree, or a read's error, counted.  One read of the row-read fault
- * hook per entry, so a test can fail a walk between entries. */
+/* The next row of a catalog walk: XTC_OK, XTC_E_NOTFOUND past the
+ * catalog's last row, or a read's error, counted.  One read of the
+ * row-read fault hook per row, so a test can fail a walk between rows. */
 static int
-xs_cat_next(bt_cursor_t *cur, const void **k, uint16_t *klen,
+xs_cat_next(xs_catw_t *w, const void **k, uint16_t *klen,
     const void **vv, uint16_t *vl)
 {
-	int rc = bt_cursor_next(cur, k, klen, vv, vl);
-	if (rc == XTC_OK && xs_row_fault())
+	rl_ver_t v;
+	int rc;
+
+	if (w->done)
+		return XTC_E_NOTFOUND;
+	rc = rl_next(w->rl, w->cat, w->next, &v, w->val + 1, XS_VMAX);
+	if (rc == 1 && xs_row_fault())
 		rc = XTC_E_IO;
-	return xs_rd_count(rc);
+	if (rc <= 0) {
+		w->done = 1;
+		return rc == 0 ? XTC_E_NOTFOUND : xs_rd_count(rc);
+	}
+	if (v.rid == INT64_MAX)
+		w->done = 1;
+	else
+		w->next = v.rid + 1;
+	enc_vkey(w->cat, v.rid, v.ts, w->key);
+	w->val[0] = (uint8_t)(v.flags & RL_F_DELETED ? XS_F_DELETED : 0);
+	*k = w->key;
+	*klen = XS_VKLEN;
+	*vv = w->val;
+	*vl = (uint16_t)(1 + (v.len > XS_VMAX ? XS_VMAX : v.len));
+	return XTC_OK;
+}
+
+/* End a catalog walk. */
+static void
+xs_cat_close(xs_catw_t *w)
+{
+	free(w);
 }
 
 /* Look up `name` in the persisted catalog (table-id 0): the newest
@@ -1474,7 +1522,7 @@ xs_cat_next(bt_cursor_t *cur, const void **k, uint16_t *klen,
 static uint32_t
 xs_cat_lookup(bt_t *bt, const char *name, int *err)
 {
-	bt_cursor_t *cur = NULL;
+	xs_catw_t *cur = NULL;
 	size_t want = strlen(name);
 	int64_t last_rowid = 0; int have_last = 0, rc;
 	uint32_t found = 0;
@@ -1517,7 +1565,7 @@ xs_cat_lookup(bt_t *bt, const char *name, int *err)
 			}
 		}
 	}
-	bt_cursor_close(cur);
+	xs_cat_close(cur);
 	return found;
 }
 
@@ -4141,7 +4189,7 @@ xs_affinity_of(const char *ty)
 static int
 xs_cat_value(bt_t *bt, const char *name, uint8_t *out, int cap)
 {
-	bt_cursor_t *cur = NULL;
+	xs_catw_t *cur = NULL;
 	size_t want = strlen(name);
 	int64_t last_rowid = 0; int have_last = 0, got = 0, rc;
 
@@ -4173,7 +4221,7 @@ xs_cat_value(bt_t *bt, const char *name, uint8_t *out, int cap)
 			break;
 		}
 	}
-	bt_cursor_close(cur);
+	xs_cat_close(cur);
 	return got;
 }
 
@@ -5545,6 +5593,20 @@ xstore_gc_set_batch(int n)
 	g_gc_batch = (n >= 1 && n <= XS_GC_BATCH) ? n : XS_GC_BATCH;
 }
 
+/* GC removed the tombstones dead[tomb[0..n)] (each a row's newest
+ * version, below the horizon) from the tree: forget them in the row log
+ * too, each only while it is still the row's current version. */
+static void
+xs_rl_forget_tombs(bt_t *bt, uint8_t dead[][XS_VKLEN], const int *tomb, int n)
+{
+	rowlog_t *rl = bt_user(bt);
+	int i;
+
+	for (i = 0; rl != NULL && i < n; i++)
+		(void)rl_forget(rl, dec_tableid(dead[tomb[i]]),
+		    dec_rowid(dead[tomb[i]]), dec_ts(dead[tomb[i]]));
+}
+
 /* Forget the rows of every table in `d` in bt's row log, adding the
  * versions freed to *reclaimed: no snapshot reaches a dropped table's
  * current versions once GC drops it, and its id is never reused. */
@@ -5577,7 +5639,8 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 	for (;;) {
 		bt_cursor_t *cur = NULL;
 		uint8_t dead[XS_GC_BATCH][XS_VKLEN];
-		int ndead = 0, i;
+		int tomb[XS_GC_BATCH];      /* dead[] entries that are tombstones */
+		int ndead = 0, ntomb = 0, i;
 		const uint8_t *start = have_resume ? resume : NULL;
 
 #if XTC_DST_BUG(XTC_DST_BUG_GCBATCH)
@@ -5654,8 +5717,10 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 					 * handed out again. */
 					if (deleted && first_in_group &&
 					    !(is_cat && rid > 0 && (uint32_t)rid >
-					    mark[tid == XS_IDXCAT_TABLEID]))
+					    mark[tid == XS_IDXCAT_TABLEID])) {
 						memcpy(dead[ndead++], k, XS_VKLEN);
+						tomb[ntomb++] = ndead - 1;
+					}
 				}
 				/* else ts > horizon: keep (newer than horizon). */
 			} else {
@@ -5669,9 +5734,9 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 		}
 		if (cur != NULL)
 			bt_cursor_close(cur);
-		for (i = 0; i < ndead; i++) {
+		for (i = 0; i < ndead; i++)
 			if (bt_delete(bt, dead[i], XS_VKLEN) == XTC_OK) reclaimed++;
-		}
+		xs_rl_forget_tombs(bt, dead, tomb, ntomb);
 		if (ndead < g_gc_batch)
 			break;     /* scanned to the end, or stopped on a read */
 	}
@@ -5697,6 +5762,7 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 	uint8_t startk[XS_VKLEN];
 	uint8_t dead[16][XS_VKLEN];
 	int ndead = 0, i, survivor_found = 0, first = 1, reclaimed = 0;
+	int tomb = 0, zero = 0;       /* dead[0] is the row's tombstone */
 
 	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);    /* newest version first */
 	/* A read error stops the prune (counted): versions leak, no more. */
@@ -5719,7 +5785,10 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 		if (!survivor_found) {
 			if (ts <= horizon) {
 				survivor_found = 1;
-				if (deleted && first) memcpy(dead[ndead++], k, XS_VKLEN);
+				if (deleted && first) {
+					memcpy(dead[ndead++], k, XS_VKLEN);
+					tomb = 1;
+				}
 #if XTC_DST_BUG(XTC_DST_BUG_PRUNEHZN)
 				/* planted: prune the horizon's own version, not
 				 * only the ones below it */
@@ -5735,6 +5804,8 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 	bt_cursor_close(cur);
 	for (i = 0; i < ndead; i++)
 		if (bt_delete(bt, dead[i], XS_VKLEN) == XTC_OK) reclaimed++;
+	if (tomb)
+		xs_rl_forget_tombs(bt, dead, &zero, 1);
 	return reclaimed;
 }
 
@@ -7807,9 +7878,9 @@ xs_drop_gap(const char *site)
 }
 
 /*
- * The largest table id that still has a row version in the tree, or 0.
- * Version keys of the user tables sort below the index namespace
- * (XS_IDX_LEAD), so this is the key just below it: one descent.  It
+ * The largest user table id that still has a row, a tombstone included,
+ * or 0: the row log's largest table id below the reserved ones (STEAL
+ * staging and the index catalog sort above every user table).  It
  * covers a store from before the high-water row, where GC already
  * removed a dropped table's tombstone and left its rows.  XTC_OK with
  * *out, or a read's XTC_E_* code.
@@ -7817,17 +7888,19 @@ xs_drop_gap(const char *site)
 static int
 xs_data_max_id(bt_t *bt, uint32_t *out)
 {
-	uint8_t hi[1] = { XS_IDX_LEAD }, k[XS_VKLEN + 8];
-	uint16_t klen = 0;
-	int rc;
+	rowlog_t *rl;
+	uint32_t t = 0;
+	int rc = XTC_E_IO;
 	*out = 0;
-	rc = bt_seek_lt(bt, hi, 1, k, (uint16_t)sizeof k, &klen, NULL, 0, NULL);
-	if (rc == XTC_OK && xs_row_fault())
+	if ((rl = xs_rl(bt, &rc)) == NULL)
+		return xs_rd_count(rc);
+	rc = rl_max_tid(rl, XS_IDXCAT_TABLEID, &t);
+	if (rc >= 0 && xs_row_fault())
 		rc = XTC_E_IO;
-	if (rc != XTC_OK)
-		return rc == XTC_E_NOTFOUND ? XTC_OK : xs_rd_count(rc);
-	if (klen == XS_VKLEN)
-		*out = dec_tableid(k);
+	if (rc < 0)
+		return xs_rd_count(rc);
+	if (rc == 1)
+		*out = t;
 	return XTC_OK;
 }
 
@@ -7842,7 +7915,7 @@ xs_data_max_id(bt_t *bt, uint32_t *out)
 static int
 xs_cat_high(bt_t *bt, uint32_t cat, uint32_t *out)
 {
-	bt_cursor_t *cur = NULL;
+	xs_catw_t *cur = NULL;
 	uint32_t maxid = 0, hw = 0, data = 0;
 	int seen0 = 0, rc;
 
@@ -7868,7 +7941,7 @@ xs_cat_high(bt_t *bt, uint32_t cat, uint32_t *out)
 		if (rid > 0 && (uint32_t)rid > maxid)
 			maxid = (uint32_t)rid;
 	}
-	bt_cursor_close(cur);
+	xs_cat_close(cur);
 	if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
 		return rc;
 	if (cat == XS_CAT_TABLEID && (rc = xs_data_max_id(bt, &data)) != XTC_OK)
@@ -8028,7 +8101,7 @@ xs_idxcat_tail(char *vbuf, size_t cap, size_t off, const struct xs_idx_rt *rt)
 static int
 xs_idxcat_load(bt_t *bt)
 {
-	bt_cursor_t *cur = NULL;
+	xs_catw_t *cur = NULL;
 	int64_t last_rid = 0; int have_last = 0;
 	struct { uint32_t id; char v[1100]; int vl; } *rows = NULL;
 	int nrows = 0, i, rc;
@@ -8057,7 +8130,7 @@ xs_idxcat_load(bt_t *bt)
 		rows[nrows].vl = vl - 1;
 		nrows++;
 	}
-	bt_cursor_close(cur);
+	xs_cat_close(cur);
 	if (rc != XTC_OK && rc != XTC_E_NOTFOUND) {
 		/* A definition not loaded would not be maintained or
 		 * enforced: the caller must not run on a part of the list. */

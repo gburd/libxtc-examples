@@ -62,6 +62,13 @@ int  rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
          uint8_t flags, const void *rec, uint32_t len, uint64_t expect);
 
 /*
+ * Forget the RID if its current version is a tombstone with commit_ts
+ * ts (GC dropped it: no snapshot can tell it from no row).  1 if
+ * forgotten, 0 if the RID holds another version (a newer commit).
+ */
+int  rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts);
+
+/*
  * Forget every version of table tid (its rows were dropped and its id is
  * never handed out again).  Returns the versions freed.
  */
@@ -100,6 +107,13 @@ int  rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v,
  * One probe for upto = INT64_MAX, else about 64 ordered probes.
  */
 int  rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid);
+
+/*
+ * The largest table id below `below` with a version in the store (a
+ * tombstone counts): 1 with *tid, 0 if none, XTC_E_IO as rl_get.  About
+ * 32 ordered probes.
+ */
+int  rl_max_tid(rowlog_t *rl, uint32_t below, uint32_t *tid);
 
 /* Versions held, and record bytes held (frame memory, approximately). */
 uint64_t rl_rows(const rowlog_t *rl);
