@@ -191,6 +191,10 @@ rl_destroy(rowlog_t *rl)
 
 	if (rl == NULL)
 		return;
+	/* Delta nodes a delete retired are freed at an RCU grace period,
+	 * and libxtc frees at the second synchronize after the retire. */
+	xtc_rcu_synchronize();
+	xtc_rcu_synchronize();
 	for (i = 0; i < rl->nchunks; i++) {
 		for (j = 0; j < RL_CHUNK; j++)
 			xtc_free(rl->dir[i][j]);
