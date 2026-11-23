@@ -89,6 +89,11 @@ uint32_t kd_res_count(keydir_t *kd);
 int  kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
          uint32_t *replaced);
 
+/* Remove RID from the active delta (a frozen one is the flush's and is
+ * never changed).  1 with *frame the frame it mapped to, 0 if the
+ * active delta does not hold it. */
+int  kd_delta_del(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
+
 /* RID in the active delta, then the frozen one.  RCU read-side held. */
 int  kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
 

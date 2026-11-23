@@ -2916,28 +2916,21 @@ typedef struct xstore_cursor {
 	int          eof;
 	int64_t      lo, hi;         /* range scan bounds (rowid), if has_* */
 	int          has_lo, has_hi;
-	int          have_last;      /* last_key/last_rowid are valid */
-	uint8_t      last_key[XS_VKLEN]; /* resume point (key last consumed) */
-	int64_t      last_rowid;     /* rowid already resolved (scan dedup) */
+	int          have_last;      /* last_rowid is valid */
+	int64_t      last_rowid;     /* the last rowid the walk resolved */
 	int64_t      rowid;          /* current visible row */
 	uint8_t      val[XS_VMAX];
 	uint16_t     vlen;
-	bt_cursor_t *btc;            /* persistent scan cursor, parked between calls */
-	uint64_t     visited;        /* version keys examined (metric, flushed at close) */
+	uint8_t      stage[1 + XS_VMAX]; /* xs_cur_step's value (flag byte first) */
+	uint64_t     visited;        /* rows examined (metric, flushed at close) */
 	int          err;            /* XTC_E_* that ended the walk, or 0 */
 } xstore_cursor_t;
 
 /*
- * The cursor holds NO btree page latch between calls.  SQLite runs an
- * UPDATE/DELETE by keeping its read cursor open and calling xUpdate
- * between xNext calls; if the cursor held a shared content latch, the
- * xUpdate's bt_insert (exclusive latch on the same page) would
- * self-deadlock on the one thread.  So each xFilter/xNext opens a
- * short-lived btree cursor, copies the row out, and closes it --
- * releasing the latch before control returns to the VDBE.  Resuming by
- * key costs an O(log n) re-descent per row; a latch-releasing,
- * position-revalidating btree cursor would restore O(1) amortized
- * (see bench/sqlxtc/PERF_IDEAS.md).
+ * The cursor holds nothing between calls: each step is a fresh lookup
+ * of the next row in the row log (xs_cur_step), so a write between two
+ * steps (SQLite runs an UPDATE by calling xUpdate between xNext calls)
+ * cannot deadlock against the scan.
  */
 
 #if defined(SQLXTC_VTAB)
@@ -3140,11 +3133,6 @@ xs_open(xsql_vtab *pv, xsql_vtab_cursor **ppc)
 static int
 xs_close(xsql_vtab_cursor *pc)
 {
-	xstore_cursor_t *c = (xstore_cursor_t *)pc;
-	if (c->btc != NULL) {           /* release any parked scan cursor */
-		bt_cursor_close(c->btc);
-		c->btc = NULL;
-	}
 	xsql_free(pc);          /* no latch/cursor held between calls */
 	return SX_OK;
 }
@@ -3185,112 +3173,94 @@ xstore_scan_read_fail_at(int n)
 	return xtc_atomic_exchange_i32(&g_scan_failat, n, xtc_mo_relaxed);
 }
 
-/* Position the scan's B-tree cursor for the next step: open it (one
- * descent to the table's first key, or the lo bound) or resume it past
- * the last key consumed.  0, or -1 at the end (c->eof set); a cursor
- * that could not be opened or resumed also leaves its error in c->err. */
-static int
-xs_cur_resume(xstore_cursor_t *c)
-{
-	int rc;
+static int xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap,
+    uint8_t *buf, int cap, int *err);
 
-	if (c->btc == NULL) {
-		uint8_t startbuf[XS_VKLEN];
-		const uint8_t *start;
-		if (c->have_last) {
-			start = c->last_key;
-		} else {
-			/* Seek to this table's lowest key (or the lo bound): a
-			 * single B-tree holds many tables, so a scan must start
-			 * at our table-id and stop when it changes. */
-			enc_vkey(c->tableid, c->has_lo ? c->lo : INT64_MIN,
-			    ~(uint64_t)0, startbuf);
-			start = startbuf;
-		}
-		rc = bt_cursor_open(c->bt, start, XS_VKLEN, &c->btc);
-	} else {
-		rc = bt_cursor_resume(c->btc);
-	}
-	if (rc == XTC_OK && xs_scan_fault())
-		rc = XTC_E_IO;
-	if (rc != XTC_OK) {
-		c->err = rc;
-		c->eof = 1;
-		return -1;
-	}
-	return 0;
-}
-
-/* One step of the visibility walk on a positioned cursor (latch held):
- * 1 with the next visible row -- its rowid and stored value (flag byte
- * first; valid until the next cursor call) -- or 0 at the end (c->eof
- * set).  A cursor read error also ends the walk, with c->err set: the
- * rows not read are unknown, not absent.  Visible = the newest
- * non-tombstone version of each rowid with commit_ts <= snap
- * (PostgreSQL HeapTupleSatisfiesMVCC). */
+/*
+ * One step of the scan's visibility walk: 1 with the next visible row
+ * past the last one resolved -- its rowid and stored value (flag byte
+ * first, in c->val's staging) -- or 0 at the end (c->eof set).  The
+ * walk follows the row log's current versions in rowid order; a row
+ * whose current version is newer than the snapshot takes its visible
+ * version from the tree (xs_point_get).  A read error ends the walk
+ * with c->err set: the rows not read are unknown, not absent.  Each
+ * step is a fresh lookup, so a scan holds nothing between steps and a
+ * write between two of them cannot deadlock against it.  Visible = the
+ * newest non-tombstone version of each rowid with commit_ts <= snap
+ * (PostgreSQL HeapTupleSatisfiesMVCC).
+ */
 static int
 xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
     uint16_t *vlen)
 {
-	/* The last row resolved is the range's upper bound: done, without
-	 * walking that row's older versions (a hot row updated N times since
-	 * the last GC has N of them; a rowid point read paid all N). */
-	if (c->have_last && c->has_hi && c->last_rowid >= c->hi) {
+	uint8_t *vb = c->stage;
+	rowlog_t *rl;
+	rl_ver_t v;
+	int64_t from;
+	int rc, n;
+
+	/* The last row resolved is the range's upper bound: done. */
+	if (c->have_last && (c->last_rowid == INT64_MAX ||
+	    (c->has_hi && c->last_rowid >= c->hi))) {
 		c->eof = 1;
 		return 0;
 	}
+	if ((rl = xs_rl(c->bt, &c->err)) == NULL) {
+		c->eof = 1;
+		return 0;
+	}
+	from = c->have_last ? c->last_rowid + 1 :
+	    c->has_lo ? c->lo : INT64_MIN;
 	for (;;) {
-		const void *k = NULL, *vv = NULL;
-		uint16_t klen = 0, vl = 0;
-		const uint8_t *kb, *vb;
-		int64_t rid;
-		uint64_t ts;
-		int rc;
-
-		rc = bt_cursor_next(c->btc, &k, &klen, &vv, &vl);
-		if (rc == XTC_OK && xs_scan_fault())
+		rc = rl_next(rl, c->tableid, from, &v, vb + 1, XS_VMAX);
+		/* The hook counts every read, the one that finds the end too
+		 * (a read error there would be taken for the table's end). */
+		if (rc >= 0 && xs_scan_fault())
 			rc = XTC_E_IO;
-		if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
+		if (rc < 0)
 			c->err = rc;
-		if (rc != XTC_OK || klen != XS_VKLEN) {
+		if (rc <= 0 || (c->has_hi && v.rid > c->hi)) {
 			c->eof = 1;
 			return 0;
 		}
 		c->visited++;
-		kb = (const uint8_t *)k; vb = (const uint8_t *)vv;
-		if (dec_tableid(kb) != c->tableid) {
-			c->eof = 1;             /* ran past our table into the next */
-			return 0;
-		}
-		rid = dec_rowid(kb);
-		ts = dec_ts(kb);
-		if (c->has_hi && rid > c->hi) {
-			c->eof = 1;             /* past the upper bound: range exhausted */
-			return 0;
-		}
-		if (c->have_last && rid == c->last_rowid)
-			continue;              /* the resume key, or an older version */
-		if (ts > c->snap)
-			continue;              /* created after the snapshot */
-		c->last_rowid = rid;
+		c->last_rowid = v.rid;
 		c->have_last = 1;
-		memcpy(c->last_key, kb, XS_VKLEN);
-		if (vl >= 1 && (vb[0] & XS_F_DELETED))
-			continue;              /* deleted at the snapshot */
-		*rid_out = rid;
+		if (v.ts <= c->snap) {
+			vb[0] = (uint8_t)(v.flags & RL_F_DELETED ? XS_F_DELETED : 0);
+			n = v.len > XS_VMAX ? XS_VMAX : (int)v.len;
+		} else {
+			/* Newer than the snapshot: the tree's older version.
+			 * An error ends the walk with c->err set, which every
+			 * caller reports (xs_scan_end). */
+			n = xs_point_get(c->bt, c->tableid, /* RDERR_OK: c->err */
+			    v.rid, c->snap, vb, (int)sizeof c->stage, &c->err);
+			if (c->err != 0) {
+				c->eof = 1;
+				return 0;
+			}
+			if (n == 0)
+				vb[0] = XS_F_DELETED;  /* none visible at snap */
+			else
+				n = n < 0 ? 0 : n;
+		}
+		if (vb[0] & XS_F_DELETED) {
+			if (v.rid == INT64_MAX) {
+				c->eof = 1;
+				return 0;
+			}
+			from = v.rid + 1;
+			continue;              /* deleted (or absent) at the snapshot */
+		}
+		*rid_out = v.rid;
 		*val = vb;
-		*vlen = vl;
+		*vlen = (uint16_t)(1 + n);
 		c->eof = 0;
 		return 1;
 	}
 }
 
-/* Advance a scan to the next visible row (into c->rowid / c->val).  The
- * scan cursor is persistent: opened once with a full descent, then
- * resumed in O(1) past the last key consumed.  The leaf latch is held
- * only for the duration of this call -- the cursor is PARKED (latch
- * released) before control returns to the caller, so an interleaved
- * write cannot self-deadlock against a held content latch. */
+/* Advance a scan to the next visible row (into c->rowid / c->val). */
 static void
 xs_advance(xstore_cursor_t *c)
 {
@@ -3298,17 +3268,10 @@ xs_advance(xstore_cursor_t *c)
 	const uint8_t *vb;
 	uint16_t vl;
 
-	if (c->have_last && c->has_hi && c->last_rowid >= c->hi) {
-		c->eof = 1;
-		return;
-	}
-	/* Both set c->err and c->eof on a read error; every caller of
-	 * xs_advance tests c->err. */
-	if (xs_cur_resume(c) != 0)   /* RDERR_OK: c->err */
-		return;
+	/* A read error sets c->err and c->eof; every caller of xs_advance
+	 * tests c->err. */
 	if (xs_cur_step(c, &rid, &vb, &vl))   /* RDERR_OK: c->err */
 		xs_stash(c, rid, vb, vl);
-	bt_cursor_park(c->btc);            /* release the latch before returning */
 }
 
 /* ---- storage-native scan (public; see xstore.h) ------------------ *
@@ -3395,7 +3358,6 @@ xs_scan_new(bt_t *bt, const char *table, uint64_t snap, int64_t lo,
 	s->c.hi = hi; s->c.has_hi = has_hi ? 1 : 0;
 	s->c.have_last = 0;
 	s->c.eof = 0;
-	s->c.btc = NULL;
 	return s;
 }
 
@@ -3430,9 +3392,9 @@ xstore_max_live_rowid(struct xsql *db, const char *table, uint64_t snap,
 {
 	bt_t *bt = xstore_bt_of(db);
 	xstore_ctx_t *cx = xstore_ctx_of(db);
-	uint8_t bound[XS_VKLEN], k[XS_VKLEN + 8];
+	rowlog_t *rl;
 	uint32_t tid;
-	int64_t bmax = 0, rid;
+	int64_t bmax = 0, rid = 0, upto;
 	int have_b = 0, guard, i, rc, err = 0;
 
 	if (bt == NULL || table == NULL)
@@ -3462,31 +3424,27 @@ xstore_max_live_rowid(struct xsql *db, const char *table, uint64_t snap,
 		}
 	}
 	if (snap == 0) snap = xs_visible();
-	/* Exclusive upper bound: just above the bound rowid (any version). */
-	/* Exclusive bound: the smallest key of rowid hi + 1 (its newest
-	 * version sorts first), or the first key of the next table. */
-	if (has_hi && hi < INT64_MAX)
-		enc_vkey(tid, hi + 1, ~(uint64_t)0, bound);
-	else if (tid < UINT32_MAX)
-		enc_vkey(tid + 1, INT64_MIN, ~(uint64_t)0, bound);
-	else
-		return 0;
+	if ((rl = xs_rl(bt, &err)) == NULL) {
+		(void)xs_rd_count(err);
+		xs_rd_err_tid(cx, tid, err);
+		return -1;
+	}
+	/* Walk down from the bound through the row log's rowids: the first
+	 * one live at snap (or buffered and live) is the answer. */
+	upto = has_hi ? hi : INT64_MAX;
 	for (guard = 0; guard < (1 << 20); guard++) {
-		uint16_t klen = 0;
 		uint8_t val[1 + XS_VMAX];
 		const xs_wrec_t *w;
 		int live;
-		rc = bt_seek_lt(bt, bound, XS_VKLEN, k, sizeof k, &klen, NULL, 0,
-		    NULL);
-		if (rc == XTC_OK && xs_row_fault())
+		rc = rl_prev(rl, tid, upto, &rid);
+		if (rc >= 0 && xs_row_fault())
 			rc = XTC_E_IO;
-		if (rc != XTC_OK && rc != XTC_E_NOTFOUND) {
+		if (rc < 0) {
 			err = rc;
 			break;
 		}
-		if (rc != XTC_OK || klen != XS_VKLEN || dec_tableid(k) != tid)
+		if (rc == 0)
 			break;                       /* no lower rowid in this table */
-		rid = dec_rowid(k);
 		if (have_b && bmax >= rid) {     /* a buffered row is the answer */
 			*out = bmax;
 			return 1;
@@ -3507,7 +3465,9 @@ xstore_max_live_rowid(struct xsql *db, const char *table, uint64_t snap,
 			*out = rid;
 			return 1;
 		}
-		enc_vkey(tid, rid, ~(uint64_t)0, bound);   /* below every version */
+		if (rid == INT64_MIN)
+			break;
+		upto = rid - 1;
 	}
 	if (err != 0) {
 		(void)xs_rd_count(err);
@@ -3629,9 +3589,9 @@ xs_scan_emit_buffered(xstore_scan_t *s, int64_t rid, int64_t *rowid,
 	return 1;
 }
 
-/* Refill the read-ahead batch from one cursor resume: up to ra_want
- * visible rows.  Returns the row count (0 at the end of the scan), or
- * -1 when the batch cannot be allocated. */
+/* Refill the read-ahead batch: up to ra_want visible rows.  Returns
+ * the row count (0 at the end of the scan, or on a read error, which is
+ * in c->err), or -1 when the batch cannot be allocated. */
 static int
 xs_scan_fill(xstore_scan_t *s)
 {
@@ -3650,8 +3610,6 @@ xs_scan_fill(xstore_scan_t *s)
 		return -1;
 	/* A read error is in c->err; 0 ends the scan in xs_scan_end, which
 	 * reports it. */
-	if (xs_cur_resume(c) != 0)   /* RDERR_OK: c->err */
-		return 0;
 	while (s->ra_n < s->ra_want && used <= XS_RA_BYTES &&
 	    xs_cur_step(c, &rid, &vb, &vl)) {   /* RDERR_OK: c->err */
 		n = vl > 1 ? (uint16_t)(vl - 1) : 0;
@@ -3663,7 +3621,6 @@ xs_scan_fill(xstore_scan_t *s)
 		used += n;
 		s->ra_n++;
 	}
-	bt_cursor_park(c->btc);            /* release the latch before returning */
 	if (s->ra_want < XS_RA_MAX) s->ra_want *= 2;
 	return s->ra_n;
 }
@@ -3844,7 +3801,6 @@ xstore_scan_close(xstore_scan_t *s)
 	if (s->c.visited)
 		xtc_atomic_fetch_add_u64(&g_rows_visited, s->c.visited,
 		    xtc_mo_relaxed);
-	if (s->c.btc != NULL) bt_cursor_close(s->c.btc);
 	free(s->ryw_ins);
 	free(s->ra);
 	free(s);
@@ -4357,40 +4313,29 @@ xs_table_schema_parse(bt_t *bt, const char *name, xstore_col_t *cols, int cap)
 int
 xstore_max_rowid(bt_t *bt, uint32_t tableid, int64_t *out)
 {
-	/* The largest rowid in the table sorts last within the table's key
-	 * range (keys are (tableid, rowid ^ signbit, ~ts), big-endian, so
-	 * rowids sort numerically).  Tombstoned versions count too, so a
-	 * reused rowid never collides with a deleted one's slot.  Empty
-	 * table (or only negative rowids) -> 0, so the first auto-rowid is 1
-	 * -- exactly the max(0, ...) the forward scan computed. */
-	/* O(log n): the largest key below [tableid][0xFF x 17] is the
-	 * table's last key -- its largest rowid (any version, tombstones
-	 * included, as before).  1.56 walked every version of the table with
-	 * a forward cursor, so every native INSERT cost O(table): 4 ms on an
-	 * empty table, 16.5 ms at 400k rows (review156 P1). */
-	uint8_t hi[XS_VKLEN + 1], k[XS_VKLEN + 8];
-	uint16_t klen = 0;
-	int i, rc;
+	/* The table's largest rowid with any version, a tombstone included,
+	 * so a reused rowid never collides with a deleted one's slot: one
+	 * probe of the row log's delta (rl_prev).  Empty table (or only
+	 * negative rowids) -> 0, so the first auto-rowid is 1. */
+	rowlog_t *rl;
+	int64_t r = 0;
+	int rc = XTC_E_IO;
 
 	*out = 0;
 	if (bt == NULL) return XTC_OK;
-	for (i = 3; i >= 0; i--) hi[3 - i] = (uint8_t)(tableid >> (8 * i));
-	memset(hi + 4, 0xFF, sizeof hi - 4);
-	rc = bt_seek_lt(bt, hi, (uint16_t)sizeof hi, k, (uint16_t)sizeof k,
-	    &klen, NULL, 0, NULL);
-	if (rc == XTC_OK && xs_row_fault())
-		rc = XTC_E_IO;
-	/* A descent that failed is not an empty table: the caller would
-	 * hand out rowid 1 over a committed row. */
-	if (rc == XTC_E_NOTFOUND)
-		return XTC_OK;               /* nothing below: empty */
-	if (rc != XTC_OK && XTC_DST_BUG(XTC_DST_BUG_MAXROWID))
-		return XTC_OK;  /* planted 85: a failed descent is an empty table */
-	if (rc != XTC_OK)
+	if ((rl = xs_rl(bt, &rc)) == NULL)
 		return xs_rd_count(rc);
-	if (klen != XS_VKLEN || dec_tableid(k) != tableid)
-		return XTC_OK;               /* empty table */
-	*out = dec_rowid(k) > 0 ? dec_rowid(k) : 0;
+	rc = rl_prev(rl, tableid, INT64_MAX, &r);
+	if (rc >= 0 && xs_row_fault())
+		rc = XTC_E_IO;
+	/* A read that failed is not an empty table: the caller would hand
+	 * out rowid 1 over a committed row. */
+	if (rc < 0 && XTC_DST_BUG(XTC_DST_BUG_MAXROWID))
+		return XTC_OK;  /* planted 85: a failed read is an empty table */
+	if (rc < 0)
+		return xs_rd_count(rc);
+	if (rc == 1 && r > 0)
+		*out = r;
 	return XTC_OK;
 }
 
@@ -4398,66 +4343,35 @@ int
 xstore_rowid_split_points(bt_t *bt, uint32_t tableid, int64_t lo, int64_t hi,
                           int n, int64_t *out)
 {
-	/* Sample the version-key separators inside the table's [lo, hi)
-	 * rowid range (RethinkDB get_distribution), decode each key's rowid
-	 * and keep the strictly increasing ones inside (lo, hi).  Versions of
-	 * one rowid sort together, so a separator inside a run of versions
-	 * decodes to that rowid: a cut at it puts all of the rowid's
-	 * versions in the morsel that starts there.  Thinned evenly to n.
-	 *
-	 * Depth 1 (the root and its children, 1 + root-fanout page reads)
-	 * yields the boundaries of the nodes two levels down -- hundreds on
-	 * a 4 KiB page, plenty for a few dozen cuts.  Only a table that is a
-	 * narrow slice of a shared tree finds fewer; then go one level
-	 * deeper.  That costs little: depth d found < n boundaries in range
-	 * exactly when the range meets <= n + 1 nodes one level further
-	 * down, so the next pass reads at most those plus their ancestors. */
-	enum { CAP = 256 };
-	uint8_t klo[XS_VKLEN], khi[XS_VKLEN];
-	uint8_t *keys;
-	uint16_t lens[CAP];
-	uint32_t got, i;
-	int64_t *tmp;
-	int m = 0, k, depth;
+	/* Cut points inside (lo, hi) from the rowids the table holds: the
+	 * first held rowid at or past each of n evenly spaced probes, kept
+	 * when strictly increasing and inside the span.  That divides a
+	 * dense or a uniformly sparse table evenly; a table whose rowids
+	 * bunch in one part of the span gets fewer cuts, and the caller then
+	 * splits uniformly.
+	 * shortcut: not equi-depth on skewed rowids (the tree's separators
+	 * were); the delta has no rank query.  Upgrade with per-run rank
+	 * (the EF footer knows each chunk's first rowid) once rows live in
+	 * runs. */
+	rowlog_t *rl;
+	rl_ver_t v;
+	uint64_t step;
+	int64_t probe;
+	int m = 0, k;
 
 	if (bt == NULL || out == NULL || n <= 0 || hi <= lo + 1) return 0;
-	enc_vkey(tableid, lo, ~(uint64_t)0, klo);   /* first version of lo */
-	enc_vkey(tableid, hi, ~(uint64_t)0, khi);   /* first version of hi */
-	keys = (uint8_t *)malloc((size_t)CAP * XS_VKLEN);
-	tmp = (int64_t *)malloc(sizeof *tmp * CAP);
-	if (keys == NULL || tmp == NULL) { free(keys); free(tmp); return 0; }
-	for (depth = 1; depth <= 4 && m < n; depth++) {
-		got = 0;
-		m = 0;
-		/* A hint: with fewer cut points the caller splits uniformly. */
-		if (bt_sample_keys(   /* RDERR_OK: a hint */
-		    bt, klo, XS_VKLEN, khi, XS_VKLEN, depth, keys,
-		    XS_VKLEN, lens, CAP, &got) != XTC_OK)
+	if ((rl = xs_rl(bt, NULL)) == NULL) return 0;
+	step = ((uint64_t)hi - (uint64_t)lo) / (uint64_t)(n + 1);
+	for (k = 1; k <= n; k++) {
+		probe = (int64_t)((uint64_t)lo + step * (uint64_t)k);
+		/* A hint: a failed read gives fewer cut points. */
+		if (rl_next(rl, tableid, probe, &v, NULL, 0) != 1)  /* RDERR_OK: hint */
 			break;
-		for (i = 0; i < got; i++) {
-			uint8_t *kp = keys + (size_t)i * XS_VKLEN;
-			int64_t r;
-			/* Separators are truncated (the shortest key between two
-			 * leaves, 2.0), so most are shorter than a version key.
-			 * Zero-padded, a separator still lies between the keys it
-			 * separates, so its rowid is a cut point; one too short to
-			 * name the table carries none. */
-			if (lens[i] < 4 || lens[i] > XS_VKLEN)
-				continue;
-			memset(kp + lens[i], 0, XS_VKLEN - lens[i]);
-			if (dec_tableid(kp) != tableid)
-				continue;
-			r = dec_rowid(kp);
-			if (r <= lo || r >= hi || (m > 0 && r <= tmp[m - 1]))
-				continue;
-			tmp[m++] = r;
-		}
+		if (v.rid <= lo || v.rid >= hi || (m > 0 && v.rid <= out[m - 1]))
+			continue;
+		out[m++] = v.rid;
 	}
-	for (k = 0; k < n && k < m; k++)
-		out[k] = tmp[m <= n ? k : (int)(((int64_t)(k + 1) * m) / (n + 1))];
-	free(keys);
-	free(tmp);
-	return k;
+	return m;
 }
 
 int
@@ -4493,10 +4407,6 @@ xs_filter(xsql_vtab_cursor *pc, int idxNum, const char *idxStr,
 	uint64_t snap;
 	(void)idxStr;
 
-	if (c->btc != NULL) {           /* restart: drop any prior scan cursor */
-		bt_cursor_close(c->btc);
-		c->btc = NULL;
-	}
 	xs_enter(v);
 	snap = xtc_atomic_load_u64(&v->ctx->read_snap, xtc_mo_relaxed);
 	if (snap == 0) {
@@ -5635,6 +5545,19 @@ xstore_gc_set_batch(int n)
 	g_gc_batch = (n >= 1 && n <= XS_GC_BATCH) ? n : XS_GC_BATCH;
 }
 
+/* Forget the rows of every table in `d` in bt's row log, adding the
+ * versions freed to *reclaimed: no snapshot reaches a dropped table's
+ * current versions once GC drops it, and its id is never reused. */
+static void
+xs_rl_drop_tables(bt_t *bt, const struct xs_dropset *d, int *reclaimed)
+{
+	rowlog_t *rl = bt_user(bt);
+	int i;
+
+	for (i = 0; rl != NULL && i < d->n; i++)
+		*reclaimed += (int)rl_drop_table(rl, d->id[i]);
+}
+
 static int
 xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 {
@@ -5752,6 +5675,7 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 		if (ndead < g_gc_batch)
 			break;     /* scanned to the end, or stopped on a read */
 	}
+	xs_rl_drop_tables(bt, &dropped, &reclaimed);   /* and the row log's */
 	free(dropped.id);
 	if (out_reclaimed != NULL) *out_reclaimed = reclaimed;
 	return rc == XTC_E_NOTFOUND ? XTC_OK : rc;
@@ -10184,29 +10108,33 @@ struct xs_ira {
 	uint32_t voff[XS_IRA_MAX];
 	uint16_t vlen[XS_IRA_MAX];
 	uint16_t koff[XS_IRA_MAX], klen[XS_IRA_MAX];
-	uint8_t  probe[XS_IRA_MAX][XS_VKLEN];
 	uint8_t  vbuf[16 * 1024];    /* a row that does not fit: xs_point_get */
 	uint8_t  kbuf[];             /* XS_IRA_KBYTES + rt.kmax */
 };
 
 /* Refill the row batch with the next committed candidates -- XS_IRA_MAX
  * at a time, or under a hint (xstore_iscan_hint) the rows it still
- * expects, then 2, 4, .. -- and read their visible versions with one
- * bt_seek_ge_n.  Returns the count (0: the committed stream is done),
- * or -1 on an error (s->err; rows already read are dropped with it). */
+ * expects, then 2, 4, .. -- and read the current version of each from
+ * the row log.  A current version visible at the snapshot settles the
+ * candidate; an older snapshot leaves it to xs_point_get.  Returns the
+ * count (0: the committed stream is done), or -1 on an error (s->err;
+ * rows already read are dropped with it). */
 static int
 xs_iscan_rows(xstore_iscan_t *s)
 {
 	struct xs_ira *a = s->ra;
-	bt_probe_t pr[XS_IRA_MAX];
-	uint32_t ku = 0;
-	int i, n = 0, c = 0, want;
+	rowlog_t *rl;
+	rl_ver_t v;
+	uint32_t ku = 0, vu = 0, room;
+	int i, n = 0, c = 0, want, rc;
 
 	if (a == NULL) {
 		a = s->ra = malloc(sizeof *a + XS_IRA_KBYTES + (size_t)s->rt.kmax);
 		if (a == NULL)
 			return xs_iscan_fail(s, XTC_E_NOMEM);
 	}
+	if ((rl = xs_rl(s->bt, &rc)) == NULL)
+		return xs_iscan_fail(s, rc);
 	/* A hinted walk reads exactly its budget first; past it (rows the
 	 * WHERE or the snapshot dropped) it starts small again. */
 	if (s->ra_left > 0) want = s->ra_left;
@@ -10221,9 +10149,6 @@ xs_iscan_rows(xstore_iscan_t *s)
 		a->klen[n] = (uint16_t)s->cklen;
 		ku += (uint32_t)s->cklen;
 		a->rid[n] = s->crid;
-		enc_vkey(s->rt.tableid, s->crid, s->snap, a->probe[n]);
-		pr[n].key = a->probe[n];
-		pr[n].klen = XS_VKLEN;
 		n++;
 	}
 	if (c < 0)
@@ -10232,24 +10157,32 @@ xs_iscan_rows(xstore_iscan_t *s)
 		return 0;
 	if (s->ra_left > 0 && (s->ra_left -= n) <= 0)
 		s->ra_left = -1;
-	/* Every probe starts XTC_E_AGAIN; one the batch did not settle is
-	 * re-read by xs_point_get, which returns its error. */
-	(void)bt_seek_ge_n(s->bt, pr, n, a->vbuf, /* RDERR_OK: per probe */
-	    (uint32_t)sizeof a->vbuf);
 	for (i = 0; i < n; i++) {
-		const uint8_t *k = a->vbuf + pr[i].koff, *v = a->vbuf + pr[i].voff;
-		a->voff[i] = pr[i].voff;
-		a->vlen[i] = pr[i].vlen;
-		/* As xs_point_get: the first version key >= (tid, rid, snap) is
-		 * the newest one committed at or before snap, if it is this
-		 * row's and not a tombstone. */
-		if (pr[i].rc == XTC_OK)
-			a->rc[i] = pr[i].kolen == XS_VKLEN &&
-			    dec_tableid(k) == s->rt.tableid &&
-			    dec_rowid(k) == a->rid[i] && pr[i].vlen >= 1 &&
-			    !(v[0] & XS_F_DELETED);
-		else
-			a->rc[i] = -1;
+		/* The value is copied flag byte first, as the tree stored it;
+		 * one that does not fit in what is left is not settled. */
+		room = (uint32_t)sizeof a->vbuf - vu;
+		a->rc[i] = -1;
+		if (room < 2)
+			continue;
+		rc = rl_get(rl, s->rt.tableid, a->rid[i], &v, a->vbuf + vu + 1,
+		    room - 1);
+		if (rc < 0)
+			return xs_iscan_fail(s, rc);
+		if (rc == 0) {
+			a->rc[i] = 0;               /* no version at all */
+			continue;
+		}
+		if (v.ts > s->snap || v.len > room - 1)
+			continue;                   /* xs_point_get decides */
+		if (v.flags & RL_F_DELETED) {
+			a->rc[i] = 0;
+			continue;
+		}
+		a->vbuf[vu] = 0;
+		a->voff[i] = vu;
+		a->vlen[i] = (uint16_t)(1 + v.len);
+		vu += 1 + v.len;
+		a->rc[i] = 1;
 	}
 	s->ra_n = n;
 	return n;

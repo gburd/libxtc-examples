@@ -273,6 +273,45 @@ oom:
 	return XTC_E_NOMEM;
 }
 
+/* The smallest rowid >= from of table tid in the delta: 1 and *rid. */
+static int
+rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
+{
+	uint32_t t = tid, n;
+	int64_t r = from;
+	int hit;
+
+	xtc_rcu_read_lock();
+	hit = kd_delta_next(rl->kd, 0, &t, &r, &n) && t == tid;
+	xtc_rcu_read_unlock();
+	if (hit)
+		*rid = r;
+	return hit;
+}
+
+uint64_t
+rl_drop_table(rowlog_t *rl, uint32_t tid)
+{
+	xtc_amutex_t *m;
+	uint64_t n = 0;
+	uint32_t f;
+	int64_t r, from = INT64_MIN;
+
+	while (rl_succ(rl, tid, from, &r)) {
+		m = rl_stripe(rl, tid, r);
+		rl_lock(m);
+		if (kd_delta_del(rl->kd, tid, r, &f)) {
+			rl_num_put(rl, f);
+			n++;
+		}
+		rl_unlock(m);
+		if (r == INT64_MAX)
+			break;
+		from = r + 1;
+	}
+	return n;
+}
+
 /* Copy frame f out (stripe held). */
 static void
 rl_copy(const rl_frame_t *f, rl_ver_t *v, void *buf, uint32_t cap)
@@ -306,21 +345,6 @@ rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 	return hit;
 }
 
-/* The smallest rowid >= from of table tid in the delta: 1 and *rid. */
-static int
-rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
-{
-	uint32_t t = tid, n;
-	int64_t r = from;
-	int hit;
-
-	xtc_rcu_read_lock();
-	hit = kd_delta_next(rl->kd, 0, &t, &r, &n) && t == tid;
-	xtc_rcu_read_unlock();
-	if (hit)
-		*rid = r;
-	return hit;
-}
 
 int
 rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
@@ -329,6 +353,8 @@ rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
 	int64_t r;
 	int rc;
 
+	if (rl_broken(rl))
+		return XTC_E_IO;
 	/* A row found by the walk may be replaced before rl_get locks it:
 	 * the get then returns the replacement, which is the row's current
 	 * version, as a fresh walk would. */

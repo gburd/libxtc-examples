@@ -16,7 +16,8 @@
  *	           counts match;
  *	  order    an install older than the version held changes nothing,
  *	           an install that expects a version installs only over it,
- *	           and a broken store fails every read;
+ *	           dropping a table forgets its rows alone, and a broken
+ *	           store fails every read;
  *	  dense    rl_prev at every bound over a seeded subset of 64
  *	           consecutive rowids;
  *	  threads  four threads install into one table while two read it;
@@ -190,6 +191,13 @@ t_order(void)
 	CK(rl_get(rl, 3, 5, &v, buf, sizeof buf) == 1);
 	CK(v.ts == 8 && v.flags == RL_F_DELETED && v.len == 0);
 	CK(rl_rows(rl) == 2);
+	/* Dropping a table forgets its rows and no other table's. */
+	CK(rl_install(rl, 4, 1, 9, 0, "b", 1, RL_NEWER) == 1);
+	CK(rl_drop_table(rl, 3) == 2);
+	CK(rl_get(rl, 3, 5, &v, NULL, 0) == 0 && rl_get(rl, 3, 6, &v, NULL, 0) == 0);
+	CK(rl_next(rl, 3, INT64_MIN, &v, NULL, 0) == 0);
+	CK(rl_get(rl, 4, 1, &v, NULL, 0) == 1 && rl_rows(rl) == 1);
+	CK(rl_drop_table(rl, 3) == 0);
 	/* A broken store answers nothing. */
 	rl_set_broken(rl);
 	CK(rl_get(rl, 3, 5, &v, NULL, 0) == XTC_E_IO);

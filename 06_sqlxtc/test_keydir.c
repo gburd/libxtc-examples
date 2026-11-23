@@ -16,7 +16,8 @@
  *	  delta      puts into the active delta, a freeze, puts into the
  *	             new delta, an ordered walk of each (RID order across
  *	             tables, the newest frame per RID), the frame a put
- *	             replaced, each table's largest rowid (kd_delta_max),
+ *	             replaced, each table's largest rowid (kd_delta_max), a
+ *	             delete from the active delta,
  *	             back-pressure (a second freeze is refused) and the drop;
  *	  lookup     a property test: random rounds of commits (resident +
  *	             delta), freezes and flushes into run files, evictions
@@ -210,6 +211,9 @@ t_delta(void)
 	CK(kd_delta_max(kd, 0, UINT32_MAX, &rid) && rid == INT64_MAX);
 	CK(kd_delta_max(kd, 0, 0, &rid) && rid == INT64_MIN);
 	CK(!kd_delta_max(kd, 0, 6, &rid) && !kd_delta_max(kd, 1, 5, &rid));
+	CK(kd_delta_put(kd, 6, 1, 9, NULL) == XTC_OK);
+	CK(kd_delta_del(kd, 6, 1, &f) && f == 9 && !kd_delta_get(kd, 6, 1, &f));
+	CK(!kd_delta_del(kd, 6, 1, &f));
 	CK(kd_freeze(kd, at_freeze, &n) == XTC_OK && n == 1);
 	CK(kd_freeze(kd, NULL, NULL) == XTC_E_AGAIN && kd_has_frozen(kd));
 	CK(kd_delta_put(kd, 5, 100, 7, &f) == XTC_OK && f == 0);  /* new delta */

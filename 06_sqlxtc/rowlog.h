@@ -61,6 +61,12 @@ void rl_destroy(rowlog_t *rl);
 int  rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
          uint8_t flags, const void *rec, uint32_t len, uint64_t expect);
 
+/*
+ * Forget every version of table tid (its rows were dropped and its id is
+ * never handed out again).  Returns the versions freed.
+ */
+uint64_t rl_drop_table(rowlog_t *rl, uint32_t tid);
+
 /* One version as a read returns it. */
 typedef struct rl_ver {
 	int64_t  rid;

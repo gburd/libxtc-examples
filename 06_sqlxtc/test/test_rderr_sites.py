@@ -5,7 +5,8 @@ Every call of a B-tree read (each function of btree.h named bt_seek_*,
 bt_cursor_open / next / prev / resume / seek*, bt_get*, bt_first* /
 bt_last*, bt_lookup or bt_sample_keys that returns int: the others,
 bt_get_ext and bt_get_meta, read in-memory superblock words and cannot
-fail), and of every function in xstore.c, vexec.c and
+fail), of a row-log read (ROWLOG_READS: rowlog.h, keydir.h and run.h),
+and of every function in xstore.c, vexec.c and
 engine.c that returns a value and calls one of those directly, and of
 the named read helpers built on them (READ_HELPERS), must either
 propagate a failure or carry a marker on its line:
@@ -78,6 +79,11 @@ READ_HELPERS = {
     "xs_idx_resolve", "xs_table_schema_parse", "xs_idxcat_max_id",
     "xs_cat_find_or_create", "xstore_create_table",
 }
+
+# The row log's reads (rowlog.h, keydir.h, run.h): each returns an
+# XTC_E_* code when the store or a run cannot answer.
+ROWLOG_READS = ("rl_get", "rl_next", "rl_prev", "kd_lookup", "run_find",
+                "run_read", "run_get", "run_iter_next")
 
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "defined"}
 SUCCESS = {"0", "1", "SX_OK", "SX_DONE", "XTC_OK", "SX_ROW"}
@@ -156,12 +162,13 @@ def functions(text):
 
 
 def primitives(root):
-    """The B-tree reads that can fail: btree.h's int-returning functions
-    of the read families."""
+    """The reads that can fail: btree.h's int-returning functions of the
+    read families, and the row log's (ROWLOG_READS)."""
     hdr = strip(open(os.path.join(root, "btree.h"), encoding="ascii").read())
     names = {m.group(1) for m in re.finditer(
         r"^\s*int\s+(bt_\w+)\s*\(", hdr, re.M)}
-    return sorted(n for n in names if FAMILY.fullmatch(n))
+    return sorted([n for n in names if FAMILY.fullmatch(n)] +
+                  list(ROWLOG_READS))
 
 
 def loop_end(text, start, lo):

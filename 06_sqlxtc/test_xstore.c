@@ -716,9 +716,9 @@ scenario_ssi_range(void)
 	return 0;
 }
 
-/* ---- O(1) scan: a full SELECT over the xstore vtab opens the btree
- * cursor ONCE and resumes it per row (latch released between rows for
- * the VDBE), instead of re-descending the tree on every xNext. ---- */
+/* ---- O(1) scan: a full SELECT walks the row log's current versions
+ * (one ordered lookup per row) and never descends the B-tree, whose
+ * version keys only older snapshots read. ---- */
 static int
 scenario_o1_sql(void)
 {
@@ -727,6 +727,7 @@ scenario_o1_sql(void)
 	char path[256]; t_tmpl(path, sizeof path, "sqlxtc-o1");
 	bt_stats_t s0, s1;
 	sx_stmt *st = NULL;
+	uint64_t v0;
 	int fd, i, rows = 0;
 	const int NROW = 400;
 
@@ -743,31 +744,26 @@ scenario_o1_sql(void)
 		CK(sx_exec(db, sql, NULL) == SX_OK);
 	}
 
-	/* Measure descents/resumes across the scan only. */
+	/* Measure descents and rows visited across the scan only. */
 	bt_get_stats(bt, &s0);
+	v0 = xstore_rows_visited();
 	CK(sx_prepare(db, "SELECT k FROM t", -1, &st, NULL) == SX_OK);
 	while (sx_step(st) == SX_ROW) rows++;
 	sx_finalize(st);
 	bt_get_stats(bt, &s1);
 
 	CK(rows == NROW);
-	/* One descent for the whole scan (cursor opened once); the old
-	 * re-open-per-row path cost NROW descents.  Allow a tiny slack for
-	 * planner probes, but it must be O(1), not O(rows).  And the scan
-	 * reads ahead: one cursor resume per batch of rows (16, 32, .. 128),
-	 * not one resume (pin, latch, leaf search) per row. */
+	/* No B-tree descent for a scan at the current snapshot (allow a
+	 * tiny slack for planner probes), and each row visited once. */
 	CK(s1.descents - s0.descents <= 4);
-	CK(s1.resumes - s0.resumes > 0);
-	CK(s1.resumes - s0.resumes <= (uint64_t)(NROW / 32));
+	CK(xstore_rows_visited() - v0 == (uint64_t)NROW);
 
 	sx_close(db);
 	bt_close(bt); bm_destroy(bm); unlink(path);
 	{ char wal[288]; snprintf(wal, sizeof wal, "%s-wal", path); unlink(wal); }
 	if (g_fail) return 1;
-	printf("  ok   O(1) SQL scan: %d rows, %llu btree descents (not %d), "
-	    "%llu cursor resumes\n", NROW,
-	    (unsigned long long)(s1.descents - s0.descents), NROW,
-	    (unsigned long long)(s1.resumes - s0.resumes));
+	printf("  ok   O(1) SQL scan: %d rows, %llu btree descents (not %d)\n",
+	    NROW, (unsigned long long)(s1.descents - s0.descents), NROW);
 	return 0;
 }
 

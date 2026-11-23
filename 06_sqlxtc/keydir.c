@@ -460,6 +460,30 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
 	return rc;
 }
 
+int
+kd_delta_del(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	struct kd_delta *d;
+	struct kd_tbl *t;
+	void *v = NULL;
+	int hit = 0;
+
+	(void)xtc_arwlock_rdlock(kd->dlock, -1);
+	xtc_rcu_read_lock();
+	d = xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire);
+	/* The key stays on the delta's chain, freed with the delta. */
+	if ((t = kd_tbl_of(d, tid, 0)) != NULL &&
+	    xtc_cskip_remove(t->rows, &rid, &v) == XTC_OK) {
+		xtc_atomic_fetch_sub_u64(&d->rows, 1, xtc_mo_relaxed);
+		if (frame != NULL)
+			*frame = (uint32_t)(uintptr_t)v;
+		hit = 1;
+	}
+	xtc_rcu_read_unlock();
+	(void)xtc_arwlock_unlock(kd->dlock);
+	return hit;
+}
+
 /* RID in one delta (NULL: none). */
 static int
 kd_delta_get1(struct kd_delta *d, uint32_t tid, int64_t rid,

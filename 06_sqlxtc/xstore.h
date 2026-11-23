@@ -328,14 +328,14 @@ int xstore_table_id(bt_t *bt, const char *name, uint32_t *tableid);
  * XTC_E_* code of a read that failed (counted; *out is 0, and must not be
  * taken for an empty table). */
 int xstore_max_rowid(bt_t *bt, uint32_t tableid, int64_t *out);
-/* Approximately equi-depth rowid cut points of `tableid` inside the
- * rowid range [lo, hi), from the B-tree's upper separators
- * (bt_sample_keys, O(fanout) page reads -- never a scan): up to n
- * strictly increasing rowids in (lo, hi) written to out[], so that the
- * rowid ranges [lo, out[0]), [out[0], out[1]), ... hold about the same
- * number of row versions whatever the rowid distribution.  Returns the
- * count (0 when the tree is too small to have separators in range:
- * callers fall back to a uniform split). */
+/* Rowid cut points of `tableid` inside the rowid range [lo, hi): up to
+ * n strictly increasing rowids in (lo, hi) written to out[], each the
+ * first rowid the table holds past one of n evenly spaced probes (n
+ * ordered lookups -- never a scan).  The ranges [lo, out[0]), [out[0],
+ * out[1]), ... hold about the same number of rows when the rowids are
+ * dense or evenly sparse; rowids bunched in part of the span give fewer
+ * cuts.  Returns the count (callers fall back to a uniform split when
+ * it is short). */
 int xstore_rowid_split_points(bt_t *bt, uint32_t tableid, int64_t lo,
                               int64_t hi, int n, int64_t *out);
 /* Largest rowid in `tableid` including this connection's uncommitted
