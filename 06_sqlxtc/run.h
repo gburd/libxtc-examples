@@ -172,6 +172,20 @@ int run_get(run_t *r, uint32_t tableid, int64_t rowid, run_row_t *out,
     uint8_t *buf, size_t cap);
 
 /*
+ * Ordered probes of one table's rowids, for scans over the runs:
+ * run_seek finds the smallest rowid >= rowid (dir > 0) or the largest
+ * <= rowid (dir < 0) of the table in the run.  XTC_OK with *found,
+ * XTC_E_NOTFOUND if there is none, XTC_E_IO on a bad page or chunk.
+ * Reads one or two chunks.
+ */
+int run_seek(run_t *r, uint32_t tableid, int64_t rowid, int dir,
+    int64_t *found);
+
+/* The largest table id below `below` the run holds rows of: 1 with
+ * *tid, 0 if none.  No I/O. */
+int run_max_tid(const run_t *r, uint32_t below, uint32_t *tid);
+
+/*
  * Sequential scan in (tableid, rowid) order, for range scans and the
  * merge.  run_iter_next fills *out (rec into buf, as run_read) and
  * returns XTC_OK, XTC_E_NOTFOUND at the end, or XTC_E_IO.

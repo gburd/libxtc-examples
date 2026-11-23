@@ -97,6 +97,13 @@ int  kd_delta_del(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
 /* RID in the active delta, then the frozen one.  RCU read-side held. */
 int  kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
 
+/* RID in the active delta only, and in the frozen one only.  RCU
+ * read-side held. */
+int  kd_delta_get_active(keydir_t *kd, uint32_t tid, int64_t rid,
+         uint32_t *frame);
+int  kd_delta_get_frozen(keydir_t *kd, uint32_t tid, int64_t rid,
+         uint32_t *frame);
+
 /* Rows in the active delta. */
 uint64_t kd_delta_rows(keydir_t *kd);
 
@@ -163,6 +170,10 @@ void kd_drop_frozen(keydir_t *kd);
 /* Publish the run set, newest first (the array is copied).  The old set
  * is retired through RCU; the run_t objects stay the caller's. */
 int  kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n);
+
+/* The published run set, newest first: *n runs at the returned array.
+ * RCU read-side held (the array and the runs stay valid inside it). */
+run_t *const *kd_runs_get(keydir_t *kd, uint32_t *n);
 
 /* ---- lookup (5.5) ---- */
 

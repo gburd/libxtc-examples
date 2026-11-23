@@ -20,6 +20,7 @@
 #include "rowlog.h"
 
 #include "keydir.h"
+#include "manifest.h"
 
 #include "xtc.h"
 #include "xtc_atomic.h"
@@ -54,6 +55,13 @@ struct rowlog {
 	uint32_t      nfree, capfree;
 	uint64_t      rows, bytes;
 	int           broken;
+	manifest_t   *mf;               /* rl_attach: the durable stage */
+	uint32_t     *drop;             /* tables dropped (sorted), whose rows
+	                                 * runs may still hold */
+	uint32_t      ndrop, capdrop;
+	uint32_t     *frz;              /* the frozen delta's frames, to free
+	                                 * once its run is installed */
+	uint32_t      nfrz, capfrz;
 };
 
 /* The stripe of a RID. */
@@ -191,6 +199,7 @@ rl_destroy(rowlog_t *rl)
 
 	if (rl == NULL)
 		return;
+	mf_close(rl->mf);                /* it publishes into rl's keydir */
 	/* Delta nodes a delete retired are freed at an RCU grace period,
 	 * and libxtc frees at the second synchronize after the retire. */
 	xtc_rcu_synchronize();
@@ -207,20 +216,90 @@ rl_destroy(rowlog_t *rl)
 		xtc_amutex_destroy(rl->fl);
 	kd_destroy(rl->kd);
 	xtc_free(rl->free);
+	xtc_free(rl->drop);
+	xtc_free(rl->frz);
 	xtc_free(rl);
 }
 
-/* The RID's current frame number, or 0 (RCU read-side taken here). */
+/* The RID's frame number in the active delta (frozen = 0) or in either
+ * delta, active first (frozen = 1), or 0 (RCU read-side taken here). */
 static uint32_t
-rl_cur(rowlog_t *rl, uint32_t tid, int64_t rid)
+rl_cur2(rowlog_t *rl, uint32_t tid, int64_t rid, int frozen)
 {
 	uint32_t n = 0;
 
 	xtc_rcu_read_lock();
-	if (!kd_delta_get(rl->kd, tid, rid, &n))
+	if (frozen ? !kd_delta_get(rl->kd, tid, rid, &n) :
+	    !kd_delta_get_active(rl->kd, tid, rid, &n))
 		n = 0;
 	xtc_rcu_read_unlock();
 	return n;
+}
+
+static uint32_t
+rl_cur(rowlog_t *rl, uint32_t tid, int64_t rid)
+{
+	return rl_cur2(rl, tid, rid, 1);
+}
+
+/* 1 if table tid was dropped (rl_drop_table): its rows left in the
+ * frozen delta or in runs are not current versions (its id is never
+ * handed out again).  One load while nothing was dropped. */
+static int
+rl_dropped(rowlog_t *rl, uint32_t tid)
+{
+	uint32_t lo = 0, hi, m;
+	int hit;
+
+	if (xtc_atomic_load_u32(&rl->ndrop, xtc_mo_acquire) == 0)
+		return 0;
+	rl_lock(rl->fl);
+	hi = rl->ndrop;
+	while (lo < hi) {
+		m = lo + (hi - lo) / 2u;
+		if (rl->drop[m] < tid)
+			lo = m + 1u;
+		else
+			hi = m;
+	}
+	hit = lo < rl->ndrop && rl->drop[lo] == tid;
+	rl_unlock(rl->fl);
+	return hit;
+}
+
+/*
+ * The RID's current version from a run (no delta holds it): 1 with *v
+ * and its record, 0 if no run does, or XTC_E_IO.  The caller holds the
+ * RID's stripe.  `held` alone (v, buf NULL) asks only for the ts.
+ */
+static int
+rl_run_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
+    uint32_t cap)
+{
+	static uint8_t none[1];
+	kd_loc_t loc;
+	run_row_t row;
+	int rc;
+
+	if (rl->mf == NULL)
+		return 0;
+	xtc_rcu_read_lock();
+	rc = kd_lookup(rl->kd, tid, rid, &loc);
+	if (rc == XTC_OK && loc.kind == KD_RUN)
+		rc = run_read(loc.run, loc.page, tid, rid, &row,
+		    buf != NULL ? buf : (void *)none, buf != NULL ? cap : 0);
+	else if (rc == XTC_OK)
+		rc = XTC_E_NOTFOUND;
+	xtc_rcu_read_unlock();
+	if (rc == XTC_E_NOTFOUND)
+		return 0;
+	if (rc != XTC_OK)
+		return XTC_E_IO;
+	v->rid = rid;
+	v->ts = row.commit_ts;
+	v->flags = row.flags & RUN_F_DELETED ? RL_F_DELETED : 0;
+	v->len = row.len;
+	return 1;
 }
 
 int
@@ -229,8 +308,9 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 {
 	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
 	rl_frame_t *f, *old;
+	rl_ver_t rv;
 	uint32_t n, cur, rep = 0;
-	uint64_t held;
+	uint64_t held = 0;
 	int rc;
 
 	if (ts == 0)
@@ -245,9 +325,19 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 	if (len > 0)
 		memcpy(f->rec, rec, len);
 	rl_lock(m);
+	/* The version held: either delta's frame, else a run's copy. */
 	cur = rl_cur(rl, tid, rid);
 	old = cur != 0 ? rl_frame(rl, cur) : NULL;
-	held = old != NULL ? old->ts : 0;
+	if (old != NULL) {
+		held = old->ts;
+	} else if ((rc = rl_run_get(rl, tid, rid, &rv, NULL, 0)) < 0) {
+		rl_unlock(m);
+		xtc_free(f);
+		rl_set_broken(rl);
+		return rc;
+	} else if (rc == 1) {
+		held = rv.ts;
+	}
 	if (expect == RL_NEWER ? held >= ts : held != expect) {
 		rl_unlock(m);
 		xtc_free(f);
@@ -260,6 +350,8 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 	}
 	xtc_atomic_fetch_add_u64(&rl->rows, 1, xtc_mo_relaxed);
 	xtc_atomic_fetch_add_u64(&rl->bytes, len, xtc_mo_relaxed);
+	/* kd_delta_put replaces only in the ACTIVE delta: a frozen delta's
+	 * frame is the flush's until its run is installed. */
 	rc = kd_delta_put(rl->kd, tid, rid, n, &rep);
 	rl_unlock(m);
 	if (rc != XTC_OK) {
@@ -277,20 +369,77 @@ oom:
 	return XTC_E_NOMEM;
 }
 
-/* The smallest rowid >= from of table tid in the delta: 1 and *rid. */
+/* The smallest rowid >= from of table tid in the active delta (frozen
+ * 0) or the frozen one (frozen 1): 1 and *rid. */
 static int
-rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
+rl_dsucc(rowlog_t *rl, int frozen, uint32_t tid, int64_t from, int64_t *rid)
 {
 	uint32_t t = tid, n;
 	int64_t r = from;
 	int hit;
 
 	xtc_rcu_read_lock();
-	hit = kd_delta_next(rl->kd, 0, &t, &r, &n) && t == tid;
+	hit = kd_delta_next(rl->kd, frozen, &t, &r, &n) && t == tid;
 	xtc_rcu_read_unlock();
 	if (hit)
 		*rid = r;
 	return hit;
+}
+
+/*
+ * The smallest rowid >= from (dir > 0) or the largest <= from (dir < 0)
+ * that any layer holds for table tid: 1 with *rid, 0 if none, XTC_E_IO.
+ * The deltas answer a predecessor by a binary search over successor
+ * probes (dpred); the runs by run_seek.
+ */
+static int rl_dpred(rowlog_t *rl, int frozen, uint32_t tid, int64_t upto,
+    int64_t *rid);
+
+static int
+rl_seek(rowlog_t *rl, uint32_t tid, int64_t from, int dir, int64_t *rid)
+{
+	run_t *const *runs;
+	uint32_t nr = 0, i;
+	int64_t r, best = 0;
+	int have = 0, k, rc = 0;
+
+	if (rl_dropped(rl, tid))
+		return 0;
+	for (k = 0; k < 2; k++) {
+		if (dir > 0 ? rl_dsucc(rl, k, tid, from, &r) :
+		    rl_dpred(rl, k, tid, from, &r)) {
+			if (!have || (dir > 0 ? r < best : r > best))
+				best = r;
+			have = 1;
+		}
+	}
+	if (rl->mf != NULL) {
+		xtc_rcu_read_lock();
+		runs = kd_runs_get(rl->kd, &nr);
+		for (i = 0; i < nr; i++) {
+			rc = run_seek(runs[i], tid, from, dir, &r);
+			if (rc == XTC_E_NOTFOUND)
+				continue;
+			if (rc != XTC_OK)
+				break;
+			if (!have || (dir > 0 ? r < best : r > best))
+				best = r;
+			have = 1;
+		}
+		xtc_rcu_read_unlock();
+		if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
+			return XTC_E_IO;
+	}
+	if (have)
+		*rid = best;
+	return have;
+}
+
+/* The active delta's successor (the dropped-table walk). */
+static int
+rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
+{
+	return rl_dsucc(rl, 0, tid, from, rid);
 }
 
 int
@@ -298,15 +447,26 @@ rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts)
 {
 	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
 	rl_frame_t *f;
+	rl_ver_t rv;
 	uint32_t n;
 	int hit = 0;
 
 	rl_lock(m);
-	if ((n = rl_cur(rl, tid, rid)) != 0 && (f = rl_frame(rl, n)) != NULL &&
-	    f->ts == ts && (f->flags & RL_F_DELETED) &&
-	    kd_delta_del(rl->kd, tid, rid, &n)) {
-		rl_num_put(rl, n);
-		hit = 1;
+	/* Only a tombstone in the active delta alone: one hiding an older
+	 * copy in the frozen delta or a run must stay, or that copy would
+	 * come back. */
+	if ((n = rl_cur2(rl, tid, rid, 0)) != 0 &&
+	    (f = rl_frame(rl, n)) != NULL && f->ts == ts &&
+	    (f->flags & RL_F_DELETED)) {
+		xtc_rcu_read_lock();
+		hit = !kd_delta_get_frozen(rl->kd, tid, rid, NULL);
+		xtc_rcu_read_unlock();
+		if (hit && rl_run_get(rl, tid, rid, &rv, NULL, 0) != 0)
+			hit = 0;
+		if (hit && kd_delta_del(rl->kd, tid, rid, &n))
+			rl_num_put(rl, n);
+		else
+			hit = 0;
 	}
 	rl_unlock(m);
 	return hit;
@@ -317,9 +477,32 @@ rl_drop_table(rowlog_t *rl, uint32_t tid)
 {
 	xtc_amutex_t *m;
 	uint64_t n = 0;
-	uint32_t f;
+	uint32_t f, *nv, i;
 	int64_t r, from = INT64_MIN;
 
+	/* Mark it first: from here a run's copy of its rows is not read. */
+	rl_lock(rl->fl);
+	for (i = 0; i < rl->ndrop && rl->drop[i] < tid; i++)
+		;
+	if (i == rl->ndrop || rl->drop[i] != tid) {
+		if (rl->ndrop == rl->capdrop) {
+			uint32_t cap = rl->capdrop ? rl->capdrop * 2u : 16u;
+			if ((nv = xtc_realloc(rl->drop, cap * sizeof *nv)) != NULL) {
+				rl->drop = nv;
+				rl->capdrop = cap;
+			}
+		}
+		if (rl->ndrop < rl->capdrop) {
+			memmove(rl->drop + i + 1, rl->drop + i,
+			    (rl->ndrop - i) * sizeof *rl->drop);
+			rl->drop[i] = tid;
+			xtc_atomic_store_u32(&rl->ndrop, rl->ndrop + 1u,
+			    xtc_mo_release);
+		} else {
+			rl->broken = 1;      /* cannot hide the runs' rows */
+		}
+	}
+	rl_unlock(rl->fl);
 	while (rl_succ(rl, tid, from, &r)) {
 		m = rl_stripe(rl, tid, r);
 		rl_lock(m);
@@ -358,16 +541,21 @@ rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 
 	if (rl_broken(rl))
 		return XTC_E_IO;
+	if (rl_dropped(rl, tid))
+		return 0;
 	rl_lock(m);
 	if ((n = rl_cur(rl, tid, rid)) != 0 && (f = rl_frame(rl, n)) != NULL &&
 	    f->tid == tid && f->rid == rid) {
 		rl_copy(f, v, buf, cap);
 		hit = 1;
+	} else {
+		hit = rl_run_get(rl, tid, rid, v, buf, cap);
 	}
 	rl_unlock(m);
+	if (hit < 0)
+		rl_set_broken(rl);
 	return hit;
 }
-
 
 int
 rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
@@ -378,43 +566,41 @@ rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
 
 	if (rl_broken(rl))
 		return XTC_E_IO;
-	/* A row found by the walk may be replaced before rl_get locks it:
+	/* A row found by the seek may be replaced before rl_get locks it:
 	 * the get then returns the replacement, which is the row's current
 	 * version, as a fresh walk would. */
-	while (rl_succ(rl, tid, from, &r)) {
+	while ((rc = rl_seek(rl, tid, from, 1, &r)) == 1) {
 		if ((rc = rl_get(rl, tid, r, v, buf, cap)) != 0)
 			return rc;
 		if (r == INT64_MAX)
 			break;
 		from = r + 1;
 	}
-	return 0;
+	return rc < 0 ? rc : 0;
 }
 
-int
-rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid)
+static int
+rl_dpred(rowlog_t *rl, int frozen, uint32_t tid, int64_t upto, int64_t *rid)
 {
 	int64_t lo, hi, mid, r;
 	int have;
 
-	if (rl_broken(rl))
-		return XTC_E_IO;
 	if (upto == INT64_MAX) {
 		xtc_rcu_read_lock();
-		have = kd_delta_max(rl->kd, 0, tid, rid);
+		have = kd_delta_max(rl->kd, frozen, tid, rid);
 		xtc_rcu_read_unlock();
 		return have;
 	}
 	/* The delta has no predecessor query.  P(v) = "some rowid lies in
 	 * [v, upto]" holds for every v up to the answer and for none past
 	 * it, so binary-search the largest v with P(v): it is the answer. */
-	if (!rl_succ(rl, tid, INT64_MIN, &r) || r > upto)
+	if (!rl_dsucc(rl, frozen, tid, INT64_MIN, &r) || r > upto)
 		return 0;
 	lo = r;                          /* P(lo) */
 	hi = upto;                       /* the answer is in [lo, hi] */
 	while (lo < hi) {
 		mid = lo + (int64_t)(((uint64_t)hi - (uint64_t)lo + 1u) / 2u);
-		if (rl_succ(rl, tid, mid, &r) && r <= upto)
+		if (rl_dsucc(rl, frozen, tid, mid, &r) && r <= upto)
 			lo = r;              /* r >= mid > old lo, and P(r) */
 		else
 			hi = mid - 1;
@@ -423,16 +609,29 @@ rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid)
 	return 1;
 }
 
-/* 1 if some table with an id in [from, below) holds a version. */
+int
+rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid)
+{
+	if (rl_broken(rl))
+		return XTC_E_IO;
+	return rl_seek(rl, tid, upto, -1, rid);
+}
+
+/* 1 if some table with an id in [from, below) holds a version in a
+ * delta. */
 static int
 rl_any_tid(rowlog_t *rl, uint32_t from, uint32_t below)
 {
-	uint32_t t = from, n;
-	int64_t r = INT64_MIN;
-	int hit;
+	uint32_t t, n;
+	int64_t r;
+	int hit = 0, k;
 
 	xtc_rcu_read_lock();
-	hit = kd_delta_next(rl->kd, 0, &t, &r, &n) && t < below;
+	for (k = 0; k < 2 && !hit; k++) {
+		t = from;
+		r = INT64_MIN;
+		hit = kd_delta_next(rl->kd, k, &t, &r, &n) && t < below;
+	}
 	xtc_rcu_read_unlock();
 	return hit;
 }
@@ -440,24 +639,154 @@ rl_any_tid(rowlog_t *rl, uint32_t from, uint32_t below)
 int
 rl_max_tid(rowlog_t *rl, uint32_t below, uint32_t *tid)
 {
-	uint32_t lo = 0, hi, mid;
+	run_t *const *runs;
+	uint32_t lo = 0, hi, mid, nr, i, t, best = 0;
+	int have = 0;
 
 	if (rl_broken(rl))
 		return XTC_E_IO;
-	if (below == 0 || !rl_any_tid(rl, 0, below))
+	if (below == 0)
 		return 0;
-	/* The largest t < below with a version: P(t) = "some table in
-	 * [t, below) holds one" is true up to the answer and false past it. */
-	hi = below - 1u;
-	while (lo < hi) {
-		mid = lo + (hi - lo + 1u) / 2u;
-		if (rl_any_tid(rl, mid, below))
-			lo = mid;
-		else
-			hi = mid - 1u;
+	/* The deltas: the largest t < below with a version.  P(t) = "some
+	 * table in [t, below) holds one" is true up to it, false past it. */
+	if (rl_any_tid(rl, 0, below)) {
+		hi = below - 1u;
+		while (lo < hi) {
+			mid = lo + (hi - lo + 1u) / 2u;
+			if (rl_any_tid(rl, mid, below))
+				lo = mid;
+			else
+				hi = mid - 1u;
+		}
+		best = lo;
+		have = 1;
 	}
-	*tid = lo;
-	return 1;
+	/* The runs (a dropped table's rows in a run still count: its id is
+	 * handed out, and is never reused). */
+	if (rl->mf != NULL) {
+		xtc_rcu_read_lock();
+		runs = kd_runs_get(rl->kd, &nr);
+		for (i = 0; i < nr; i++)
+			if (run_max_tid(runs[i], below, &t) && (!have || t > best)) {
+				best = t;
+				have = 1;
+			}
+		xtc_rcu_read_unlock();
+	}
+	if (have)
+		*tid = best;
+	return have;
+}
+
+/* ---- the durable stage: runs through a manifest ---- */
+
+struct keydir *
+rl_keydir(rowlog_t *rl)
+{
+	return rl->kd;
+}
+
+int
+rl_attach(rowlog_t *rl, manifest_t *mf)
+{
+	if (rl->mf != NULL || mf == NULL)
+		return XTC_E_INVAL;
+	rl->mf = mf;
+	return XTC_OK;
+}
+
+uint64_t
+rl_boundary(const rowlog_t *rl)
+{
+	return rl->mf != NULL ? mf_boundary(rl->mf) : 0;
+}
+
+uint64_t
+rl_nursery_rows(rowlog_t *rl)
+{
+	return kd_delta_rows(rl->kd);
+}
+
+static int g_flush_failat;   /* test hook: the flush row to fail, 1-based */
+
+int
+rl_flush_fail_at(int n)
+{
+	return xtc_atomic_exchange_i32(&g_flush_failat, n, xtc_mo_relaxed);
+}
+
+/* The flush's row source: the frame's version, and its number noted
+ * for the free after the install. */
+static int
+rl_flush_row(void *ctx, uint32_t frame, run_row_t *row)
+{
+	rowlog_t *rl = ctx;
+	rl_frame_t *f = rl_frame(rl, frame);
+	uint32_t *nv;
+
+	if (xtc_atomic_load_i32(&g_flush_failat, xtc_mo_relaxed) > 0 &&
+	    xtc_atomic_fetch_sub_i32(&g_flush_failat, 1, xtc_mo_relaxed) == 1)
+		return XTC_E_IO;
+	if (f == NULL || f->tid != row->tableid || f->rid != row->rowid ||
+	    f->len > RUN_REC_MAX)
+		return XTC_E_INTERNAL;
+	if (rl->nfrz == rl->capfrz) {
+		uint32_t cap = rl->capfrz ? rl->capfrz * 2u : 1024u;
+		if ((nv = xtc_realloc(rl->frz, cap * sizeof *nv)) == NULL)
+			return XTC_E_NOMEM;
+		rl->frz = nv;
+		rl->capfrz = cap;
+	}
+	rl->frz[rl->nfrz++] = frame;
+	row->commit_ts = f->ts;
+	row->self_wa = 0;
+	row->flags = f->flags & RL_F_DELETED ? RUN_F_DELETED : 0;
+	row->len = (uint16_t)f->len;
+	row->rec = f->rec;
+	return XTC_OK;
+}
+
+/* After an installed flush: free the frozen frames.  Each under its
+ * RID's stripe: a reader that took the frame from the frozen delta
+ * holds that stripe until its copy is done. */
+static void
+rl_flush_free(rowlog_t *rl)
+{
+	rl_frame_t *f;
+	xtc_amutex_t *m;
+	uint32_t i;
+
+	for (i = 0; i < rl->nfrz; i++) {
+		if ((f = rl_frame(rl, rl->frz[i])) == NULL)
+			continue;
+		m = rl_stripe(rl, f->tid, f->rid);
+		rl_lock(m);
+		rl_unlock(m);
+		rl_num_put(rl, rl->frz[i]);
+	}
+	rl->nfrz = 0;
+}
+
+int
+rl_flush(rowlog_t *rl, uint64_t (*boundary_fn)(void *ctx), void *bctx)
+{
+	int rc;
+
+	if (rl->mf == NULL)
+		return XTC_E_INVAL;
+	rl->nfrz = 0;
+	/* A frozen delta a failed flush left: retry it first. */
+	if (kd_has_frozen(rl->kd))
+		rc = mf_flush_frozen(rl->mf, rl_flush_row, rl);
+	else
+		rc = mf_flush(rl->mf, rl_flush_row, rl, boundary_fn, bctx);
+	/* The run is installed (XTC_OK, or XTC_E_IO past the rename, when
+	 * the frozen delta is dropped too): its rows are read from it now.
+	 * Otherwise the delta stays frozen and its frames stay theirs. */
+	if (!kd_has_frozen(rl->kd))
+		rl_flush_free(rl);
+	rl->nfrz = 0;
+	return rc;
 }
 
 uint64_t

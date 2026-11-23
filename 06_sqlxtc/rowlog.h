@@ -24,8 +24,10 @@
  *	never read: every read takes the frame through the RID's own
  *	lookup under the RID's lock.
  *
- *	Phase (b) keeps every row of the delta resident: no flush to runs
- *	yet in this file's callers, no eviction (phase e).
+ *	A RID no delta holds is looked up in the runs of the attached
+ *	manifest (rl_attach), newest first.  Rows of the delta stay resident
+ *	until a flush writes them to a run (rl_flush); there is no row cache
+ *	yet (phase e).
  */
 
 #ifndef SQLXTC_ROWLOG_H
@@ -40,10 +42,12 @@ extern "C" {
 #define RL_F_DELETED 0x01u          /* the version is a tombstone */
 
 typedef struct rowlog rowlog_t;
+struct manifest;
 
 /* Create an empty store.  XTC_OK or XTC_E_NOMEM. */
 int  rl_create(rowlog_t **out);
-/* Free every frame.  NB: no install or read may be running. */
+/* Free every frame, and close the attached manifest (and its runs).
+ * NB: no install or read may be running. */
 void rl_destroy(rowlog_t *rl);
 
 /*
@@ -114,6 +118,31 @@ int  rl_prev(rowlog_t *rl, uint32_t tid, int64_t upto, int64_t *rid);
  * 32 ordered probes.
  */
 int  rl_max_tid(rowlog_t *rl, uint32_t below, uint32_t *tid);
+
+/*
+ * The durable stage (STORAGE_DESIGN 9.2).  rl_attach gives the store
+ * its manifest (mf_open over the store's keydir, rl_keydir): from then
+ * on a RID no delta holds is looked up in the manifest's runs, newest
+ * first.  rl_flush freezes the nursery (the active delta), writes it
+ * into a new run at level n0 and installs it with the flush boundary
+ * boundary_fn returns, then frees the frozen frames; it returns
+ * mf_flush's code (a frozen delta a failed flush left is retried
+ * first, with its own boundary).  NB: XTC_E_IO after the manifest's
+ * rename means the install may be durable: the caller must fail-stop
+ * its log (wal_fail_stop).  One flusher at a time.
+ */
+struct keydir;
+struct keydir *rl_keydir(rowlog_t *rl);
+/* The store owns mf from here: rl_destroy closes it. */
+int  rl_attach(rowlog_t *rl, struct manifest *mf);
+int  rl_flush(rowlog_t *rl, uint64_t (*boundary_fn)(void *ctx), void *bctx);
+/* Test hook: the n-th row the next flushes write fails (the run is
+ * abandoned, the delta stays frozen); 0 disarms.  Returns the old n. */
+int  rl_flush_fail_at(int n);
+/* The installed manifest's flush boundary (0 when not attached), and the
+ * rows in the nursery. */
+uint64_t rl_boundary(const rowlog_t *rl);
+uint64_t rl_nursery_rows(rowlog_t *rl);
 
 /* Versions held, and record bytes held (frame memory, approximately). */
 uint64_t rl_rows(const rowlog_t *rl);

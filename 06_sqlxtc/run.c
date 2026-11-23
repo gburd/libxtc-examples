@@ -889,6 +889,108 @@ run_find(run_t *r, uint32_t tableid, int64_t rowid, uint64_t *rank,
 	return XTC_OK;
 }
 
+/* Load chunk ci (absolute index) of the run into chunk: XTC_OK or
+ * XTC_E_IO. */
+static int
+rr_chunk(run_t *r, uint32_t ci, uint8_t *chunk)
+{
+	const uint8_t *c = r->chk + (size_t)ci * RUN_CHK_ENT;
+	uint32_t len = g16(c + 12);
+	int rc;
+
+	if (len > RUN_CHUNK_MAX)
+		return XTC_E_IO;
+	if ((rc = rr_ftr(r, g32(c + 8), chunk, len)) != XTC_OK)
+		return rc;
+	if (!ef_chunk_valid(chunk, len) ||
+	    ef_chunk_first(chunk) != (int64_t)g64(c))
+		return XTC_E_IO;
+	return XTC_OK;
+}
+
+int
+run_seek(run_t *r, uint32_t tableid, int64_t rowid, int dir, int64_t *found)
+{
+	uint8_t chunk[RUN_CHUNK_MAX];
+	const uint8_t *e = rr_table(r, tableid);
+	int64_t lo, hi;
+	uint32_t c0, nc, a, b, m, n, k, ci;
+	int rc;
+
+	if (e == NULL)
+		return XTC_E_NOTFOUND;
+	lo = (int64_t)g64(e + 24);
+	hi = (int64_t)g64(e + 32);
+	if (dir > 0 ? rowid > hi : rowid < lo)
+		return XTC_E_NOTFOUND;
+	if (dir > 0 ? rowid <= lo : rowid >= hi) {
+		*found = dir > 0 ? lo : hi;
+		return XTC_OK;
+	}
+	/* Here lo < rowid < hi.  The last chunk whose first rowid is <=
+	 * rowid holds the predecessor or the place of the successor. */
+	c0 = g32(e + 16);
+	nc = g32(e + 20);
+	a = 0;
+	b = nc;
+	while (b - a > 1) {
+		m = a + (b - a) / 2;
+		if ((int64_t)g64(r->chk + (size_t)(c0 + m) * RUN_CHK_ENT) <= rowid)
+			a = m;
+		else
+			b = m;
+	}
+	ci = a;
+	if ((rc = rr_chunk(r, c0 + ci, chunk)) != XTC_OK)
+		return rc;
+	n = ef_chunk_count(chunk);
+	/* Binary search the chunk's rowids (ef_chunk_get is a select). */
+	a = 0;
+	b = n;
+	while (a < b) {                   /* first rank with rowid >= target */
+		m = a + (b - a) / 2;
+		if (ef_chunk_get(chunk, m) < rowid)
+			a = m + 1;
+		else
+			b = m;
+	}
+	k = a;
+	if (dir < 0) {
+		if (k < n && ef_chunk_get(chunk, k) == rowid) {
+			*found = rowid;
+			return XTC_OK;
+		}
+		/* k > 0: the chunk's first rowid is <= rowid. */
+		*found = ef_chunk_get(chunk, k - 1u);
+		return XTC_OK;
+	}
+	if (k < n) {
+		*found = ef_chunk_get(chunk, k);
+		return XTC_OK;
+	}
+	/* Past this chunk: the next one's first rowid (rowid < hi, so the
+	 * table has a next chunk). */
+	if (ci + 1u >= nc)
+		return XTC_E_IO;
+	*found = (int64_t)g64(r->chk + (size_t)(c0 + ci + 1u) * RUN_CHK_ENT);
+	return XTC_OK;
+}
+
+int
+run_max_tid(const run_t *r, uint32_t below, uint32_t *tid)
+{
+	uint32_t i, t;
+
+	for (i = r->ntbl; i > 0; i--) {
+		t = g32(r->tbl + (size_t)(i - 1u) * RUN_TBL_ENT);
+		if (t < below) {
+			*tid = t;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* 1 if the n-slot array of data page p is well formed: it fits, and
  * every offset leaves room for a row header between the array's end
  * and the previous record's start (the page end for slot 0), so the

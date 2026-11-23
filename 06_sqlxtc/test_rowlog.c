@@ -22,6 +22,12 @@
  *	           store fails every read;
  *	  dense    rl_prev at every bound over a seeded subset of 64
  *	           consecutive rowids;
+ *	  flush    the model again over a manifest, with nursery flushes to
+ *	           runs between rounds: every read is the newest version of
+ *	           the active delta, the frozen one and the runs; a
+ *	           tombstone over a run's copy is never forgotten; a reopen
+ *	           over the manifest finds no version newer than the model's,
+ *	           and a dropped table's run rows read as absent;
  *	  threads  four threads install into one table while two read it;
  *	           a reader never sees a version older than one it saw
  *	           before for the same RID, nor a record of another RID.
@@ -36,7 +42,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bufmgr.h"
+#include "btnode.h"
+#include "manifest.h"
 #include "rowlog.h"
+#include "wal.h"
 #include "xtc.h"
 #include "xtc_atomic.h"
 #include "t_tmp.h"
@@ -64,6 +74,9 @@ rid_of(int i)
 		return INT64_MAX;
 	return (int64_t)(i - NR / 2) * 1000003;
 }
+
+static int64_t ts_rid;
+static int g_flushing;
 
 /* Check every RID and the per-table walk against the reference. */
 static void
@@ -120,8 +133,20 @@ check_all(rowlog_t *rl)
 			}
 		}
 	}
-	CK(rl_rows(rl) == rows);
-	CK(rl_bytes(rl) == bytes);
+	if (!g_flushing) {
+		CK(rl_rows(rl) == rows);
+		CK(rl_bytes(rl) == bytes);
+	}
+}
+
+/* check_all over a store with runs: the frame counts then cover only
+ * the nursery. */
+static void
+check_rows(rowlog_t *rl)
+{
+	g_flushing = 1;
+	check_all(rl);
+	g_flushing = 0;
 }
 
 static void
@@ -339,6 +364,199 @@ t_threads(void)
 	rl_destroy(g_rl);
 }
 
+/* ---- the durable stage: the model again, with flushes ---- */
+
+static char g_mdir[300];
+static uint64_t g_fb;
+
+static uint64_t
+fl_boundary(void *ctx)
+{
+	(void)ctx;
+	return ++g_fb;
+}
+
+
+static bm_t *
+fl_bm(void)
+{
+	bm_opts_t o = BM_OPTS_DEFAULT;
+	char p[400];
+	bm_t *bm = NULL;
+
+	snprintf(p, sizeof p, "%s/pages", g_mdir);
+	o.path = p;
+	o.n_frames = 64;
+	o.cksum_off = BTNODE_CKSUM_OFF;
+	o.cksum = wal_crc32c;
+	CK(bm_create(&o, &bm) == XTC_OK);
+	return bm;
+}
+
+/* A row log attached to the manifest in g_mdir. */
+static rowlog_t *
+fl_open(bm_t *bm, manifest_t **mf)
+{
+	rowlog_t *rl = NULL;
+
+	CK(rl_create(&rl) == XTC_OK);
+	if (rl == NULL)
+		return NULL;
+	CK(mf_open(g_mdir, bm, rl_keydir(rl), mf) == XTC_OK);
+	CK(*mf != NULL && rl_attach(rl, *mf) == XTC_OK);
+	return rl;
+}
+
+/*
+ * The model of t_model, with a flush after some rounds: rows then live
+ * in the frozen delta, in runs, or in the new delta over older run
+ * copies, and every read must still see the newest version.  Then the
+ * store is closed with rows still in the nursery and reopened over the
+ * same manifest: the runs answer for every flushed row.
+ */
+static void
+t_flush(uint64_t seed)
+{
+	bm_t *bm;
+	manifest_t *mf = NULL;
+	rowlog_t *rl;
+	uint8_t rec[64], buf[64];
+	rl_ver_t v;
+	int round, n, t, i, j, flushed = 0;
+	uint64_t ts;
+
+	xtc_rand_seed(seed);
+	memset(g_ref, 0, sizeof g_ref);
+	t_tmpl(g_mdir, sizeof g_mdir, "rlflush");
+	CK(mkdtemp(g_mdir) != NULL);
+	if ((bm = fl_bm()) == NULL || (rl = fl_open(bm, &mf)) == NULL)
+		return;
+	for (round = 0; round < 30; round++) {
+		for (n = 0; n < 100; n++) {
+			struct ref *r;
+			uint32_t len;
+			uint8_t fl;
+			t = (int)(xtc_rand_u64() % NT);
+			i = (int)(xtc_rand_u64() % NR);
+			r = &g_ref[t][i];
+			ts = 1 + (uint64_t)round * 1000 + xtc_rand_u64() % 1000;
+			len = (uint32_t)(xtc_rand_u64() % sizeof rec);
+			for (j = 0; j < (int)len; j++)
+				rec[j] = (uint8_t)xtc_rand_u64();
+			fl = xtc_rand_u64() % 5 == 0 ? RL_F_DELETED : 0;
+			CK(rl_install(rl, g_tid[t], rid_of(i), ts, fl, rec, len,
+			    RL_NEWER) == (ts > r->ts));
+			if (ts > r->ts) {
+				r->ts = ts;
+				r->flags = fl;
+				r->len = len;
+				memcpy(r->rec, rec, len);
+			}
+		}
+		if (round % 3 == 2) {
+			CK(rl_flush(rl, fl_boundary, NULL) == XTC_OK);
+			CK(rl_nursery_rows(rl) == 0 && rl_boundary(rl) == g_fb);
+			CK(rl_rows(rl) == 0);   /* the flushed frames are freed */
+			flushed++;
+		}
+		check_rows(rl);
+	}
+	/* Flush, then over every run copy: an older install is refused (the
+	 * run's version is newer), and a tombstone is installed, then GC's
+	 * forget is asked for it with and without a frozen delta: it must
+	 * refuse every time, or the run's copy would come back.  (The last
+	 * round flushed: an empty nursery installs nothing.) */
+	n = rl_flush(rl, fl_boundary, NULL);
+	CK(n == XTC_OK || n == XTC_E_NOTFOUND);
+	for (t = 0; t < NT; t++)
+		for (i = 0; i < NR; i++) {
+			struct ref *r = &g_ref[t][i];
+			if (r->ts == 0)
+				continue;
+			CK(rl_install(rl, g_tid[t], rid_of(i), r->ts - 1, 0, "o",
+			    1, RL_NEWER) == 0);
+			ts = r->ts + 100000;
+			CK(rl_install(rl, g_tid[t], rid_of(i), ts, RL_F_DELETED,
+			    NULL, 0, RL_NEWER) == 1);
+			r->ts = ts;
+			r->flags = RL_F_DELETED;
+			r->len = 0;
+			CK(rl_forget(rl, g_tid[t], rid_of(i), ts) == 0);
+		}
+	check_rows(rl);
+	/* The tombstones frozen (a flush that fails at its first row keeps
+	 * the delta frozen), and a newer tombstone over each: still kept. */
+	/* Fresh live versions of a third of the rows, then a flush that fails
+	 * at its first row: those rows are in the frozen delta alone, and
+	 * every read must find them there, the walks too. */
+	for (t = 0; t < NT; t++)
+		for (i = 0; i < NR; i += 3) {
+			struct ref *r = &g_ref[t][i];
+			ts = r->ts + 7;
+			CK(rl_install(rl, g_tid[t], rid_of(i), ts, 0, "live", 4,
+			    RL_NEWER) == 1);
+			r->ts = ts;
+			r->flags = 0;
+			r->len = 4;
+			memcpy(r->rec, "live", 4);
+		}
+	/* And rows of a table no run holds, every other one a tombstone. */
+	for (i = 0; i < 20; i++)
+		CK(rl_install(rl, 50, i * 10, 900000, i % 2 ? RL_F_DELETED : 0,
+		    "f", 1, RL_NEWER) == 1);
+	rl_flush_fail_at(1);
+	CK(rl_flush(rl, fl_boundary, NULL) != XTC_OK);
+	check_rows(rl);
+	/* Frozen only: found by a get and the walks; a newer tombstone over
+	 * one is kept by GC's forget (the frozen copy would come back). */
+	for (i = 0, n = 0; rl_next(rl, 50, i * 10, &v, NULL, 0) == 1;
+	    i = (int)(v.rid / 10) + 1, n++)
+		CK(v.rid % 20 == 0 ? v.flags == 0 : v.flags == RL_F_DELETED);
+	CK(n == 20);
+	CK(rl_prev(rl, 50, 55, &ts_rid) == 1 && ts_rid == 50);
+	CK(rl_prev(rl, 50, INT64_MAX, &ts_rid) == 1 && ts_rid == 190);
+	CK(rl_install(rl, 50, 0, 900001, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_forget(rl, 50, 0, 900001) == 0);
+	CK(rl_get(rl, 50, 0, &v, NULL, 0) == 1 && v.ts == 900001);
+	for (t = 0; t < NT; t++)
+		for (i = 0; i < NR; i++) {
+			struct ref *r = &g_ref[t][i];
+			if (r->ts == 0)
+				continue;
+			ts = r->ts + 1;
+			CK(rl_install(rl, g_tid[t], rid_of(i), ts, RL_F_DELETED,
+			    NULL, 0, RL_NEWER) == 1);
+			r->ts = ts;
+			r->flags = RL_F_DELETED;
+			r->len = 0;
+			CK(rl_forget(rl, g_tid[t], rid_of(i), ts) == 0);
+		}
+	check_rows(rl);
+	CK(rl_flush(rl, fl_boundary, NULL) == XTC_OK);   /* the frozen retry */
+	check_rows(rl);
+	/* Reopen: the nursery is gone (a crash lost it; the engine replays
+	 * it from the WAL), the runs answer the rest, newest run first. */
+	rl_destroy(rl);
+	if ((rl = fl_open(bm, &mf)) == NULL)
+		return;
+	for (t = 0; t < NT; t++)
+		for (i = 0; i < NR; i++)
+			if (rl_get(rl, g_tid[t], rid_of(i), &v, buf, sizeof buf) ==
+			    1)
+				CK(v.ts <= g_ref[t][i].ts);
+	/* A dropped table's rows in runs read as absent. */
+	(void)rl_drop_table(rl, g_tid[1]);
+	for (i = 0; i < NR; i++)
+		CK(rl_get(rl, g_tid[1], rid_of(i), &v, NULL, 0) == 0);
+	CK(rl_next(rl, g_tid[1], INT64_MIN, &v, NULL, 0) == 0);
+	CK(rl_prev(rl, g_tid[1], INT64_MAX, &ts_rid) == 0);
+	CK(!rl_broken(rl));
+	rl_destroy(rl);
+	bm_destroy(bm);
+	printf("  flush: %d flushes, every read the newest of delta, frozen "
+	    "and runs\n", flushed);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -348,6 +566,7 @@ main(int argc, char **argv)
 	t_prev_dense(seed);
 	t_model(seed);
 	t_model(seed + 1);
+	t_flush(seed + 2);
 	t_threads();
 	if (g_fail) {
 		fprintf(stderr, "FAIL: test_rowlog (seed %#llx)\n",

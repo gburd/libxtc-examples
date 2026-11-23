@@ -180,6 +180,7 @@ t_roundtrip(void)
 	struct stat sb;
 	uint64_t rank;
 	uint32_t page;
+	int64_t rank_f;
 	bm_t *bm;
 	int n, i, bad = 0, absent = 0;
 
@@ -211,6 +212,40 @@ t_roundtrip(void)
 			absent++;
 	}
 	CK(bad == 0 && absent == 0);
+	/* Ordered probes: at each row, one past it and one before it, the
+	 * successor and the predecessor within the row's table. */
+	for (i = 0; i < n; i++) {
+		int64_t f, q;
+		int j, d, want;
+		for (d = -1; d <= 1; d++) {
+			if ((d < 0 && g_rows[i].rid == INT64_MIN) ||
+			    (d > 0 && g_rows[i].rid == INT64_MAX))
+				continue;
+			q = g_rows[i].rid + d;
+			/* successor */
+			for (want = -1, j = 0; j < n; j++)
+				if (g_rows[j].tid == g_rows[i].tid &&
+				    g_rows[j].rid >= q) { want = j; break; }
+			f = 0;
+			j = run_seek(r, g_rows[i].tid, q, 1, &f);
+			if (want < 0 ? j != XTC_E_NOTFOUND :
+			    (j != XTC_OK || f != g_rows[want].rid))
+				bad++;
+			/* predecessor */
+			for (want = -1, j = 0; j < n; j++)
+				if (g_rows[j].tid == g_rows[i].tid &&
+				    g_rows[j].rid <= q) want = j;
+			j = run_seek(r, g_rows[i].tid, q, -1, &f);
+			if (want < 0 ? j != XTC_E_NOTFOUND :
+			    (j != XTC_OK || f != g_rows[want].rid))
+				bad++;
+		}
+	}
+	CK(bad == 0);
+	CK(run_seek(r, 2, 0, 1, &rank_f) == XTC_E_NOTFOUND);
+	CK(run_max_tid(r, UINT32_MAX, &page) == 1 && page == 0xFFFFFFFDu);
+	CK(run_max_tid(r, 0xFFFFFFFDu, &page) == 1 && page == 300);
+	CK(run_max_tid(r, 1, &page) == 0);
 	CK(run_get(r, 2, 1, &o, buf, sizeof buf) == XTC_E_NOTFOUND);
 	/* Table 1 starts at rowid 2, the one-row table holds rowid 2. */
 	CK(!run_may_hold(r, 2, 2) && run_may_hold(r, 1, 2) &&

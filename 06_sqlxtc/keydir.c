@@ -509,6 +509,20 @@ kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
 	    tid, rid, frame);
 }
 
+int
+kd_delta_get_active(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	return kd_delta_get1(xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire),
+	    tid, rid, frame);
+}
+
+int
+kd_delta_get_frozen(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	return kd_delta_get1(xtc_atomic_load_ptr(&kd->frozen, xtc_mo_acquire),
+	    tid, rid, frame);
+}
+
 uint64_t
 kd_delta_rows(keydir_t *kd)
 {
@@ -647,6 +661,15 @@ kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n)
 	if (old != NULL)
 		xtc_rcu_retire(old, xtc_free);
 	return XTC_OK;
+}
+
+run_t *const *
+kd_runs_get(keydir_t *kd, uint32_t *n)
+{
+	struct kd_runs *rs = xtc_atomic_load_ptr(&kd->runs, xtc_mo_acquire);
+
+	*n = rs != NULL ? rs->n : 0;
+	return rs != NULL ? rs->r : NULL;
 }
 
 int

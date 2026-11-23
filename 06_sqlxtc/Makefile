@@ -64,7 +64,7 @@ CFLAGS  += $(LIBURING_INC)
 LDFLAGS  = $(XTC_LDFLAGS) $(XTC_BUILD)/libxtc.a -pthread -ldl -lm \
            $(LIBURING_LDFLAGS)
 
-SRCS = main.c quack.c db.c conn.c engine.c metrics.c sql_parse.c admin.c xstore.c rowlog.c keydir.c run.c ef.c xlog.c wal.c bufmgr.c btree.c btnode.c
+SRCS = main.c quack.c db.c conn.c engine.c metrics.c sql_parse.c admin.c xstore.c rowlog.c keydir.c manifest.c run.c ef.c xlog.c wal.c bufmgr.c btree.c btnode.c
 OBJS = $(SRCS:.c=.o)
 
 # Lime-generated parser + vectorized executor.  The engine is native
@@ -79,7 +79,7 @@ override CFLAGS += -MMD -MP
 
 # The row log under xstore.c (STORAGE_DESIGN phase b): every object that
 # links xstore.o links these too.
-RL_OBJ = rowlog.o keydir.o run.o ef.o
+RL_OBJ = rowlog.o keydir.o manifest.o run.o ef.o
 
 # The full native SQL engine, for storage-engine tests that drive the
 # B-tree through the native sx_* SQL API (sx_open_bt).  No SQLite.
@@ -364,8 +364,8 @@ test-keydir: test_keydir
 
 # The row log's current-version store (rowlog.c, STORAGE_DESIGN 3.5, 5.4).
 test: test-rowlog
-test_rowlog: test_rowlog.c rowlog.o keydir.o run.o ef.o bufmgr.o
-	$(CC) $(CFLAGS) -o $@ test_rowlog.c rowlog.o keydir.o run.o ef.o bufmgr.o $(LDFLAGS)
+test_rowlog: test_rowlog.c rowlog.o keydir.o manifest.o run.o ef.o bufmgr.o wal.o
+	$(CC) $(CFLAGS) -o $@ test_rowlog.c rowlog.o keydir.o manifest.o run.o ef.o bufmgr.o wal.o $(LDFLAGS)
 
 test-rowlog: test_rowlog
 	./test_rowlog
