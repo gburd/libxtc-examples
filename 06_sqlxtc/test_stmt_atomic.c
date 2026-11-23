@@ -21,9 +21,10 @@
  *	      read yields NULL and fails no step: only the read-error check
  *	      at the statement's end fails it;
  *	  (b) a UNIQUE or PRIMARY KEY violation met by a later row, by a
- *	      later tuple of an INSERT VALUES, or by the new row of a
- *	      one-row UPDATE that moves the primary key (the old row's
- *	      tombstone is written first);
+ *	      later tuple of an INSERT VALUES (including a key that repeats
+ *	      only within the statement), or by the new row of a one-row
+ *	      UPDATE that moves the primary key (the old row's tombstone is
+ *	      written first);
  *	  (c) a row too large to store met by a later row (sqlxtc enforces
  *	      no NOT NULL or type constraint; this is its row-level error);
  *	  (d) a kill of the connection's proc that lands while the statement
@@ -478,6 +479,10 @@ main(void)
 	/* The second tuple's c = 9 is row 3's; the moved row's c = 7 is
 	 * row 2's. */
 	case_fail(db, "(b)", "INSERT INTO u VALUES(5, 20), (6, 9)", 0);
+	/* A key that repeats within the statement and nowhere else. */
+	case_fail(db, "(b)", "INSERT INTO d VALUES(20, 1), (21, 2), (20, 3)",
+	    0);
+	case_fail(db, "(b)", "INSERT INTO d SELECT 50, v FROM s", 0);
 	case_fail(db, "(b)", "UPDATE u SET k = 50, c = 7 WHERE k = 1", 0);
 	/* (c): row 3's p, 2500 bytes, doubles past the 4096-byte row;
 	 * rows 1 and 2 come first and fit. */
