@@ -289,6 +289,7 @@ struct bt {
 	                               * replaces an 8 KiB stack array that made
 	                               * every internal split fail on > 8 KiB
 	                               * pages */
+	void             *user;        /* bt_set_user */
 	xtc_arwlock_t    *smo;         /* serializes structure-modification (splits
 	                               * and root growth).  Parking-safe so a
 	                               * splitter may park on page I/O without
@@ -1003,6 +1004,18 @@ void
 bt_set_close_hook(void (*fn)(bt_t *))
 {
 	xtc_atomic_store_ptr(&bt_close_hook, fn, xtc_mo_release);
+}
+
+void
+bt_set_user(bt_t *bt, void *p)
+{
+	xtc_atomic_store_ptr(&bt->user, p, xtc_mo_release);
+}
+
+void *
+bt_user(const bt_t *bt)
+{
+	return xtc_atomic_load_ptr(&((bt_t *)bt)->user, xtc_mo_acquire);
 }
 
 void

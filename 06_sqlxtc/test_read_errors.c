@@ -434,7 +434,9 @@ case_autorowid(sx_db *db)
 	}
 	CK(n < 1000 && errs > 0 && rc == SX_OK);
 	CK(one_int(db, "SELECT count(*) FROM a") == 3);
-	CK(one_int(db, "SELECT v FROM a WHERE k = 3") == 9);
+	/* A failed attempt may have used up an auto-rowid (as SQLite's
+	 * may), so the row is found by its value, past the two others. */
+	CK(one_int(db, "SELECT count(*) FROM a WHERE v = 9 AND k > 2") == 1);
 	/* The morsel-parallel scan bounds its rowid span by the same read:
 	 * failed, it is an error, never an empty table. */
 	xstore_row_read_fail_at(1);

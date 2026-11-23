@@ -59,6 +59,7 @@
 #include <strings.h>     /* strcasecmp: SQL table names are case-insensitive */
 
 #include "btree.h"
+#include "rowlog.h"
 #include "wal.h"
 #include "xlog.h"
 #include "xtc.h"
@@ -85,6 +86,7 @@
 /* slot 10 (XS_LK_SNAP, the snapshot registry) retired: lock-free now */
 #define XS_LK_COMMIT 11u /* commit validation + timestamp + in-flight registry */
 #define XS_LK_DDL  12u  /* one DDL statement at a time (xstore_ddl_lock) */
+#define XS_LK_RL   13u  /* a tree's row log: its creation and load (xs_rl) */
 static uint64_t g_cat_locks; /* XS_LK_CAT acquisitions (metric) */
 static uint64_t g_cat_scans; /* catalog-tree scans (metric) */
 /*
@@ -1667,10 +1669,12 @@ static void xs_rowid_hw_forget(bt_t *bt);
 
 static void xs_idx_dead_forget(bt_t *bt);
 static void xs_idx_cache_forget_locked(bt_t *bt);
+static void xs_rl_drop(bt_t *bt);
 static void
 xstore_cat_forget(bt_t *bt)
 {
 	int i;
+	xs_rl_drop(bt);
 	xs_rowid_hw_forget(bt);
 	xs_idx_dead_forget(bt);
 	xs_cat_lock();
@@ -2194,36 +2198,180 @@ xs_idx_tuple_eq(const struct xs_idx_rt *e, const uint8_t *ra, int la,
 	return na >= 0 && na == nb && memcmp(ta, tb, (size_t)na) == 0;
 }
 
+/*
+ * The tree's row log (rowlog.h): the newest committed version of every
+ * row, which the point reads use instead of a walk over the row's
+ * version keys.  Every apply installs into it (xs_put_ts, xs_commit_ctx)
+ * as well as into the tree; the tree still holds every version, so a
+ * snapshot older than a row's current version reads the tree.
+ *
+ * A tree gets its row log on first use, loaded from the tree (the
+ * newest version of each row, a tombstone included).  Every writer asks
+ * for it before it changes the tree, and creation holds XS_LK_RL, so no
+ * write bypasses a published row log.  Recovery writes the tree
+ * directly, so it drops the row log (xs_rl_drop) and the next use loads
+ * the recovered tree.  The bt close hook frees it.
+ */
+/* Load every row's newest version from `bt` into rl.  XTC_OK or the
+ * read's error (counted).  The cursor is parked across each install:
+ * an install may park, and no B-tree latch is held across one. */
+static int
+xs_rl_load(bt_t *bt, rowlog_t *rl)
+{
+	bt_cursor_t *cur = NULL;
+	uint8_t startk[XS_VKLEN], vbuf[1 + XS_VMAX];
+	uint32_t last_tid = 0;
+	int64_t last_rid = 0;
+	int have_last = 0, rc;
+
+	enc_vkey(0, INT64_MIN, ~(uint64_t)0, startk);
+	if ((rc = bt_cursor_open(bt, startk, XS_VKLEN, &cur)) != XTC_OK)
+		return xs_rd_count(rc);
+	for (;;) {
+		const void *k = NULL, *vv = NULL;
+		uint16_t klen = 0, vl = 0;
+		const uint8_t *kb;
+		uint32_t tid;
+		int64_t rid;
+		uint64_t ts;
+		uint8_t flags;
+
+		if ((rc = bt_cursor_next(cur, &k, &klen, &vv, &vl)) != XTC_OK) {
+			if (rc == XTC_E_NOTFOUND)
+				rc = XTC_OK;
+			break;
+		}
+		/* Index entries: seek past their whole namespace. */
+		if (klen >= 1 && ((const uint8_t *)k)[0] == XS_IDX_LEAD) {
+			uint8_t past = XS_IDX_LEAD + 1;
+			bt_cursor_close(cur);
+			cur = NULL;
+			if ((rc = bt_cursor_open(bt, &past, 1, &cur)) != XTC_OK)
+				break;
+			continue;
+		}
+		if (klen != XS_VKLEN)
+			continue;
+		kb = (const uint8_t *)k;
+		tid = dec_tableid(kb);
+		rid = dec_rowid(kb);
+		if (tid == XS_STAGE_TID ||
+		    (have_last && tid == last_tid && rid == last_rid))
+			continue;            /* staging, or an older version */
+		last_tid = tid;
+		last_rid = rid;
+		have_last = 1;
+		ts = dec_ts(kb);
+		if (vl > sizeof vbuf)
+			vl = (uint16_t)sizeof vbuf;
+		if (vl > 0)
+			memcpy(vbuf, vv, vl);
+		flags = vl >= 1 ? vbuf[0] : 0;
+		if ((rc = bt_cursor_park(cur)) != XTC_OK)
+			break;
+		rc = rl_install(rl, tid, rid, ts, flags & XS_F_DELETED, vbuf + 1,
+		    vl > 1 ? (uint32_t)vl - 1u : 0u, RL_NEWER);
+		if (rc < 0)
+			break;
+		if ((rc = bt_cursor_resume(cur)) != XTC_OK)
+			break;
+	}
+	if (cur != NULL)
+		bt_cursor_close(cur);
+	return xs_rd_count(rc);
+}
+
+/* bt's row log, created and loaded on first use: NULL if it cannot be
+ * (*err gets XTC_E_NOMEM or the load's read error). */
+static rowlog_t *
+xs_rl(bt_t *bt, int *err)
+{
+	rowlog_t *rl = bt_user(bt);
+	int rc = XTC_OK;
+
+	if (rl != NULL)
+		return rl;
+	xs_lk(XS_LK_RL);
+	if ((rl = bt_user(bt)) == NULL) {
+		bt_set_close_hook(xstore_cat_forget);
+		rc = rl_create(&rl);
+		if (rc == XTC_OK)
+			rc = xs_rl_load(bt, rl);
+		if (rc != XTC_OK) {
+			/* An unread tree gives no row log: the caller fails. */
+			rl_destroy(rl);
+			rl = NULL;
+			if (err != NULL)
+				*err = rc;
+		} else {
+			bt_set_user(bt, rl);
+		}
+	}
+	xs_unlk(XS_LK_RL);
+	return rl;
+}
+
+/* Forget bt's row log (recovery rewrote the tree under it, or the tree
+ * closes).  NB: nothing may be using it. */
+static void
+xs_rl_drop(bt_t *bt)
+{
+	rowlog_t *rl = bt_user(bt);
+
+	bt_set_user(bt, NULL);
+	rl_destroy(rl);
+}
+
+/* Install an applied version into bt's row log.  XTC_OK, or an error:
+ * the row log then refuses every read (rl_broken), since it may miss
+ * a committed version. */
+static int
+xs_rl_put(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts, int deleted,
+    const void *rec, int len)
+{
+	rowlog_t *rl = bt_user(bt);
+	int rc;
+
+	if (rl == NULL)
+		return XTC_E_INTERNAL;     /* the writer asked for it first */
+	rc = rl_install(rl, tid, rid, ts, deleted ? RL_F_DELETED : 0,
+	    deleted ? NULL : rec, deleted || len < 0 ? 0u : (uint32_t)len,
+	    RL_NEWER);
+	return rc < 0 ? rc : XTC_OK;
+}
+
+/* The newest committed version of (tableid, rowid): 1 with *v and up
+ * to cap record bytes in rec, 0 if the row has none, or the XTC_E_*
+ * code of a row log that cannot answer (not counted: the caller does,
+ * as it did a failed tree read). */
+static int
+xs_rl_get(bt_t *bt, uint32_t tableid, int64_t rowid, rl_ver_t *v,
+    void *rec, int cap)
+{
+	rowlog_t *rl;
+	int rc = XTC_E_IO;
+
+	if ((rl = xs_rl(bt, &rc)) == NULL)
+		return rc;
+	return rl_get(rl, tableid, rowid, v, rec, cap > 0 ? (uint32_t)cap : 0u);
+}
+
 /* Read the newest committed record for (tableid, rowid) into `rec`
  * (capacity `cap`).  Returns the record length (>= 1) on a live row, 0
- * if absent / tombstoned, or a negative XTC_E_* code if the tree could
- * not be read.  Used to fetch a row's pre-image for index maintenance
- * and a UNIQUE candidate's key. */
+ * if absent / tombstoned, or a negative XTC_E_* code if the row log
+ * could not be read.  Used to fetch a row's pre-image for index
+ * maintenance and a UNIQUE candidate's key. */
 static int
 xs_read_rec(bt_t *bt, uint32_t tableid, int64_t rowid, uint8_t *rec, int cap)
 {
-	bt_cursor_t *cur = NULL;
-	uint8_t startk[XS_VKLEN];
-	const void *k = NULL, *vv = NULL;
-	uint16_t klen = 0, vl = 0;
-	int out = 0, rc;
-	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);   /* newest first */
-	if ((rc = bt_cursor_open(bt, startk, XS_VKLEN, &cur)) != XTC_OK)
+	rl_ver_t v;
+	int rc;
+
+	if ((rc = xs_rl_get(bt, tableid, rowid, &v, rec, cap)) <= 0)
 		return rc;
-	rc = bt_cursor_next(cur, &k, &klen, &vv, &vl);
-	if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
-		out = rc;
-	else if (rc == XTC_OK && klen == XS_VKLEN &&
-	    dec_tableid((const uint8_t *)k) == tableid &&
-	    dec_rowid((const uint8_t *)k) == rowid && vl >= 1 &&
-	    !(((const uint8_t *)vv)[0] & XS_F_DELETED)) {
-		int n = (int)vl - 1;   /* strip the flag byte */
-		if (n > cap) n = cap;
-		if (n > 0) memcpy(rec, (const uint8_t *)vv + 1, (size_t)n);
-		out = n;
-	}
-	bt_cursor_close(cur);
-	return out;
+	if (v.flags & RL_F_DELETED)
+		return 0;
+	return (int)v.len < cap ? (int)v.len : cap;
 }
 
 /* All indexes on `tableid` (runtime descriptors, copied under the cat
@@ -5280,6 +5428,9 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
 	int rc, nuq = 0, idx, prelen = 0;
 	if (n < 0) n = 0;
 	if (n > XS_VMAX) n = XS_VMAX;
+	/* The row log exists before the version is applied (xs_rl). */
+	if (xs_rl(bt, &rc) == NULL)
+		return rc == XTC_E_NOMEM ? SX_NOMEM : rc;
 	memset(&fl, 0, sizeof fl);
 	fl.tid = tableid;
 	fl.rid = rowid;
@@ -5351,6 +5502,9 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
 	if (!deleted && n > 0) memcpy(buf + 1, blob, (size_t)n);
 	rc = bt_insert(bt, key, XS_VKLEN, buf, (uint16_t)(1 + (deleted ? 0 : n)))
 	    == XTC_OK ? SX_OK : SX_ERROR;
+	if (rc == SX_OK && xs_rl_put(bt, tableid, rowid, ts, deleted, blob, n) !=
+	    XTC_OK)
+		rc = SX_ERROR;
 	/* Index entries go in BEFORE the commit leaves the in-flight set: a
 	 * concurrent UNIQUE check always sees one or the other. */
 	if (rc == SX_OK && idx)
@@ -5379,30 +5533,15 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
 static int
 xs_newer_than(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t base)
 {
-	bt_cursor_t *cur = NULL;
-	uint8_t startk[XS_VKLEN];
-	const void *k = NULL, *vv = NULL;
-	uint16_t klen = 0, vl = 0;
-	uint64_t ts = 0;
+	rl_ver_t v;
 	int rc;
-	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);   /* newest version sorts first */
-	rc = bt_cursor_open(bt, startk, XS_VKLEN, &cur);
-	if (rc == XTC_OK) {
-		rc = bt_cursor_next(cur, &k, &klen, &vv, &vl);
-		if (rc == XTC_OK && xs_row_fault())
-			rc = XTC_E_IO;
-		if (rc == XTC_OK && klen == XS_VKLEN &&
-		    dec_tableid((const uint8_t *)k) == tableid &&
-		    dec_rowid((const uint8_t *)k) == rowid)
-			ts = dec_ts((const uint8_t *)k);
-		bt_cursor_close(cur);
-	}
-	if (rc != XTC_OK && rc != XTC_E_NOTFOUND) {
-		(void)xs_rd_count(rc);
+	rc = xs_rl_get(bt, tableid, rowid, &v, NULL, 0);
+	if (rc >= 0 && xs_row_fault())
+		rc = XTC_E_IO;
+	if (rc < 0 && xs_rd_count(rc) < 0)
 		/* planted 84: the unread row has no newer version */
 		return XTC_DST_BUG(XTC_DST_BUG_WWREAD) ? 0 : rc;
-	}
-	return ts > base;
+	return rc == 1 && v.ts > base;
 }
 
 /*
@@ -6952,6 +7091,13 @@ xs_commit_ctx(xstore_ctx_t *cx)
 			(void)xs_rollback_ctx(cx);
 			return SX_ERROR;
 		}
+		/* The row log exists before the versions are applied. */
+		if (xs_rl(cx->bt, &rc) == NULL) {
+			xs_rd_err_tid(cx, cx->wbuf[0].tableid, rc);
+			(void)xs_rollback_ctx(cx);
+			return SX_ERROR;
+		}
+		rc = SX_OK;
 		/* First-committer-wins write-write check, the timestamp, and
 		 * the in-flight registration are one atomic step under the
 		 * commit lock; the log write and the apply run outside it so
@@ -7054,7 +7200,9 @@ xs_commit_ctx(xstore_ctx_t *cx)
 			buf[0] = w->deleted ? XS_F_DELETED : 0;
 			if (!w->deleted && w->len) memcpy(buf + 1, w->data, w->len);
 			if (bt_insert(cx->bt, key, XS_VKLEN, buf,
-			    (uint16_t)(1 + (w->deleted ? 0 : w->len))) != XTC_OK)
+			    (uint16_t)(1 + (w->deleted ? 0 : w->len))) != XTC_OK ||
+			    xs_rl_put(cx->bt, w->tableid, w->rowid, ts, w->deleted,
+			    w->data, (int)w->len) != XTC_OK)
 				rc = SX_ERROR;
 			else {
 				xs_idx_maintain_ts(cx->bt, w->tableid, w->rowid,
@@ -7533,34 +7681,16 @@ xstore_max_rowid_txn(struct xsql *db, uint32_t tableid, int64_t *out)
 static int
 xs_row_live(bt_t *bt, uint32_t tableid, int64_t rowid)
 {
-	bt_cursor_t *cur = NULL;
-	uint8_t startk[XS_VKLEN];
-	const void *k = NULL, *vv = NULL;
-	uint16_t klen = 0, vl = 0;
-	int live = 0, rc;
+	rl_ver_t v;
+	int rc;
 	if (bt == NULL) return 0;
-	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);   /* newest version first */
-	rc = bt_cursor_open(bt, startk, XS_VKLEN, &cur);
-	if (rc == XTC_OK) {
-		rc = bt_cursor_next(cur, &k, &klen, &vv, &vl);
-		if (rc == XTC_OK && xs_row_fault())
-			rc = XTC_E_IO;
-		if (rc != XTC_OK)
-			bt_cursor_close(cur);
-	}
-	if (rc != XTC_OK && rc != XTC_E_NOTFOUND) {
-		(void)xs_rd_count(rc);
+	rc = xs_rl_get(bt, tableid, rowid, &v, NULL, 0);
+	if (rc >= 0 && xs_row_fault())
+		rc = XTC_E_IO;
+	if (rc < 0 && xs_rd_count(rc) < 0)
 		/* planted 83: the unread row is absent, so the key is free */
 		return XTC_DST_BUG(XTC_DST_BUG_PKREAD) ? 0 : rc;
-	}
-	if (rc != XTC_OK)
-		return 0;                       /* the end of the tree */
-	if (klen == XS_VKLEN &&
-	    dec_tableid((const uint8_t *)k) == tableid &&
-	    dec_rowid((const uint8_t *)k) == rowid)
-		live = !(vl >= 1 && (((const uint8_t *)vv)[0] & XS_F_DELETED));
-	bt_cursor_close(cur);
-	return live;
+	return rc == 1 && !(v.flags & RL_F_DELETED);
 }
 
 /* Does `rowid` exist as a LIVE row of `tableid`, accounting for this
@@ -9506,13 +9636,14 @@ xs_eff_snap(const xstore_ctx_t *ctx)
 /* The version of (tid, rid) visible at `snap`: copies its whole stored
  * value (the flag byte, then the payload) into buf (cap >= 1 + the
  * payload) and returns the payload length (>= 1; -1 for a live empty
- * record), 0 if no version is visible.  A tree that could not be read
- * also returns 0, with the XTC_E_* code in *err if err is not NULL.
- * Ignores the write buffer (the caller handles buffered rows).  One
- * probe: version keys sort newest first within a rowid (inverted
- * commit_ts), so the first key >= the key (tid, rid, snap) is the
- * newest version with commit_ts <= snap -- no walk over newer versions,
- * no cursor, and no latch on the OLC path (bt_seek_ge). */
+ * record), 0 if no version is visible.  A read that failed also
+ * returns 0, with the XTC_E_* code in *err if err is not NULL.
+ * Ignores the write buffer (the caller handles buffered rows).  The
+ * row log answers when the row's current version is visible at snap;
+ * an older snapshot takes one probe of the tree: version keys sort
+ * newest first within a rowid (inverted commit_ts), so the first key
+ * >= the key (tid, rid, snap) is the newest version with commit_ts <=
+ * snap -- no cursor, and no latch on the OLC path (bt_seek_ge). */
 static int
 xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap, uint8_t *buf,
     int cap, int *err)
@@ -9521,7 +9652,24 @@ xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap, uint8_t *buf,
 	 * index namespace, so k holds the longest key there is. */
 	uint8_t probe[XS_VKLEN], k[XS_IDX_KMAX];
 	uint16_t kl = 0, vl = 0;
+	rl_ver_t v;
 	int rc;
+	rc = xs_rl_get(bt, tid, rid, &v, buf + 1, cap - 1);
+	if (rc < 0) {
+		if (err != NULL)
+			*err = rc;
+		return 0;
+	}
+	if (rc == 0)
+		return 0;                    /* no version at all */
+	if (v.ts <= snap) {
+		if (v.flags & RL_F_DELETED)
+			return 0;
+		buf[0] = 0;
+		if ((int)v.len > cap - 1)
+			v.len = (uint32_t)(cap - 1);
+		return v.len > 0 ? (int)v.len : -1;
+	}
 	enc_vkey(tid, rid, snap, probe);
 	rc = bt_seek_ge(bt, probe, XS_VKLEN, k, (uint16_t)sizeof k, &kl, buf,
 	    (uint16_t)(cap > 0xFFFF ? 0xFFFF : cap), &vl);
@@ -11226,6 +11374,7 @@ xstore_recover_ex(bt_t *bt, const char *wal_path, struct wal_tail *tail)
 	wal_tail_t t;
 	int rc, i;
 
+	xs_rl_drop(bt);   /* the replay rewrites the tree under it */
 	xs_commit_state_reset();
 	memset(&r, 0, sizeof r);
 	r.bt = bt;
@@ -11300,6 +11449,7 @@ xstore_recover_inplace(bt_t *bt, bm_t *bm, const char *wal_path,
 	struct xs_recover r;
 	int rc, i;
 
+	xs_rl_drop(bt);   /* the replay rewrites the tree under it */
 	xs_commit_state_reset();
 	memset(&r, 0, sizeof r);
 	r.bt = bt;

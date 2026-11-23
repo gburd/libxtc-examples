@@ -64,7 +64,7 @@ CFLAGS  += $(LIBURING_INC)
 LDFLAGS  = $(XTC_LDFLAGS) $(XTC_BUILD)/libxtc.a -pthread -ldl -lm \
            $(LIBURING_LDFLAGS)
 
-SRCS = main.c quack.c db.c conn.c engine.c metrics.c sql_parse.c admin.c xstore.c xlog.c wal.c bufmgr.c btree.c btnode.c
+SRCS = main.c quack.c db.c conn.c engine.c metrics.c sql_parse.c admin.c xstore.c rowlog.c keydir.c run.c ef.c xlog.c wal.c bufmgr.c btree.c btnode.c
 OBJS = $(SRCS:.c=.o)
 
 # Lime-generated parser + vectorized executor.  The engine is native
@@ -77,11 +77,15 @@ VEXEC_OBJ := vexec.o vxfunc.o
 CFLAGS  += -DSQLXTC_HAVE_LIME=1
 override CFLAGS += -MMD -MP
 
+# The row log under xstore.c (STORAGE_DESIGN phase b): every object that
+# links xstore.o links these too.
+RL_OBJ = rowlog.o keydir.o run.o ef.o
+
 # The full native SQL engine, for storage-engine tests that drive the
 # B-tree through the native sx_* SQL API (sx_open_bt).  No SQLite.
 ENGINE_NATIVE = engine.o db.o quack.o metrics.o \
     vexec.o vxfunc.o sql_parse.o sql_parse_drv.o sql_ast.o sql_parse_gen.o \
-    xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o
+    xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
 
 TARGET = sqlxtc-server
 
@@ -600,8 +604,8 @@ test-xlog: test_xlog
 	./test_xlog
 
 # ---- recovery undo pass + CLR writing (synthetic loser log) ----
-test_recover_undo: test_recover_undo.c xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o
-	$(CC) $(CFLAGS) -o $@ test_recover_undo.c xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
+test_recover_undo: test_recover_undo.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
+	$(CC) $(CFLAGS) -o $@ test_recover_undo.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
 
 test-recover-undo: test_recover_undo
 	./test_recover_undo
@@ -610,8 +614,8 @@ test-recover-undo: test_recover_undo
 # Both recovery paths must survive a torn tail without ballooning memory
 # (caps its own RLIMIT_AS at 256 MB internally so a regression fails
 # cleanly instead of OOMing the box).  Increment 1 of the design notes.
-test_steal_torn: test_steal_torn.c xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o
-	$(CC) $(CFLAGS) -o $@ test_steal_torn.c xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
+test_steal_torn: test_steal_torn.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
+	$(CC) $(CFLAGS) -o $@ test_steal_torn.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
 
 test-steal-torn: test_steal_torn
 	./test_steal_torn
@@ -799,8 +803,8 @@ test-wal-crc: test_wal_crc test_wal_crc_sw
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_crc
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_crc_sw
 
-test_wal_kill_engine: test_wal_kill_engine.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_wal_kill_engine.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_wal_kill_engine: test_wal_kill_engine.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_wal_kill_engine.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-wal-kill-engine: test_wal_kill_engine
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_kill_engine
@@ -882,8 +886,8 @@ test-publication-pin: test_publication_pin
 
 # Double-write slot + clean-shutdown I/O failures propagate (bufmgr.c is
 # #included for its internals; the engine minus bufmgr.o is linked).
-test_dw_fail: test_dw_fail.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_dw_fail.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_dw_fail: test_dw_fail.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_dw_fail.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-dw-fail: test_dw_fail
 	./test_dw_fail
@@ -959,35 +963,35 @@ test-cursor-resume: test_cursor_resume
 	./test_cursor_resume
 
 # ---- clean-restart fast path: trust a cleanly shut-down base ----
-test_clean_restart: test_clean_restart.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_clean_restart.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_clean_restart: test_clean_restart.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_clean_restart.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-clean-restart: test_clean_restart
 	./test_clean_restart
 
 # ---- STEAL: large transaction spills to disk; undo on crash with CLRs ----
-test_steal: test_steal.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal.c engine.o db.o quack.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal: test_steal.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal: test_steal
 	./test_steal
 
-test_steal_page: test_steal_page.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal_page.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal_page: test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal-page: test_steal_page
 	./test_steal_page
 
 # ---- Increment 3: physiological non-split-leaf logging -> torn-leaf
 # in-place recovery is durable + atomic ----
-test_steal_leaf: test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal_leaf: test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal-leaf: test_steal_leaf
 	./test_steal_leaf
 
-test_ckpt_online: test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_ckpt_online: test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-ckpt-online: test_ckpt_online
 	TMPDIR=$${TMPDIR:-/tmp} ./test_ckpt_online
@@ -1002,8 +1006,8 @@ test-wal-group-sync: test_wal_group_sync
 bench_wal: bench_wal.c wal.o
 	$(CC) $(CFLAGS) -o $@ bench_wal.c wal.o $(LDFLAGS)
 
-test_intents_thread: test_intents_thread.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_intents_thread.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_intents_thread: test_intents_thread.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_intents_thread.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-intents-thread: test_intents_thread
 	TMPDIR=$${TMPDIR:-/tmp} ./test_intents_thread
@@ -1014,50 +1018,50 @@ test_wal_prealloc: test_wal_prealloc.c wal.o
 test-wal-prealloc: test_wal_prealloc
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_prealloc
 
-test_cat_reopen: test_cat_reopen.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_cat_reopen.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_cat_reopen: test_cat_reopen.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_cat_reopen.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-cat-reopen: test_cat_reopen
 	TMPDIR=$${TMPDIR:-/tmp} ./test_cat_reopen
 
-test_drop_id: test_drop_id.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_drop_id.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_drop_id: test_drop_id.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_drop_id.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-drop-id: test_drop_id
 	TMPDIR=$${TMPDIR:-/tmp} ./test_drop_id
 
-test_torn_base: test_torn_base.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_torn_base.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_torn_base: test_torn_base.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_torn_base.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-torn-base: test_torn_base
 	TMPDIR=$${TMPDIR:-/tmp} ./test_torn_base
 
-test_snap_registry: test_snap_registry.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_snap_registry.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_snap_registry: test_snap_registry.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_snap_registry.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-snap-registry: test_snap_registry
 	TMPDIR=$${TMPDIR:-/tmp} ./test_snap_registry
 
-test_rowid_minmax: test_rowid_minmax.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_rowid_minmax.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_rowid_minmax: test_rowid_minmax.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_rowid_minmax.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-rowid-minmax: test_rowid_minmax
 	TMPDIR=$${TMPDIR:-/tmp} ./test_rowid_minmax
 
-test_wal_bigtxn: test_wal_bigtxn.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_wal_bigtxn.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_wal_bigtxn: test_wal_bigtxn.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_wal_bigtxn.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-wal-bigtxn: test_wal_bigtxn
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_bigtxn
 
-test_steal_reclaim: test_steal_reclaim.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal_reclaim.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal_reclaim: test_steal_reclaim.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal_reclaim.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal-reclaim: test_steal_reclaim
 	TMPDIR=$${TMPDIR:-/tmp} ./test_steal_reclaim
 
-test_dio_restart: test_dio_restart.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_dio_restart.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_dio_restart: test_dio_restart.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_dio_restart.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-dio-restart: test_dio_restart
 	TMPDIR=$${TMPDIR:-/tmp} ./test_dio_restart
@@ -1281,8 +1285,8 @@ test: test-btree-prefix-split
 
 # Prefix-compressed leaves (index keys) must split, fill, and keep every
 # entry: the split used to cost entries with their full key.
-test_btree_prefix_split: test_btree_prefix_split.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_btree_prefix_split.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_btree_prefix_split: test_btree_prefix_split.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_btree_prefix_split.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-btree-prefix-split: test_btree_prefix_split
 	TMPDIR=$${TMPDIR:-/tmp} ./test_btree_prefix_split
@@ -1291,8 +1295,8 @@ test: test-rec-codec
 
 # The row record codec: round trip of every class and width edge, the
 # size of a TPC-C row, 1.59 records still decode, truncations in bounds.
-test_rec_codec: test_rec_codec.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_rec_codec.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_rec_codec: test_rec_codec.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_rec_codec.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-rec-codec: test_rec_codec
 	./test_rec_codec
@@ -1302,8 +1306,8 @@ test: test-idx-elem
 # Index key elements of numbers: memcmp order == SQLite's numeric order
 # (INT and REAL, every width edge, asc and DESC), the element sizes, a
 # UNIQUE index keeping INT64_MAX and 2^63 apart, seeks == SQLite's rows.
-test_idx_elem: test_idx_elem.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_idx_elem.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_idx_elem: test_idx_elem.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_idx_elem.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-idx-elem: test_idx_elem
 	TMPDIR=$${TMPDIR:-/tmp} ./test_idx_elem
@@ -1313,8 +1317,8 @@ test: test-freelist-persist
 # Freed page ids survive a clean close: reloaded and reused (lowest
 # first) by the next open, dropped by any later superblock write, never
 # loaded from a corrupt chain; the free pages are punched out on disk.
-test_freelist_persist: test_freelist_persist.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_freelist_persist.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_freelist_persist: test_freelist_persist.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_freelist_persist.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-freelist-persist: test_freelist_persist
 	TMPDIR=$${TMPDIR:-/tmp} ./test_freelist_persist
@@ -1334,8 +1338,8 @@ test: test-gc-index
 
 # xstore_gc keeps secondary-index entries whose key is 20 bytes long
 # (the length of a version key) instead of deleting them as old versions.
-test_gc_index: test_gc_index.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_gc_index.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_gc_index: test_gc_index.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_gc_index.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-gc-index: test_gc_index
 	TMPDIR=$${TMPDIR:-/tmp} ./test_gc_index
@@ -1348,14 +1352,14 @@ test: test-close-prune
 # node page is zero outside its header, slots, fences and live cells.
 test: test-page-bytes
 
-test_page_bytes: test_page_bytes.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_page_bytes.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_page_bytes: test_page_bytes.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_page_bytes.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-page-bytes: test_page_bytes
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_bytes
 
-test_close_prune: test_close_prune.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_close_prune.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_close_prune: test_close_prune.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_close_prune.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-close-prune: test_close_prune
 	TMPDIR=$${TMPDIR:-/tmp} ./test_close_prune
@@ -1364,15 +1368,15 @@ test-close-prune: test_close_prune
 # sx_size STORE.xstore [STORE.xstore-wal]: bytes per table / index /
 # out-of-line page / unreachable page, fill factors, record encodings,
 # and the log by record type.  Run it on a closed store.
-sx_size: sx_size.c xstore.o btnode.o wal.o xlog.o engine.o db.o quack.o metrics.o btree.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ sx_size.c xstore.o btnode.o wal.o xlog.o engine.o db.o quack.o metrics.o btree.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+sx_size: sx_size.c xstore.o $(RL_OBJ) btnode.o wal.o xlog.o engine.o db.o quack.o metrics.o btree.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ sx_size.c xstore.o $(RL_OBJ) btnode.o wal.o xlog.o engine.o db.o quack.o metrics.o btree.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 # Commit-time UNIQUE re-validation: a key committed by another
 # transaction (or under an index created) after this transaction's
 # statement check must still fail the COMMIT.
 test: test-uniq-commit
 
-test_uniq_commit: test_uniq_commit.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_uniq_commit.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_uniq_commit: test_uniq_commit.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_uniq_commit.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-uniq-commit: test_uniq_commit
 	TMPDIR=$${TMPDIR:-/tmp} ./test_uniq_commit
@@ -1381,8 +1385,8 @@ test-uniq-commit: test_uniq_commit
 # probe is an error, not "no duplicate".
 test: test-uniq-long
 
-test_uniq_long: test_uniq_long.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_uniq_long.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_uniq_long: test_uniq_long.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_uniq_long.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-uniq-long: test_uniq_long
 	TMPDIR=$${TMPDIR:-/tmp} ./test_uniq_long
@@ -1492,14 +1496,14 @@ clean-order-limit:
 # checksums, 1.60); torn and misdirected writes, the restart that repairs
 # the damage from the log, a damaged superblock, a 1.59-format store.
 test: test-page-checksum test-page-cksum-more
-test_page_checksum: test_page_checksum.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_page_checksum.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_page_checksum: test_page_checksum.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_page_checksum.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-page-checksum: test_page_checksum
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_checksum
 
-test_page_cksum_more: test_page_cksum_more.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_page_cksum_more.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_page_cksum_more: test_page_cksum_more.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_page_cksum_more.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-page-cksum-more: test_page_cksum_more
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_cksum_more
@@ -1507,8 +1511,8 @@ test-page-cksum-more: test_page_cksum_more
 # A page that cannot be READ (pread EIO) must not cost a committed row:
 # recovery stops and the open is refused with the log untouched (2.1.2).
 test: test-page-eio
-test_page_eio: test_page_eio.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_page_eio.c engine.o db.o quack.o metrics.o xstore.o xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_page_eio: test_page_eio.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_page_eio.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-page-eio: test_page_eio
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_eio
