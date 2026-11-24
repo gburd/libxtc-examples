@@ -147,6 +147,8 @@ int  rl_install_fail_at(int n);
 /* The installed manifest's flush boundary (0 when not attached), and the
  * rows in the nursery. */
 uint64_t rl_boundary(const rowlog_t *rl);
+/* 1 once rl_attach gave the store a manifest. */
+int  rl_attached(const rowlog_t *rl);
 /* 1 once the attached manifest fail-stopped (mf_failed). */
 int  rl_manifest_failed(const rowlog_t *rl);
 uint64_t rl_nursery_rows(rowlog_t *rl);

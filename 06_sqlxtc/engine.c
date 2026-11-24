@@ -232,13 +232,22 @@ static int    g_xrunning;        /* background procs spawned */
  * WAL below the new flush boundary is deleted at the next segment roll
  * (xstore_rowlog_flush).  It flushes when the WAL written since the
  * last flush passes g_ckpt_min (the --checkpoint-mb knob), or the
- * nursery passes SX_NURSERY_ROWS rows (2^16, the level n0 of
- * STORAGE_DESIGN 9.1), so recovery replays at most about that much.
+ * nursery passes its bound: g_nursery_rows rows (2^16, the level n0 of
+ * STORAGE_DESIGN 9.1) or g_nursery_bytes record bytes (32 MiB, 9.1).
  * Commits keep running during a flush.  A failed flush keeps the
  * nursery (frozen) and is retried on a later tick.
+ *
+ * The bound holds without the proc too (sx_nursery_check): a statement
+ * that commits flushes the nursery itself once it is past the bound and
+ * no checkpoint proc runs (an off-loop or embedded store), and always
+ * once it is past twice the bound (the proc fell behind).  So the
+ * nursery, which an open replays from the WAL and which is the row
+ * log's only memory proportional to the data, stays about one bound
+ * whatever the table's size.
  */
-#define SX_NURSERY_ROWS 65536u
 static uint64_t     g_ckpt_min = 64ull << 20;  /* bytes; sx_storage_set_checkpoint */
+static uint64_t     g_nursery_rows = 65536u;   /* sx_storage_set_nursery */
+static uint64_t     g_nursery_bytes = 32ull << 20;
 static int g_ckpt_stop, g_ckpt_alive;
 static xtc_pid_t    g_ckpt_pid;
 static uint64_t g_ckpt_count;
@@ -247,6 +256,13 @@ void
 sx_storage_set_checkpoint(uint64_t min_bytes)
 {
 	g_ckpt_min = min_bytes > 0 ? min_bytes : (64ull << 20);
+}
+
+void
+sx_storage_set_nursery(uint64_t rows, uint64_t bytes)
+{
+	g_nursery_rows = rows > 0 ? rows : 65536u;
+	g_nursery_bytes = bytes > 0 ? bytes : (32ull << 20);
 }
 
 uint64_t
@@ -319,6 +335,31 @@ sx_flush_once(void)
 	return SX_OK;
 }
 
+/*
+ * After a statement that may have committed: keep the nursery bounded
+ * (see the periodic checkpoint above).  Past the bound with no
+ * checkpoint proc, flush unless a flush runs already; past twice the
+ * bound, flush, waiting for one that runs.  A failed flush keeps the
+ * nursery; the next statement tries again.
+ */
+static void
+sx_nursery_check(void)
+{
+	int due;
+
+	if (g_xbt == NULL || g_xwal == NULL || wal_failed(g_xwal))
+		return;
+	due = xstore_rowlog_flush_due(g_xbt, g_nursery_rows, g_nursery_bytes);
+	if (due == 2) {
+		if (xstore_rowlog_flush(g_xbt) == XTC_OK)
+			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+	} else if (due == 1 &&
+	    !xtc_atomic_load_i32(&g_ckpt_alive, xtc_mo_seq_cst)) {
+		if (xstore_rowlog_try_flush(g_xbt) == XTC_OK)
+			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+	}
+}
+
 static void
 sx_ckpt_proc(void *arg)
 {
@@ -339,7 +380,8 @@ sx_ckpt_proc(void *arg)
 		 * open, across segment rolls too. */
 		sz = wal_size(g_xwal);
 		if (sz - floor < g_ckpt_min &&
-		    xstore_rowlog_nursery_rows(g_xbt) < SX_NURSERY_ROWS)
+		    xstore_rowlog_flush_due(g_xbt, g_nursery_rows,
+		    g_nursery_bytes) == 0)
 			continue;
 		if (sx_flush_once() == SX_OK)
 			floor = sz;
@@ -1957,6 +1999,9 @@ sx_step(sx_stmt *st)
 	int rc;
 	(void)xtc_mask_enter();
 	rc = sx_step_body(st);
+	/* A statement done outside a transaction may have committed. */
+	if (rc == SX_DONE && st->native && !xstore_in_txn(st->db))
+		sx_nursery_check();
 	(void)xtc_mask_leave();      /* may not return: a latched kill */
 	return rc;
 }

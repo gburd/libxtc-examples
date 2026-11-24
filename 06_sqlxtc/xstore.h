@@ -103,6 +103,13 @@ void xstore_quiesce_end(void);
 int  xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
          uint64_t *clock);
 int  xstore_rowlog_flush(bt_t *bt);
+/* xstore_rowlog_flush unless a flush is running already: then
+ * XTC_E_AGAIN at once. */
+int  xstore_rowlog_try_flush(bt_t *bt);
+/* Is the nursery due for a flush?  0: no; 1: it holds max_rows rows or
+ * max_bytes record bytes (frozen ones included); 2: twice either, where
+ * a writer must wait for the flush.  0 for a row log with no manifest. */
+int  xstore_rowlog_flush_due(bt_t *bt, uint64_t max_rows, uint64_t max_bytes);
 /* Rows in the nursery (0 with no row log). */
 uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
 /* Test hook: runs at each step of xstore_rowlog_flush and of the open's

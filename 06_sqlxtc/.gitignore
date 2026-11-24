@@ -88,6 +88,7 @@ test_page_checksum
 test_page_cksum_more
 test_page_eio
 test_flush_fail
+test_open_bounded
 test_page_prealloc
 test_close_prune
 test_gc_index

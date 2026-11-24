@@ -91,6 +91,10 @@ int  sx_storage_run(struct xtc_loop *loop);
 int  sx_storage_checkpoint(void);
 #define SX_HAVE_PERIODIC_CHECKPOINT 1
 void sx_storage_set_checkpoint(uint64_t min_bytes);
+/* The nursery's bound (default 65536 rows, 32 MiB of records; 0 keeps a
+ * default): past it a flush runs, from the checkpoint proc or from the
+ * statement that committed (see engine.c). */
+void sx_storage_set_nursery(uint64_t rows, uint64_t bytes);
 /* WAL segment size for the next sx_storage_open (default 64 MiB). */
 void sx_storage_set_segment(uint64_t bytes);
 uint64_t sx_storage_checkpoints(void);   /* checkpoints completed */

@@ -712,6 +712,12 @@ rl_attach(rowlog_t *rl, manifest_t *mf)
 	return XTC_OK;
 }
 
+int
+rl_attached(const rowlog_t *rl)
+{
+	return rl->mf != NULL;
+}
+
 uint64_t
 rl_boundary(const rowlog_t *rl)
 {

@@ -178,7 +178,7 @@ clean:
 	rm -f test_redo_page
 	rm -f test_inplace_redo
 	rm -f test_fuzzy_checkpoint
-	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_flush_fail test_page_prealloc test_close_prune test_gc_index
+	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
 	rm -f test_steal
 	rm -f test_steal_page
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_wal_get_tail test_idx_trust test_crash_oracle
@@ -1527,3 +1527,11 @@ test_flush_fail: test_flush_fail.c $(ENGINE_NATIVE)
 
 test-flush-fail: test_flush_fail
 	TMPDIR=$${TMPDIR:-/tmp} ./test_flush_fail
+
+# An open's memory is bounded by the row log's nursery, not the table.
+test: test-open-bounded
+test_open_bounded: test_open_bounded.c $(ENGINE_NATIVE)
+	$(CC) $(CFLAGS) -o $@ test_open_bounded.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+test-open-bounded: test_open_bounded
+	TMPDIR=$${TMPDIR:-/tmp} ./test_open_bounded

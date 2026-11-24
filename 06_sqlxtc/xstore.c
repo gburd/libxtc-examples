@@ -98,6 +98,7 @@
 #define XS_LK_COMMIT 11u /* commit validation + timestamp + in-flight registry */
 #define XS_LK_DDL  12u  /* one DDL statement at a time (xstore_ddl_lock) */
 #define XS_LK_RL   13u  /* a tree's row log: its creation and load (xs_rl) */
+#define XS_LK_FLUSH 14u /* one nursery flush at a time (xstore_rowlog_flush) */
 static uint64_t g_cat_locks; /* XS_LK_CAT acquisitions (metric) */
 static uint64_t g_cat_scans; /* catalog-tree scans (metric) */
 /*
@@ -11465,8 +11466,8 @@ xs_rl_step(int step)
 		fn(step);
 }
 
-int
-xstore_rowlog_flush(bt_t *bt)
+static int
+xs_rowlog_flush_locked(bt_t *bt)
 {
 	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
 	int rc;
@@ -11497,6 +11498,51 @@ xstore_rowlog_flush(bt_t *bt)
 	wal_set_release(g_xwal, xs_release_boundary(rl_boundary(rl)));
 	xs_rl_step(XS_RLFLUSH_RELEASED);
 	return XTC_OK;
+}
+
+/* One flush at a time: the checkpoint proc, sx_storage_checkpoint and a
+ * committer the nursery bound stops (xstore_rowlog_flush_due) may all
+ * ask.  The lock is held with kills masked, so a flusher killed mid-way
+ * finishes its flush first and never leaves the lock held. */
+int
+xstore_rowlog_flush(bt_t *bt)
+{
+	int rc;
+
+	xs_lk(XS_LK_FLUSH);
+	rc = xs_rowlog_flush_locked(bt);
+	xs_unlk(XS_LK_FLUSH);
+	return rc;
+}
+
+int
+xstore_rowlog_try_flush(bt_t *bt)
+{
+	int rc;
+
+	(void)xtc_mask_enter();
+	if (xtc_amutex_try_lock(xs_lk_get(XS_LK_FLUSH)) != XTC_OK) {
+		(void)xtc_mask_leave();
+		return XTC_E_AGAIN;
+	}
+	rc = xs_rowlog_flush_locked(bt);
+	xs_unlk(XS_LK_FLUSH);
+	return rc;
+}
+
+int
+xstore_rowlog_flush_due(bt_t *bt, uint64_t max_rows, uint64_t max_bytes)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+	uint64_t r, b;
+
+	if (rl == NULL || !rl_attached(rl))
+		return 0;
+	r = rl_nursery_rows(rl);
+	b = rl_bytes(rl);
+	if (r >= 2 * max_rows || b >= 2 * max_bytes)
+		return 2;
+	return r >= max_rows || b >= max_bytes;
 }
 
 uint64_t

@@ -9,10 +9,12 @@
  *	table.  SQLite parses/plans/runs the VDBE; rows live in our
  *	on-disk B-tree (bufmgr cooling pool).  The working set is sized
  *	far larger than the buffer pool, so the test exercises eviction
- *	and reload DURING SQL scans.  NB: while the row log holds every
- *	row in memory (until its flush lands), the scans read the row log
- *	and page much less (9 loads, not 260), so this proves less than a
- *	larger-than-RAM store until then.
+ *	and reload DURING SQL scans -- the larger-than-RAM proof.  The two
+ *	paging scenarios open the store as the server does
+ *	(sx_storage_open), with the row log's nursery bounded to NURSERY
+ *	rows: the rows go to run files as they load, so the scans read run
+ *	pages through the pool (hundreds of page loads), and a reopen
+ *	replays at most a nursery of rows, not the table.
  *
  *	No daemon; standalone (plain asserts + printf).  Runs the SQL off
  *	a loop (the bufmgr does synchronous I/O off-loop) and again ON a
@@ -41,12 +43,14 @@
 #define ROW_BYTES 200
 #define PAGE_SZ   4096
 #define N_FRAMES  16           /* 64 KB pool vs ~840 KB of rows */
+#define NURSERY   256          /* rows the row log may hold before a flush */
+#define MIN_LOADS 100          /* page loads the SQL must cause, at least */
 
 
 /* Run the full SQL workload against a freshly-opened :memory: handle
- * whose xstore table is backed by `bt`.  Returns 0 on success. */
+ * on the open store.  Returns 0 on success. */
 static int
-run_sql(bt_t *bt, const char *tag, bm_t *bm)
+run_sql(const char *tag)
 {
 	sx_db *db = NULL;
 	sx_stmt *st = NULL;
@@ -55,7 +59,7 @@ run_sql(bt_t *bt, const char *tag, bm_t *bm)
 	bm_stats_t bs;
 
 	memset(blob, 'x', sizeof blob);
-	CK(sx_open_bt(bt, &db) == SX_OK);
+	CK(sx_open(":memory:", &db) == SX_OK);
 	CK(sx_exec(db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)", NULL)
 	    == SX_OK);
 
@@ -115,17 +119,53 @@ run_sql(bt_t *bt, const char *tag, bm_t *bm)
 
 	sx_close(db);
 
-	bm_get_stats(bm, &bs);
+	sx_storage_bm_stats(&bs);
+	/* The rows live in runs read through the pool, not in memory: the
+	 * nursery stays within its bound (twice it, before a writer waits
+	 * for the flush), and the scans paged. */
+	CK(xstore_rowlog_nursery_rows(sx_storage_bt()) <= 2 * NURSERY);
+	CK(bs.loads >= MIN_LOADS);
+	CK(bs.evicted > 0);
 	if (g_fail)
 		return 1;
 	printf("  ok   [%s] %d rows of %dB through a %dKB pool: SQL "
 	    "count/sum/point/update/delete correct; pool paged "
-	    "(loads=%llu evicted=%llu flushed=%llu resident=%llu)\n",
+	    "(loads=%llu evicted=%llu flushed=%llu resident=%llu), nursery "
+	    "%llu rows\n",
 	    tag, N_ROWS, ROW_BYTES, (N_FRAMES * PAGE_SZ) / 1024,
 	    (unsigned long long)bs.loads, (unsigned long long)bs.evicted,
-	    (unsigned long long)bs.flushed, (unsigned long long)bs.resident);
-	if (bs.evicted == 0)
-		fprintf(stderr, "  WARN[%s]: no eviction -- working set fit in RAM?\n", tag);
+	    (unsigned long long)bs.flushed, (unsigned long long)bs.resident,
+	    (unsigned long long)xstore_rowlog_nursery_rows(sx_storage_bt()));
+	return 0;
+}
+
+/* Reopen the store the workload left (closed cleanly or not): the open
+ * replays at most a nursery of rows from the WAL, never the table, and
+ * a scan pages the runs again. */
+static int
+reopen_bounded(const char *path, const char *tag)
+{
+	bm_stats_t bs;
+	sx_db *db = NULL;
+	sx_stmt *st = NULL;
+
+	CK(sx_storage_open(path, N_FRAMES) == SX_OK);
+	CK(xstore_rowlog_nursery_rows(sx_storage_bt()) <= 2 * NURSERY);
+	CK(sx_open(":memory:", &db) == SX_OK);
+	CK(sx_prepare(db, "SELECT count(*) FROM t", -1, &st, NULL) == SX_OK);
+	CK(sx_step(st) == SX_ROW);
+	CK(sx_column_int64(st, 0) == N_ROWS - 1);
+	sx_finalize(st);
+	sx_close(db);
+	sx_storage_bm_stats(&bs);
+	CK(bs.loads >= (N_ROWS * ROW_BYTES) / PAGE_SZ / 2);
+	if (g_fail)
+		return 1;
+	printf("  ok   [%s] reopen: nursery %llu rows (bound %d), count read "
+	    "%llu pages\n", tag,
+	    (unsigned long long)xstore_rowlog_nursery_rows(sx_storage_bt()),
+	    NURSERY, (unsigned long long)bs.loads);
+	(void)sx_storage_close();
 	return 0;
 }
 
@@ -133,41 +173,39 @@ run_sql(bt_t *bt, const char *tag, bm_t *bm)
 static int
 scenario_offloop(void)
 {
-	bm_t *bm = NULL;
-	bt_t *bt = NULL;
-	bm_opts_t bo = BM_OPTS_DEFAULT;
 	char path[256]; t_tmpl(path, sizeof path, "sqlxtc-xstore");
 	int fd, rc;
 
 	fd = mkstemp(path); if (fd < 0) return 1; close(fd);
-	bo.path = path; bo.page_size = PAGE_SZ; bo.n_frames = N_FRAMES; bo.cool_pct = 25;
-	CK(bm_create(&bo, &bm) == XTC_OK);
-	CK(bt_open(bm, &bt) == XTC_OK);
-	rc = run_sql(bt, "off-loop", bm);
-	bt_close(bt); bm_destroy(bm); unlink(path);
-	{ char wal[288]; snprintf(wal, sizeof wal, "%s-wal", path); unlink(wal); }
-	return rc;
+	unlink(path);
+	sx_storage_set_nursery(NURSERY, 0);
+	CK(sx_storage_open(path, N_FRAMES) == SX_OK);
+	rc = run_sql("off-loop");
+	CK(sx_storage_close() == SX_OK);
+	if (rc == 0)
+		rc = reopen_bounded(path, "off-loop");
+	sx_storage_set_nursery(0, 0);
+	t_store_rm(path);
+	return rc || g_fail;
 }
 
-/* ---- on-loop: SQL runs inside a proc; btree ops park on offloaded
- * page I/O in the middle of the VDBE, with the page-provider live. ---- */
-static bt_t *g_bt;
-static bm_t *g_bm;
+/* ---- on-loop: SQL runs inside a proc; tree and run reads park on
+ * offloaded page I/O mid-statement, with the storage procs (provider,
+ * trickler, WAL writer, checkpoint) live. ---- */
 static int   g_loop_rc;
 
 static void
 sql_proc(void *a)
 {
 	(void)a;
-	g_loop_rc = run_sql(g_bt, "on-loop", g_bm);
-	bm_provider_stop(g_bm);
+	g_loop_rc = run_sql("on-loop");
+	sx_storage_quiesce();
 }
 
 static int
 scenario_onloop(void)
 {
 	xtc_loop_t *loop = NULL;
-	bm_opts_t bo = BM_OPTS_DEFAULT;
 	char path[256]; t_tmpl(path, sizeof path, "sqlxtc-xstore2");
 	xtc_proc_opts_t po = { .size = sizeof(xtc_proc_opts_t), .name = "sql",
 	    .stack_size = T_SQL_STACK };
@@ -175,17 +213,24 @@ scenario_onloop(void)
 	int fd;
 
 	fd = mkstemp(path); if (fd < 0) return 1; close(fd);
-	bo.path = path; bo.page_size = PAGE_SZ; bo.n_frames = N_FRAMES; bo.cool_pct = 25;
+	unlink(path);
 	g_fail = 0;
-	CK(bm_create(&bo, &g_bm) == XTC_OK);
-	CK(bt_open(g_bm, &g_bt) == XTC_OK);
+	sx_storage_set_nursery(NURSERY, 0);
+	CK(sx_storage_open(path, N_FRAMES) == SX_OK);
 	CK(xtc_loop_create(&loop) == XTC_OK);
-	CK(bm_provider_spawn(g_bm, loop, 1LL * 1000 * 1000, NULL) == XTC_OK);
+	CK(sx_storage_run(loop) == SX_OK);
 	CK(xtc_proc_spawn(loop, sql_proc, NULL, &po, &pid) == XTC_OK);
 	CK(xtc_loop_run(loop) == XTC_OK);
 	xtc_loop_destroy(loop);
-	bt_close(g_bt); bm_destroy(g_bm); unlink(path);
-	{ char wal[288]; snprintf(wal, sizeof wal, "%s-wal", path); unlink(wal); }
+	/* A crash: the next open replays the nursery over the runs. */
+	sx_storage_abandon();
+	if (g_loop_rc == 0)
+		g_loop_rc = reopen_bounded(path, "on-loop, after a crash");
+	sx_storage_set_nursery(0, 0);
+	t_store_rm(path);
+	/* sx_storage_open turned prune-on-write on for the process; the
+	 * scenarios below count versions on their own trees without it. */
+	xstore_autovacuum_default(0);
 	return g_loop_rc || g_fail;
 }
 
