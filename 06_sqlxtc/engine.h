@@ -63,8 +63,12 @@ int  sx_shutdown(void);
 
 /* Open the libxtc-native storage engine (an on-disk B-tree over the
  * cooling buffer pool) at `path` with `n_frames` resident pages (0 =
- * default).  Reopens an existing store from its superblock and replays
- * its write-ahead log; otherwise creates a fresh one.  Once open,
+ * default).  Reopens an existing store (its page file, and the row log
+ * in the directory `path`-wal: the MANIFEST's runs plus the WAL replayed
+ * from the flush boundary); otherwise creates a fresh one.  A store from
+ * before the row log (sqlxtc 2.2 and earlier: `path`-wal is one file)
+ * is refused with SX_ERROR and an error on stderr naming that format;
+ * nothing is changed or converted.  Once open,
  * every connection exposes it as the "xstore" virtual table: SQL
  * against an xstore table runs on this engine, larger-than-RAM and
  * durable, instead of SQLite's built-in B-tree.  Needs no loop. */

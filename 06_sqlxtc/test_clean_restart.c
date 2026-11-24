@@ -16,12 +16,17 @@
  *	  - commit more and reopen normally: the trusted page file and the
  *	    row log serve all of them;
  *	  - DELETE the row log's directory and reopen over the trusted page
- *	    file: refused, since that page file is not the data.
+ *	    file: refused, since that page file is not the data;
+ *	  - a store from before the row log (a one-file log at <path>-wal,
+ *	    sqlxtc 2.2 and earlier): refused with an error naming that
+ *	    format, and nothing in the store changed.
  *	Plain asserts; off-loop (synchronous bufmgr I/O).
  */
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "engine.h"
@@ -44,6 +49,55 @@ count_rows(void)
 	}
 	sx_close(h);
 	return n;
+}
+
+/* A store from before the row log: a page file and a one-file log at
+ * <path>-wal.  The open must refuse it, say on stderr that it is the
+ * one-file-log format of 2.2 and earlier, and leave both files as they
+ * were. */
+static void
+old_format(const char *path)
+{
+	char wal[300], err[300], msg[1024];
+	struct stat a, b;
+	int fd, saved;
+	ssize_t n;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	snprintf(err, sizeof err, "%s.err", path);
+	CK((fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600)) >= 0);
+	if (fd >= 0) {
+		CK(write(fd, "XBT2page", 8) == 8);
+		close(fd);
+	}
+	CK((fd = open(wal, O_WRONLY | O_CREAT | O_TRUNC, 0600)) >= 0);
+	if (fd >= 0) {
+		CK(write(fd, "oldlog", 6) == 6);
+		close(fd);
+	}
+	CK(stat(path, &a) == 0);
+	fflush(stderr);
+	saved = dup(2);
+	fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0) { dup2(fd, 2); close(fd); }
+	CK(sx_storage_open(path, 64) != SX_OK);
+	fflush(stderr);
+	dup2(saved, 2);
+	close(saved);
+	memset(msg, 0, sizeof msg);
+	if ((fd = open(err, O_RDONLY)) >= 0) {
+		n = read(fd, msg, sizeof msg - 1);
+		(void)n;
+		close(fd);
+	}
+	CK(strstr(msg, "one-file write-ahead log") != NULL &&
+	    strstr(msg, "2.2 and earlier") != NULL);
+	CK(stat(path, &b) == 0 && b.st_size == a.st_size);
+	CK(stat(wal, &b) == 0 && S_ISREG(b.st_mode) && b.st_size == 6);
+	unlink(err);
+	unlink(wal);
+	printf("  old format: refused: %s", msg);
 }
 
 int
@@ -106,6 +160,7 @@ main(void)
 	CK(count_rows() == 60);
 	sx_storage_close();
 
+	old_format(path);
 	(void)sx_shutdown();
 
 	t_store_rm(path);

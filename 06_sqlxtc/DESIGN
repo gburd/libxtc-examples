@@ -292,7 +292,10 @@ page file is discarded, refilled with every current version from the row
 log (phase (b) keeps them in the tree too), and the indexes are rebuilt;
 the in-place path (double-write buffer + page-LSN-gated redo,
 xstore_recover_inplace) is exercised by tests only.  A store whose page
-file was used but whose MANIFEST is missing is refused.
+file was used but whose MANIFEST is missing is refused.  So is a store
+from before the row log (sqlxtc 2.2 and earlier, whose <store>-wal is
+one file): the open fails with an error naming that format, changes
+nothing, and does not convert it.
 
 A failed or short log write or fdatasync fail-stops the log: every
 commit in that batch gets XTC_E_IO (the client sees an I/O error), and

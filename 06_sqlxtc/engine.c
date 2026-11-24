@@ -29,6 +29,7 @@
 #include "xtc_proc.h"      /* xtc_proc_sleep -- park, do not spin */
 #include "xtc_inspect.h"   /* xtc_proc_info -- sx_storage_proc_pid */
 #include "xtc_loop.h"      /* xtc_loop_t -- background storage procs */
+#include "xtc_fs.h"        /* xtc_fs_stat -- the old one-file log */
 
 #include <assert.h>
 #include "xtc_atomic.h"
@@ -448,6 +449,16 @@ sx_cksum_cb(void *ctx, bm_pid_t pid)
 	wal_fail_stop((wal_t *)ctx);
 }
 
+/* 1 if `walpath` exists and is a regular file: the one-file log of a
+ * store from before the row log.  0 if it is absent or a directory. */
+static int
+sx_storage_is_one_file_log(const char *walpath)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+
+	return xtc_fs_stat(walpath, &st) == XTC_OK && !st.is_dir;
+}
+
 /*
  * Open (or reopen) the libxtc-native storage engine.  The store is the
  * page file `path` (the B-tree: indexes, catalogs, and in phase (b) a
@@ -562,6 +573,19 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	o.cksum = wal_crc32c;
 
 	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
+	/* A store from before the row log (2.2 and earlier) keeps its log in
+	 * ONE file at <path>-wal and its rows in the page file.  This build
+	 * reads neither (no migration, STORAGE_COMMON): refuse it by name,
+	 * before anything here writes. */
+	if (sx_storage_is_one_file_log(g_xwal_path)) {
+		fprintf(stderr, "sqlxtc: %s is a one-file write-ahead log, the "
+		    "store format of sqlxtc 2.2 and earlier (rows in the page "
+		    "file, no row log): this build reads only the row-log format "
+		    "(a <path>-wal directory with a MANIFEST) and does not "
+		    "convert; export the data with the older build and load it "
+		    "into a new store\n", g_xwal_path);
+		return SX_ERROR;
+	}
 
 	/* Try to trust a cleanly-shut-down base.  A superblock that fails
 	 * its checksum, or one of an older format (1.59 and before: no page
