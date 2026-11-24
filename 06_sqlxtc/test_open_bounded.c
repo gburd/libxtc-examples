@@ -38,6 +38,20 @@
 #define ROWS     200000
 #define RSS_MAX  (24L * 1024)       /* KiB */
 
+/* AddressSanitizer keeps freed memory in its quarantine (256 MiB by
+ * default), so the resident set measures the quarantine, not the open:
+ * there the bound is printed, not asserted. */
+#if defined(__SANITIZE_ADDRESS__)
+#define RSS_CHECKED 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RSS_CHECKED 0
+#endif
+#endif
+#ifndef RSS_CHECKED
+#define RSS_CHECKED 1
+#endif
+
 static long
 rss_kb(void)
 {
@@ -113,7 +127,7 @@ reopen_child(const char *path, const char *what)
 	printf("  %s: open %lld ms, RSS +%ld KiB (bound %ld), nursery %llu "
 	    "rows, %ld rows\n", what, (long long)((t1 - t0) / 1000000),
 	    r1 - r0, RSS_MAX, (unsigned long long)nur, n);
-	CK(r1 - r0 < RSS_MAX);
+	CK(!RSS_CHECKED || r1 - r0 < RSS_MAX);
 	CK(nur <= 2 * 65536u);
 	CK(n == ROWS && k == 123457);
 	(void)sx_storage_close();
