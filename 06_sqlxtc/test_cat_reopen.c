@@ -69,6 +69,7 @@ main(void)
 	char path[256], wal[300], dwb[300];
 	sx_db *h = NULL;
 	sx_stmt *q = NULL, *u = NULL;
+	xstore_index_info_t ix[8];
 	uint64_t s0;
 	int i, fd;
 
@@ -142,6 +143,7 @@ main(void)
 	 * catalog walk keeps a row's deleted flag), and a dropped name is
 	 * free again. */
 	CK(sx_exec(h, "DROP TABLE a", NULL) == SX_OK);
+	CK(sx_exec(h, "CREATE INDEX b_z ON b(z)", NULL) == SX_OK);
 	CK(sx_exec(h, "ALTER TABLE b RENAME TO b2", NULL) == SX_OK);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
@@ -150,6 +152,13 @@ main(void)
 	CK(one(h, "SELECT count(*) FROM a") == -2);
 	CK(one(h, "SELECT count(*) FROM b") == -2);
 	CK(one(h, "SELECT count(*) FROM b2") == 50);
+	/* The rename moved b's indexes (its key's and b_z) with it, in the
+	 * same commit. */
+	CK(xstore_index_list(sx_storage_bt(), "b2", ix, 8) == 2);
+	CK(strcmp(ix[0].name, "b_z") == 0 || strcmp(ix[1].name, "b_z") == 0);
+	s0 = xstore_index_seek_count();
+	CK(one(h, "SELECT count(*) FROM b2 WHERE z = 'u'") == 50);
+	CK(xstore_index_seek_count() > s0);
 	CK(sx_exec(h, "CREATE TABLE b(k INTEGER PRIMARY KEY)", NULL) == SX_OK);
 	CK(one(h, "SELECT count(*) FROM b") == 0);
 	sx_close(h);

@@ -1192,8 +1192,9 @@ typedef struct xstore_vtab {
  * reconnecting vtab finds its id by name in the catalog, and the next
  * allocation continues past the recovered high-water id.  ALTER TABLE
  * RENAME writes a new version of the same id's catalog row with the new
- * name (the id -- and the table's data -- are preserved); the old name
- * then resolves to nothing and is free to reuse.
+ * name (the id -- and the table's data -- are preserved), in one commit
+ * with its indexes' catalog rows (xs_rename_commit); the old name then
+ * resolves to nothing and is free to reuse.
  *
  * Id 0 is reserved for the catalog itself.  An in-process cache (keyed
  * by B-tree + name) shortcuts the catalog scan for tables already seen
@@ -2462,6 +2463,10 @@ xs_idx_for_table(bt_t *bt, uint32_t tableid, struct xs_idx_rt *hits, int cap)
 	uint64_t g;
 	int n = 0, i, k;
 	if (!XS_IDX_ANY()) return 0;
+	/* No index is on a catalog or staging table; an unresolved index
+	 * carries table id 0, the table catalog's, and must not match it. */
+	if (tableid == XS_CAT_TABLEID || tableid >= XS_IDXCAT_TABLEID)
+		return 0;
 	g = xtc_atomic_load_u64(&g_catc_gen, xtc_mo_acquire);
 	for (k = 0; k < 4; k++)
 		if (tc[k].gen == g && tc[k].bt == bt && tc[k].tid == tableid &&
@@ -8918,39 +8923,69 @@ xs_idx_drop_table(bt_t *bt, const char *table)
 	}
 }
 
-/* Re-point `table`'s indexes at its new name (ALTER TABLE RENAME): the
- * cache entries and their persisted catalog rows. */
+/* One catalog row of a RENAME's write set (xs_rename_commit). */
+struct xs_ren_row {
+	uint32_t tid;       /* XS_CAT_TABLEID or XS_IDXCAT_TABLEID */
+	int64_t  rid;       /* the table's or the index's id */
+	char     val[1100];
+	int      len;
+};
+
+/* The rewritten catalog rows of `oldname`'s indexes, naming `newname`,
+ * into rows[0..cap): returns the count, or -1 if there are more than
+ * cap.  The cache is not changed (xs_idx_rename_cache, after the
+ * commit). */
 static int
-xs_idx_rename_table(bt_t *bt, const char *oldname, const char *newname)
+xs_idx_rename_rows(bt_t *bt, const char *oldname, const char *newname,
+    struct xs_ren_row *rows, int cap)
 {
 	struct xs_idx_ent *snap;
-	int n = 0, i, c, rc = XTC_OK;
+	int n = 0, i, c;
+	size_t off;
 	snap = malloc(sizeof *snap * XS_IDX_MAX);
-	if (snap == NULL) return XTC_E_NOMEM;
+	if (snap == NULL) return -1;
+	xs_cat_lock();
+	for (i = 0; i < g_idx_n && n <= cap; i++)
+		if (g_idx[i].bt == bt && strcmp(g_idx[i].table, oldname) == 0)
+			snap[n++] = g_idx[i];
+	xs_cat_unlock();
+	if (n > cap) {
+		free(snap);
+		return -1;
+	}
+	for (i = 0; i < n; i++) {
+		char *vbuf = rows[i].val;
+		size_t cap_v = sizeof rows[i].val;
+		off = 0;
+		off += (size_t)snprintf(vbuf + off, cap_v - off, "%s", snap[i].name) + 1;
+		off += (size_t)snprintf(vbuf + off, cap_v - off, "%s", newname) + 1;
+		for (c = 0; c < snap[i].rt.ncol; c++)
+			off += (size_t)snprintf(vbuf + off, cap_v - off, "%s%s",
+			    c ? "," : "", snap[i].col[c]);
+		off++;
+		off = xs_idxcat_tail(vbuf, cap_v, off, &snap[i].rt);
+		rows[i].tid = XS_IDXCAT_TABLEID;
+		rows[i].rid = (int64_t)snap[i].rt.idx_id;
+		rows[i].len = (int)off;
+	}
+	free(snap);
+	return n;
+}
+
+/* Re-point the cached entries of `oldname`'s indexes at `newname`,
+ * once their catalog rows are committed. */
+static void
+xs_idx_rename_cache(bt_t *bt, const char *oldname, const char *newname)
+{
+	int i;
 	xs_cat_lock();
 	for (i = 0; i < g_idx_n; i++)
 		if (g_idx[i].bt == bt && strcmp(g_idx[i].table, oldname) == 0) {
-			snprintf(g_idx[i].table, sizeof g_idx[i].table, "%s", newname);
+			snprintf(g_idx[i].table, sizeof g_idx[i].table, "%s",
+			    newname);
 			XS_CATC_BUMP();
-			snap[n++] = g_idx[i];
 		}
 	xs_cat_unlock();
-	for (i = 0; i < n; i++) {
-		char vbuf[1100];
-		size_t off = 0;
-		off += (size_t)snprintf(vbuf + off, sizeof vbuf - off, "%s", snap[i].name) + 1;
-		off += (size_t)snprintf(vbuf + off, sizeof vbuf - off, "%s", newname) + 1;
-		for (c = 0; c < snap[i].rt.ncol; c++)
-			off += (size_t)snprintf(vbuf + off, sizeof vbuf - off, "%s%s",
-			    c ? "," : "", snap[i].col[c]);
-		off++;
-		off = xs_idxcat_tail(vbuf, sizeof vbuf, off, &snap[i].rt);
-		if (xs_put(bt, XS_IDXCAT_TABLEID, (int64_t)snap[i].rt.idx_id,
-		    vbuf, (int)off, 0) != SX_OK)
-			rc = XTC_E_IO;
-	}
-	free(snap);
-	return rc;
 }
 
 int
@@ -10734,6 +10769,74 @@ xstore_drop_table(struct xsql *db, const char *name)
 	return 0;
 }
 
+/*
+ * Commit catalog rows rows[0..n) as one transaction: a connection-less
+ * context buffers them and the transaction commit applies them at one
+ * timestamp, behind one log record, so a crash leaves all of them or
+ * none.  The caller holds the DDL lock, so no other writer touches a
+ * catalog row meanwhile.  SX_OK, or SX_ERROR with nothing written and
+ * *rderr the XTC_E_* code of a read the commit's checks could not make
+ * (0 if none failed).
+ */
+static int
+xs_cat_commit(bt_t *bt, const struct xs_ren_row *rows, int n, int *rderr)
+{
+	xstore_ctx_t *cx;
+	int i, rc = SX_OK;
+
+	if ((cx = calloc(1, sizeof *cx)) == NULL)
+		return SX_ERROR;
+	cx->bt = bt;
+	cx->snap_slot = -1;
+	cx->in_txn = 1;
+	cx->txn_iso = XS_ISO_SNAPSHOT;
+	cx->isolation = XS_ISO_SNAPSHOT;
+	cx->wmax_ok = 1;
+	cx->txn_snap = snap_pin_visible(&cx->snap_slot);
+	for (i = 0; i < n && rc == SX_OK; i++)
+		rc = wbuf_add(cx, rows[i].tid, rows[i].rid, rows[i].val,
+		    rows[i].len, 0);
+	if (rc == SX_OK)
+		rc = xs_commit_ctx(cx);
+	else
+		(void)xs_rollback_ctx(cx);
+	*rderr = cx->rd_rc;
+	snap_slot_free(&cx->snap_slot);
+	free(cx->wbuf);
+	free(cx->wmap);
+	free(cx->umap);
+	free(cx);
+	return rc;
+}
+
+/*
+ * Commit a RENAME's catalog rows (the table's row first, then its
+ * indexes' rows) as one transaction (xs_cat_commit).  Under the
+ * simulator a seeded crash point (xstore.rename.gap) stops the RENAME
+ * before its commit, as if the log write had failed: the store must
+ * come back with the old names, table and indexes alike.  Returns as
+ * xs_cat_commit.
+ */
+static int
+xs_rename_commit(bt_t *bt, const struct xs_ren_row *rows, int n,
+    int *rderr)
+{
+	*rderr = 0;
+#if XTC_DST_BUG(XTC_DST_BUG_RENAME2)
+	/* planted 91: the table's row commits on its own, then the gap */
+	if (n > 1 && xs_cat_commit(bt, rows, 1, rderr) != SX_OK)
+		return SX_ERROR;
+	if (n > 1) {
+		rows++;
+		n--;
+	}
+#endif
+	if (XTC_SIM_BUGGIFY("xstore.rename.gap") &&
+	    xtc_sim_buggify_fault(1000))
+		return SX_ERROR;
+	return xs_cat_commit(bt, rows, n, rderr);
+}
+
 /* ALTER TABLE oldname RENAME TO newname: re-key the catalog entry to the
  * new name, keeping the same table-id (and therefore all the row data)
  * and column schema.  Returns 0 on success, 0 (idempotent no-op) if the
@@ -10743,8 +10846,9 @@ xstore_rename_table(struct xsql *db, const char *oldname, const char *newname)
 {
 	bt_t *bt = xstore_bt_of(db);
 	uint32_t id, exists = 0;
-	uint8_t val[1024], vbuf[1024];
-	int vlen, i, err;
+	uint8_t val[1024];
+	struct xs_ren_row *rows;
+	int vlen, i, n, err;
 	const char *coldefs = NULL;
 	size_t nlen, clen = 0, total;
 	xs_cat_gen_bump();
@@ -10781,17 +10885,35 @@ xstore_rename_table(struct xsql *db, const char *oldname, const char *newname)
 		xs_cat_unlock();
 	}
 
-	/* Persist a new catalog row for the SAME table-id under the new
-	 * name (name\0coldefs), so xs_cat_lookup(newname) resolves to id and
-	 * xs_cat_lookup(oldname) no longer matches (one row per table-id). */
+	/* A new catalog row for the SAME table-id under the new name
+	 * (name\0coldefs), so xs_cat_lookup(newname) resolves to id and
+	 * xs_cat_lookup(oldname) no longer matches (one row per table-id),
+	 * and the table's index rows naming the new name, all in one
+	 * commit: an index row left naming the old table would not be found
+	 * by the next open (neither maintained nor enforced). */
 	nlen = strlen(newname);
 	clen = coldefs ? strlen(coldefs) : 0;
-	if (nlen + 1 + clen > sizeof vbuf) clen = 0;
-	memcpy(vbuf, newname, nlen);
+	if (nlen + 1 + clen > sizeof rows[0].val) clen = 0;
+	rows = malloc(sizeof *rows * (XS_IDX_MAX + 1));
+	if (rows == NULL) return -1;
+	memcpy(rows[0].val, newname, nlen);
 	total = nlen;
-	if (clen > 0) { vbuf[total++] = '\0'; memcpy(vbuf + total, coldefs, clen); total += clen; }
-	if (xs_put(bt, XS_CAT_TABLEID, (int64_t)id, vbuf, (int)total, 0) != SX_OK)
+	if (clen > 0) {
+		rows[0].val[total++] = '\0';
+		memcpy(rows[0].val + total, coldefs, clen);
+		total += clen;
+	}
+	rows[0].tid = XS_CAT_TABLEID;
+	rows[0].rid = (int64_t)id;
+	rows[0].len = (int)total;
+	n = xs_idx_rename_rows(bt, oldname, newname, rows + 1, XS_IDX_MAX);
+	if (n < 0 || xs_rename_commit(bt, rows, 1 + n, &err) != SX_OK) {
+		if (n >= 0 && err != 0)
+			xstore_read_err_catalog(db, err);
+		free(rows);
 		return -1;
+	}
+	free(rows);
 
 	/* Update the in-process cache: drop the old name, install the new
 	 * (same id + coldefs) so cross-connection lookups see it at once. */
@@ -10805,13 +10927,7 @@ xstore_rename_table(struct xsql *db, const char *oldname, const char *newname)
 			break;
 		}
 	xs_cat_unlock();
-	/* An index catalog row not rewritten names the old table: the next
-	 * open would not find the index (neither maintained nor enforced).
-	 * Only a failed log write fails it (a catalog write reads nothing),
-	 * which fail-stops the log; the table's own row is then renamed
-	 * already, so the statement reports the failure it cannot undo. */
-	if (xs_idx_rename_table(bt, oldname, newname) != XTC_OK)
-		return -1;
+	xs_idx_rename_cache(bt, oldname, newname);
 	return 0;
 }
 

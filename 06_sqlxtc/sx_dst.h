@@ -44,5 +44,8 @@
 #define XTC_DST_BUG_REAPREAD   86
 /* xstore.c: a multi-row autocommit statement commits each row on its own */
 #define XTC_DST_BUG_STMTATOMIC 87
+/* xstore.c: ALTER TABLE RENAME commits the table's catalog row before its
+ * indexes' rows, in two commits */
+#define XTC_DST_BUG_RENAME2    91
 
 #endif /* SQLXTC_SX_DST_H */
