@@ -19,7 +19,14 @@
  *	           its freeze) have their rows in the new nursery and their
  *	           frames past the boundary, so a crash after later rolls
  *	           must still find them (64 KiB segments, the commits made
- *	           from the flush's step hook).
+ *	           from the flush's step hook);
+ *	  enospc   a flush that keeps failing (every run write fails, as on
+ *	           a full disk: rl_flush_fail_at re-armed before every
+ *	           statement) does not let the nursery grow without bound or
+ *	           every statement retry it forever: once the nursery is at
+ *	           twice its bound the log fail-stops, every later write is
+ *	           refused with the read-only I/O error, and after a crash
+ *	           every acknowledged row is there.
  *	fsync is interposed: once armed (by the flush's step hook, when
  *	MANIFEST.tmp is written), the next fsync of a directory, the one
  *	after the rename, fails with EIO.  The run is bounded by alarm(120).
@@ -38,6 +45,7 @@
 
 #include "engine.h"
 #include "manifest.h"
+#include "rowlog.h"
 #include "wal.h"
 #include "xstore.h"
 #include "t_tmp.h"
@@ -270,6 +278,51 @@ t_release(const char *path)
 	    "crash after the release took effect\n");
 }
 
+static void
+t_enospc(const char *path)
+{
+	char sql[200];
+	sx_db *h = NULL;
+	int i, ok = 0, refused = 0;
+
+	t_store_rm(path);
+	sx_storage_set_nursery(200, 1ull << 30);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	for (i = 0; i < 2000; i++) {
+		(void)rl_flush_fail_at(1);
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%0100d')",
+		    i, i);
+		if (sx_exec(h, sql, NULL) == SX_OK) {
+			CK(refused == 0);         /* no write once read-only */
+			ok++;
+		} else {
+			CK(strstr(sx_errmsg(h), "read-only until restart") !=
+			    NULL);
+			refused++;
+		}
+		CK(xstore_rowlog_nursery_rows(sx_storage_bt()) <= 2 * 200);
+	}
+	(void)rl_flush_fail_at(0);
+	CK(xstore_wal_failed() == 1);
+	CK(ok >= 400 && ok < 1000 && refused == 2000 - ok);
+	sx_close(h);
+	sx_storage_abandon();
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM t") == ok);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	sx_storage_set_nursery(0, 0);
+	printf("  enospc: flushes that keep failing made the store read-only "
+	    "after %d commits (nursery bound 200); all %d there after a "
+	    "crash\n", ok, ok);
+}
+
 int
 main(void)
 {
@@ -285,6 +338,7 @@ main(void)
 	t_dirsync(path);
 	t_steal(path);
 	t_release(path);
+	t_enospc(path);
 	t_store_rm(path);
 	if (!g_fail)
 		printf("ok test_flush_fail\n");

@@ -235,7 +235,8 @@ static int    g_xrunning;        /* background procs spawned */
  * nursery passes its bound: g_nursery_rows rows (2^16, the level n0 of
  * STORAGE_DESIGN 9.1) or g_nursery_bytes record bytes (32 MiB, 9.1).
  * Commits keep running during a flush.  A failed flush keeps the
- * nursery (frozen) and is retried on a later tick.
+ * nursery (frozen) and is retried on a later tick; one that fails with
+ * the nursery at twice its bound fail-stops the log (sx_flush_failed).
  *
  * The bound holds without the proc too (sx_nursery_check): a statement
  * that commits flushes the nursery itself once it is past the bound and
@@ -325,12 +326,35 @@ sx_ckpt_dead(void *arg)
 	xtc_atomic_store_i32(&g_ckpt_alive, 0, xtc_mo_seq_cst);
 }
 
+/*
+ * A flush failed.  Below twice the nursery's bound it is retried later
+ * (a full disk may clear).  At twice the bound the nursery may not grow
+ * further: the log is fail-stopped, so every later write is refused
+ * (SX_MSG_WAL_IO) and the store is read-only until restart, whose open
+ * replays the nursery the WAL holds.  Without this, a flush that keeps
+ * failing (ENOSPC) let the nursery grow without bound while every
+ * statement retried it.
+ */
+static void
+sx_flush_failed(void)
+{
+	if (g_xwal == NULL || wal_failed(g_xwal) ||
+	    xstore_rowlog_flush_due(g_xbt, g_nursery_rows,
+	    g_nursery_bytes) != 2)
+		return;
+	fprintf(stderr, "sqlxtc: the row log's nursery is past twice its bound "
+	    "and cannot be flushed: the store is read-only until restart\n");
+	wal_fail_stop(g_xwal);
+}
+
 /* Flush the nursery once.  SX_OK, or SX_ERROR (the nursery is kept). */
 static int
 sx_flush_once(void)
 {
-	if (xstore_rowlog_flush(g_xbt) != XTC_OK)
+	if (xstore_rowlog_flush(g_xbt) != XTC_OK) {
+		sx_flush_failed();
 		return SX_ERROR;
+	}
 	xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
 	return SX_OK;
 }
@@ -340,7 +364,8 @@ sx_flush_once(void)
  * (see the periodic checkpoint above).  Past the bound with no
  * checkpoint proc, flush unless a flush runs already; past twice the
  * bound, flush, waiting for one that runs.  A failed flush keeps the
- * nursery; the next statement tries again.
+ * nursery; the next statement tries again, until the nursery reaches
+ * twice the bound (sx_flush_failed).
  */
 static void
 sx_nursery_check(void)
@@ -351,8 +376,7 @@ sx_nursery_check(void)
 		return;
 	due = xstore_rowlog_flush_due(g_xbt, g_nursery_rows, g_nursery_bytes);
 	if (due == 2) {
-		if (xstore_rowlog_flush(g_xbt) == XTC_OK)
-			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+		(void)sx_flush_once();
 	} else if (due == 1 &&
 	    !xtc_atomic_load_i32(&g_ckpt_alive, xtc_mo_seq_cst)) {
 		if (xstore_rowlog_try_flush(g_xbt) == XTC_OK)
@@ -1815,9 +1839,9 @@ nat_select_run(struct sx_stmt *st)
  * surface compatible with SQLite for the common case (a typo'd table).
  */
 /* Message for a write that the log refused (see wal_commit fail-stop). */
-#define SX_MSG_WAL_IO "I/O error: write-ahead log write or fsync failed; " \
-	"the transaction was not committed and the database is read-only " \
-	"until restart"
+#define SX_MSG_WAL_IO "I/O error: a write-ahead log write or fsync failed, " \
+	"or the row log could not be flushed; the transaction was not " \
+	"committed and the database is read-only until restart"
 #define SX_MSG_STOPPED "cannot change the schema: the storage engine " \
 	"is shutting down"
 #define SX_MSG_SERIALIZE "could not serialize access due to concurrent " \

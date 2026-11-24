@@ -93,7 +93,10 @@ int  sx_storage_checkpoint(void);
 void sx_storage_set_checkpoint(uint64_t min_bytes);
 /* The nursery's bound (default 65536 rows, 32 MiB of records; 0 keeps a
  * default): past it a flush runs, from the checkpoint proc or from the
- * statement that committed (see engine.c). */
+ * statement that committed (see engine.c).  A flush that fails with the
+ * nursery at twice the bound (a full disk) makes the store read-only
+ * until restart (every write gets an I/O error), so the nursery's
+ * memory stays bounded. */
 void sx_storage_set_nursery(uint64_t rows, uint64_t bytes);
 /* WAL segment size for the next sx_storage_open (default 64 MiB). */
 void sx_storage_set_segment(uint64_t bytes);

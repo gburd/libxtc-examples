@@ -280,7 +280,11 @@ it and the boundary is written, fsynced and renamed into place, and only
 then may the segments below the boundary (and below the first spill
 record of any STEAL transaction still open) be deleted at the next
 segment roll.  A failure after the rename fail-stops the log.  Commits
-keep running through a flush.
+keep running through a flush.  A flush that fails earlier keeps the
+nursery and is retried; once the nursery reaches twice its bound with
+the flush still failing (a full disk), the log fail-stops too, so the
+nursery's memory stays bounded and the store turns read-only until
+restart rather than retrying a flush on every statement.
 
 Every open is the row log's recovery: the manifest's runs are opened and
 the WAL is replayed from the flush boundary, each committed frame's rows
