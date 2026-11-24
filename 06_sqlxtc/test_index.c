@@ -793,7 +793,7 @@ scenario_create_race(void)
 static struct {
 	wal_t *wal;
 	sx_db *h, *b;
-	int    bwait, bdone, brc, left;
+	int    held, bwait, bdone, brc, left;
 	char   bmsg[128];
 } g_s9;
 
@@ -808,6 +808,10 @@ static void
 s9_b(void *arg)
 {
 	(void)arg;
+	/* B runs on the other loop: wait until H holds the DDL lock, or B's
+	 * CREATE could take it first and commit before the stop. */
+	while (!xtc_atomic_load_i32(&g_s9.held, xtc_mo_seq_cst))
+		(void)xtc_proc_sleep(1LL * 1000 * 1000);
 	xtc_atomic_store_i32(&g_s9.bwait, 1, xtc_mo_seq_cst);
 	g_s9.brc = sx_exec(g_s9.b, "CREATE TABLE z(k INTEGER PRIMARY KEY)",
 	    NULL);
@@ -826,6 +830,7 @@ s9_h(void *arg)
 	int i, rc;
 	(void)arg;
 	CK(xstore_ddl_lock() == XTC_OK);
+	xtc_atomic_store_i32(&g_s9.held, 1, xtc_mo_seq_cst);
 	while (!xtc_atomic_load_i32(&g_s9.bwait, xtc_mo_seq_cst))
 		(void)xtc_proc_sleep(1LL * 1000 * 1000);
 	(void)xtc_proc_sleep(20LL * 1000 * 1000);     /* B is parked */
