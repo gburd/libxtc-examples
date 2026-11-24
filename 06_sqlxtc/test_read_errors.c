@@ -848,6 +848,64 @@ case_gc(sx_db *db)
 	    "counts the error, loses nothing\n", errs);
 }
 
+/* 8, the engine: GC of deleted rows in 1-key batches with the n-th read
+ * failing, then a clean restart.  A GC stopped by the error must leave
+ * each deleted row's tombstone while any older version stays under it:
+ * the restart reloads the rows from the tree's newest versions, and a
+ * version left without its tombstone comes back as a live row. */
+static void
+case_gc_restart(void)
+{
+	char path[256], walp[300], sql[64];
+	sx_db *h = NULL;
+	int n, i, errs = 0, faults, fd;
+	t_tmpl(path, sizeof path, "sqlxtc-read-errors-gc");
+	fd = mkstemp(path);
+	if (fd < 0) { g_fail = 1; return; }
+	close(fd);
+	snprintf(walp, sizeof walp, "%s-wal", path);
+	for (n = 1; n < 1000; n++) {
+		unlink(path); unlink(walp);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(sx_exec(h, "CREATE TABLE d(k INTEGER PRIMARY KEY, v INTEGER)",
+		    NULL) == SX_OK);
+		for (i = 1; i <= 6; i++) {
+			snprintf(sql, sizeof sql, "INSERT INTO d VALUES(%d, %d)",
+			    i, i);
+			CK(sx_exec(h, sql, NULL) == SX_OK);
+		}
+		CK(sx_exec(h, "UPDATE d SET v = v + 100", NULL) == SX_OK);
+		CK(sx_exec(h, "DELETE FROM d", NULL) == SX_OK);
+		xstore_gc_set_batch(1);
+		faults = xstore_row_read_faults();
+		xstore_row_read_fail_at(n);
+		CK(xstore_gc_run((struct xsql *)h) >= 0);
+		xstore_row_read_fail_at(0);
+		xstore_gc_set_batch(0);
+		CK(one_int(h, "SELECT count(*) FROM d") == 0);
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		if (one_int(h, "SELECT count(*) FROM d") != 0) {
+			fprintf(stderr, "  GC read %d failed: %lld deleted rows "
+			    "back after a restart\n", n,
+			    (long long)one_int(h, "SELECT count(*) FROM d"));
+			g_fail = 1;
+		}
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+		if (xstore_row_read_faults() == faults)
+			break;
+		errs++;
+	}
+	CK(n < 1000 && errs > 0);
+	unlink(path); unlink(walp);
+	printf("  ok   read errors: GC with each of %d reads failing leaves no "
+	    "deleted row to come back at a restart\n", errs);
+}
+
 /* 7, the engine: sx_storage_open with the n-th catalog read failing. */
 static void
 case_open(void)
@@ -941,6 +999,7 @@ main(void)
 	wal_close(wal);
 	unlink(path); unlink(logp);
 	case_open();
+	case_gc_restart();
 	if (g_fail) return 1;
 	printf("test_read_errors: OK\n");
 	return 0;

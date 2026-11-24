@@ -5594,18 +5594,47 @@ xstore_gc_set_batch(int n)
 	g_gc_batch = (n >= 1 && n <= XS_GC_BATCH) ? n : XS_GC_BATCH;
 }
 
-/* GC removed the tombstones dead[tomb[0..n)] (each a row's newest
- * version, below the horizon) from the tree: forget them in the row log
- * too, each only while it is still the row's current version. */
-static void
-xs_rl_forget_tombs(bt_t *bt, uint8_t dead[][XS_VKLEN], const int *tomb, int n)
+/*
+ * Delete one GC batch from the tree: dead[0..ndead), of which
+ * dead[tomb[0..ntomb)] are tombstones (each a row's newest version,
+ * below the horizon).  The older versions go first and the tombstones
+ * last, and a failed delete of an older version keeps every tombstone of
+ * the batch: a tombstone gone with a version under it still in the tree
+ * would bring the row back.  A removed tombstone is forgotten in the row
+ * log too, while it is still the row's current version.  Adds the
+ * versions removed to *n; returns XTC_OK, or the failed delete's error
+ * (the GC stops there).
+ */
+static int
+xs_gc_delete(bt_t *bt, uint8_t dead[][XS_VKLEN], int ndead, const int *tomb,
+    int ntomb, int *n)
 {
 	rowlog_t *rl = bt_user(bt);
-	int i;
+	int i, j, is_tomb, r;
 
-	for (i = 0; rl != NULL && i < n; i++)
-		(void)rl_forget(rl, dec_tableid(dead[tomb[i]]),
-		    dec_rowid(dead[tomb[i]]), dec_ts(dead[tomb[i]]));
+	/* Step 1: everything but the tombstones. */
+	for (i = 0; i < ndead; i++) {
+		is_tomb = 0;
+		for (j = 0; j < ntomb && !is_tomb; j++)
+			is_tomb = tomb[j] == i;
+		if (is_tomb)
+			continue;
+		r = bt_delete(bt, dead[i], XS_VKLEN);
+		if (r == XTC_OK)
+			(*n)++;
+		else if (r != XTC_E_NOTFOUND)
+			return r;      /* the tombstones stay: a leak only */
+	}
+	/* Step 2: the tombstones, now over nothing older. */
+	for (j = 0; j < ntomb; j++) {
+		if (bt_delete(bt, dead[tomb[j]], XS_VKLEN) != XTC_OK)
+			continue;
+		(*n)++;
+		if (rl != NULL)
+			(void)rl_forget(rl, dec_tableid(dead[tomb[j]]),
+			    dec_rowid(dead[tomb[j]]), dec_ts(dead[tomb[j]]));
+	}
+	return XTC_OK;
 }
 
 /* Forget the rows of every table in `d` in bt's row log, adding the
@@ -5632,6 +5661,12 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 	int64_t prev_rowid = 0;
 	uint32_t prev_tableid = 0;
 	int in_group = 0, survivor_found = 0;
+	/* The current row's tombstone, held back from a batch that filled
+	 * before the row ended: it is deleted in the batch that reaches the
+	 * row's end, after the older versions, and never if a read stops
+	 * the GC first (an older version under it would come back). */
+	uint8_t pend[XS_VKLEN];
+	int have_pend = 0, grp_tomb = -1;
 	struct xs_dropset dropped = { NULL, 0, 0 };
 	/* The catalogs' high-water rows: [0] tables, [1] indexes. */
 	uint32_t mark[2] = { 0, 0 };
@@ -5639,9 +5674,10 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 
 	for (;;) {
 		bt_cursor_t *cur = NULL;
-		uint8_t dead[XS_GC_BATCH][XS_VKLEN];
-		int tomb[XS_GC_BATCH];      /* dead[] entries that are tombstones */
-		int ndead = 0, ntomb = 0, i;
+		/* One slot over the batch: a held tombstone joins it */
+		uint8_t dead[XS_GC_BATCH + 1][XS_VKLEN];
+		int tomb[XS_GC_BATCH + 1];  /* dead[] entries that are tombstones */
+		int ndead = 0, ntomb = 0, i, full;
 		const uint8_t *start = have_resume ? resume : NULL;
 
 #if XTC_DST_BUG(XTC_DST_BUG_GCBATCH)
@@ -5698,6 +5734,12 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 			first_in_group = (!in_group || rid != prev_rowid ||
 			    tid != prev_tableid);
 			if (first_in_group) {
+				if (have_pend) {          /* its row ended */
+					memcpy(dead[ndead], pend, XS_VKLEN);
+					tomb[ntomb++] = ndead++;
+					have_pend = 0;
+				}
+				grp_tomb = -1;
 				prev_rowid = rid; prev_tableid = tid;
 				in_group = 1; survivor_found = 0;
 				if (is_cat && rid == 0)
@@ -5721,13 +5763,14 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 					    mark[tid == XS_IDXCAT_TABLEID])) {
 						memcpy(dead[ndead++], k, XS_VKLEN);
 						tomb[ntomb++] = ndead - 1;
+						grp_tomb = ndead - 1;
 					}
 				}
 				/* else ts > horizon: keep (newer than horizon). */
 			} else {
 				memcpy(dead[ndead++], k, XS_VKLEN);   /* older than survivor */
 			}
-			if (ndead == g_gc_batch) {
+			if (ndead >= g_gc_batch) {
 				memcpy(resume, k, XS_VKLEN);
 				have_resume = 1;
 				break;
@@ -5735,10 +5778,38 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 		}
 		if (cur != NULL)
 			bt_cursor_close(cur);
-		for (i = 0; i < ndead; i++)
-			if (bt_delete(bt, dead[i], XS_VKLEN) == XTC_OK) reclaimed++;
-		xs_rl_forget_tombs(bt, dead, tomb, ntomb);
-		if (ndead < g_gc_batch)
+		full = ndead >= g_gc_batch;
+		if (grp_tomb >= 0 && (full || (rc != XTC_OK &&
+		    rc != XTC_E_NOTFOUND))) {
+			/* The scan stopped inside the row of tombstone
+			 * dead[grp_tomb] (always the last tombstone taken):
+			 * keep it out of this batch.  A full batch holds it
+			 * for the one that sees the row end; a read error
+			 * leaves it in the tree. */
+			if (full) {
+				memcpy(pend, dead[grp_tomb], XS_VKLEN);
+				have_pend = 1;
+			}
+			memmove(dead[grp_tomb], dead[grp_tomb + 1],
+			    (size_t)(ndead - grp_tomb - 1) * XS_VKLEN);
+			ndead--;
+			ntomb--;
+			for (i = 0; i < ntomb; i++)
+				if (tomb[i] > grp_tomb) tomb[i]--;
+			grp_tomb = -1;
+		} else if (have_pend && !full && (rc == XTC_OK ||
+		    rc == XTC_E_NOTFOUND)) {
+			/* The scan ended cleanly, and with it the held row. */
+			memcpy(dead[ndead], pend, XS_VKLEN);
+			tomb[ntomb++] = ndead++;
+			have_pend = 0;
+		}
+		if (xs_gc_delete(bt, dead, ndead, tomb, ntomb, &reclaimed) !=
+		    XTC_OK) {
+			rc = XTC_E_IO;
+			break;
+		}
+		if (!full)
 			break;     /* scanned to the end, or stopped on a read */
 	}
 	xs_rl_drop_tables(bt, &dropped, &reclaimed);   /* and the row log's */
@@ -5762,8 +5833,9 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 	bt_cursor_t *cur = NULL;
 	uint8_t startk[XS_VKLEN];
 	uint8_t dead[16][XS_VKLEN];
-	int ndead = 0, i, survivor_found = 0, first = 1, reclaimed = 0;
+	int ndead = 0, survivor_found = 0, first = 1, reclaimed = 0;
 	int tomb = 0, zero = 0;       /* dead[0] is the row's tombstone */
+	int ended = 0, r;             /* saw the row's end, not an error */
 
 	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);    /* newest version first */
 	/* A read error stops the prune (counted): versions leak, no more. */
@@ -5775,12 +5847,14 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 		uint16_t klen = 0, vl = 0;
 		uint64_t ts; int deleted;
 
-		if (xs_rd_count(bt_cursor_next( /* RDERR_OK: a leak */
-		    cur, &k, &klen, &vv, &vl)) != XTC_OK ||
-		    klen != XS_VKLEN ||
+		r = xs_rd_count(bt_cursor_next( /* RDERR_OK: a leak */
+		    cur, &k, &klen, &vv, &vl));
+		if (r != XTC_OK || klen != XS_VKLEN ||
 		    dec_tableid((const uint8_t *)k) != tableid ||
-		    dec_rowid((const uint8_t *)k) != rowid)
+		    dec_rowid((const uint8_t *)k) != rowid) {
+			ended = r == XTC_OK || r == XTC_E_NOTFOUND;
 			break;                            /* past this (table,rowid) */
+		}
 		ts = dec_ts((const uint8_t *)k);
 		deleted = (vl >= 1 && (((const uint8_t *)vv)[0] & XS_F_DELETED));
 		if (!survivor_found) {
@@ -5803,10 +5877,14 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 		if (ndead == (int)(sizeof dead / sizeof dead[0])) break;
 	}
 	bt_cursor_close(cur);
-	for (i = 0; i < ndead; i++)
-		if (bt_delete(bt, dead[i], XS_VKLEN) == XTC_OK) reclaimed++;
-	if (tomb)
-		xs_rl_forget_tombs(bt, dead, &zero, 1);
+	/* The tombstone goes only with the whole row under it: a read error
+	 * or a full dead[] stopped the walk before the row's end. */
+	if (tomb && !ended) {
+		memmove(dead[0], dead[1], (size_t)(ndead - 1) * XS_VKLEN);
+		ndead--;
+		tomb = 0;
+	}
+	(void)xs_gc_delete(bt, dead, ndead, &zero, tomb, &reclaimed);
 	return reclaimed;
 }
 
