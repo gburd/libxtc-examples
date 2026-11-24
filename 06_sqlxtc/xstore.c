@@ -10,8 +10,8 @@
  *	with multi-version concurrency control (MVCC) snapshot reads.
  *
  *	SQLite tokenizes/parses/plans/runs the VDBE; table I/O is
- *	redirected here, into our on-disk B-tree (larger than RAM once
- *	the row log flushes: see the MVCC model below).  Reimplementing the amalgamation's internal btree.h is
+ *	redirected here, into our on-disk B-tree and row log (see the
+ *	MVCC model below).  Reimplementing the amalgamation's internal btree.h is
  *	impractical; the virtual-table seam is the supported mechanism.
  *
  *	MVCC model (see
@@ -28,9 +28,10 @@
  *	(rowlog.c), and every current-version read (point reads, scans,
  *	conflict checks, the catalog) goes there; the tree still holds
  *	every version, and a read at an older snapshot falls back to it.
- *	Until the row log's flush lands, every row of every table is held
- *	in memory and loaded at open, so the store is not larger than RAM
- *	in this state.
+ *	The row log holds in memory only its nursery, the rows committed
+ *	since its last flush to a run file (xstore_rowlog_flush), which an
+ *	open replays from the WAL; flushed rows are read from the runs
+ *	through the buffer pool.
  *	Readers never block writers and writers never block readers.
  *
  *	A single global logical clock supplies commit timestamps and
@@ -66,11 +67,14 @@
 #include <strings.h>     /* strcasecmp: SQL table names are case-insensitive */
 
 #include "btree.h"
+#include "keydir.h"
+#include "manifest.h"
 #include "rowlog.h"
 #include "wal.h"
 #include "xlog.h"
 #include "xtc.h"
 #include "xtc_blocking.h"
+#include "xtc_fs.h"
 #include "xtc_io.h"      /* xtc_io_backend_name: no pool threads under sim */
 #include "xtc_proc.h"
 #include "xtc_sync.h"
@@ -607,6 +611,43 @@ typedef struct xstore_ctx {
 static void xs_intents_release(xstore_ctx_t *c);
 static void xs_ilk_reset(void);
 
+/*
+ * Live STEAL transactions: a transaction that spilled has spill records
+ * in the WAL that recovery's undo pass reads until it ends, so the WAL
+ * release boundary stays below the first of them (STORAGE_COMMON, the
+ * phase (b) release rule).  A connection's slot holds the WAL end at its
+ * first spill; wbuf_clear (commit or rollback) frees it.  Under the
+ * commit lock.
+ */
+#define XS_STEAL_MAX 256
+static struct { const void *cx; uint64_t wa; } g_steal_live[XS_STEAL_MAX];
+static int g_steal_n;
+static uint64_t xs_wal_end(void);
+
+static void
+xs_steal_live(xstore_ctx_t *cx, int on)
+{
+	int i;
+
+	if (cx->steal_txn == 0 && on == 0)
+		return;
+	xs_commit_lock();
+	for (i = 0; i < g_steal_n && g_steal_live[i].cx != cx; i++)
+		;
+	if (on && i == g_steal_n && g_steal_n < XS_STEAL_MAX) {
+		g_steal_live[g_steal_n].cx = cx;
+		g_steal_live[g_steal_n].wa = xs_wal_end();
+		g_steal_n++;
+	} else if (!on && i < g_steal_n) {
+		g_steal_live[i] = g_steal_live[--g_steal_n];
+	}
+	/* shortcut: a 257th spilling transaction is not registered and does
+	 * not hold back retention; its spill records are not needed by the
+	 * row log's replay anyway (commit frames carry every row), only by
+	 * the undo pass of the old recovery.  Upgrade with a list. */
+	xs_commit_unlock();
+}
+
 /* Note `rowid` of `tableid` in the per-table buffered max; 0 when the
  * table has no slot (more than 8 tables written: callers scan). */
 static int
@@ -694,6 +735,7 @@ wbuf_clear(xstore_ctx_t *c)
 	c->wmax_n = 0;
 	c->wmax_ok = 1;
 	xs_intents_release(c);   /* the txn's versions are in (or discarded) */
+	xs_steal_live(c, 0);     /* its spill records no longer hold WAL */
 }
 static int
 wbuf_add(xstore_ctx_t *c, uint32_t tableid, int64_t rowid, const void *blob, int n, int deleted)
@@ -2261,7 +2303,9 @@ xs_idx_tuple_eq(const struct xs_idx_rt *e, const uint8_t *ra, int la,
  * as well as into the tree; the tree still holds every version, so a
  * snapshot older than a row's current version reads the tree.
  *
- * A tree gets its row log on first use, loaded from the tree (the
+ * The engine's tree gets its row log at open, from the manifest's runs
+ * and the WAL (xstore_rowlog_open).  A tree with no log (one a test
+ * drives directly) gets one on first use, loaded from the tree (the
  * newest version of each row, a tombstone included).  Every writer asks
  * for it before it changes the tree, and creation holds XS_LK_RL, so no
  * write bypasses a published row log.  Recovery writes the tree
@@ -4656,14 +4700,10 @@ xs_gate_wait_locked(void)
  * xstore_quiesce_end; readers keep running.  Call from a proc (or off a
  * loop); never while holding an engine lock.
  */
-static int g_ock_cancel; /* xstore_checkpoint_cancel */
-
 /* Take the checkpoint gate and drain the commits in flight.  With
- * `cancellable` XS_QB_CKPT, give up (returning 0, gate not taken) once
- * xstore_checkpoint_cancel is set; with XS_QB_STOP, once
- * xstore_quiesce_final has run.  Either way the engine is stopping and
- * its final quiesce holds the gate for good.  Returns 1 when quiesced. */
-#define XS_QB_CKPT 1
+ * `cancellable` XS_QB_STOP, give up (returning 0, gate not taken) once
+ * xstore_quiesce_final has run: the engine is stopping and its final
+ * quiesce holds the gate for good.  Returns 1 when quiesced. */
 #define XS_QB_STOP 2
 static int
 xs_quiesce_begin(int cancellable)
@@ -4672,10 +4712,8 @@ xs_quiesce_begin(int cancellable)
 	xs_commit_lock();
 	while (g_ckpt_gate) {          /* one checkpoint at a time */
 		xs_commit_unlock();
-		if (((cancellable & XS_QB_CKPT) &&
-		    xtc_atomic_load_i32(&g_ock_cancel, xtc_mo_acquire)) ||
-		    ((cancellable & XS_QB_STOP) &&
-		    xtc_atomic_load_i32(&g_xs_stopped, xtc_mo_acquire)))
+		if ((cancellable & XS_QB_STOP) &&
+		    xtc_atomic_load_i32(&g_xs_stopped, xtc_mo_acquire))
 			return 0;
 		xs_nap();
 		xs_commit_lock();
@@ -4965,9 +5003,11 @@ xs_spill_payloads(xstore_ctx_t *cx)
 			(void)xtc_mask_leave();
 			continue;                  /* keep it in memory on failure */
 		}
-		if (cx->steal_txn == 0)
+		if (cx->steal_txn == 0) {
 			cx->steal_txn = xtc_atomic_fetch_add_u64(&g_steal_txn,
 			    1, xtc_mo_relaxed);
+			xs_steal_live(cx, 1);    /* its spill records hold WAL */
+		}
 		xs_wal_emit_stage(cx->steal_txn, sid, w->data, w->len);
 		xtc_atomic_fetch_sub_i32(&g_wal_busy, 1, xtc_mo_acq_rel);
 		free(w->data); w->data = NULL; w->spilled = 1; w->stage_id = sid;
@@ -4999,6 +5039,8 @@ struct xs_inflight {
 	const uint8_t      *rec;    /* its record (NULL for a delete) */
 	int                 reclen;
 	int done; /* applied or failed; unlink pending */
+	uint64_t            entry_wa; /* wal_end_wa() when linked (the flush
+	                               * boundary: kd_flush_boundary) */
 	struct xs_inflight *next;
 };
 static int
@@ -5020,6 +5062,10 @@ xs_inflight_add_locked(struct xs_inflight *e)
 {
 	int i;
 	e->ts = hlc_tick();
+	/* Recorded under the commit lock, before the commit's log write
+	 * (SF3): the flush boundary reads it and the WAL end under the same
+	 * lock (xs_flush_boundary). */
+	e->entry_wa = g_xwal != NULL ? wal_end_wa(g_xwal) : 0;
 	e->next = g_inflight;
 	g_inflight = e;
 	if (e->ws == NULL) {
@@ -11324,6 +11370,356 @@ xstore_unregister_native(struct xsql *db)
 		ctx_free(ctx);
 }
 
+/* ---- the row log's durable stage (STORAGE_DESIGN 7.4, 9.2) ----
+ *
+ * The engine keeps the row log's nursery in the WAL and flushes it to
+ * run files named by a MANIFEST.  xstore_rowlog_open attaches the row
+ * log of `bt` to the manifest in the WAL's directory and replays the
+ * nursery from the manifest's flush boundary; xstore_rowlog_flush moves
+ * the nursery into a run.  Both run before / beside the commit path:
+ * the flush may run while commits do.
+ */
+
+/* The WAL end as an address (0 with no log). */
+static uint64_t
+xs_wal_end(void)
+{
+	return g_xwal != NULL ? wal_end_wa(g_xwal) : 0;
+}
+
+/*
+ * The flush boundary (STORAGE_DESIGN 9.2 step 2): under the commit lock,
+ * the minimum of the WAL addresses the commits in the in-flight registry
+ * recorded when they were linked, and the WAL end, both read while the
+ * lock is held (SF3).  Every commit with a frame below it has left the
+ * registry, so its row log install (which precedes the unlink) is in
+ * the delta the caller freezes next.  Then an XL_CHECKPOINT carrying the
+ * commit clock is logged: its frame is at or past the boundary, so the
+ * replay always reads it, and the clock then is past every commit below
+ * the boundary, whose segments retention may delete.
+ */
+static uint64_t
+xs_flush_boundary(void *ctx)
+{
+	const struct xs_inflight *e;
+	uint64_t wa[64], b, clk;
+	uint8_t ck[XL_HDR_LEN + 16];
+	uint32_t n = 0;
+	uint64_t lsn;
+	int cn;
+
+	(void)ctx;
+	xs_commit_lock();
+	b = wal_end_wa(g_xwal);
+	for (e = g_inflight; e != NULL; e = e->next) {
+		if (n == 64) {
+			b = kd_flush_boundary(wa, n, b);
+			n = 0;
+		}
+		wa[n++] = e->entry_wa;
+	}
+	b = kd_flush_boundary(wa, n, b);
+	clk = xtc_atomic_load_u64(&g_xclock, xtc_mo_relaxed);
+	xs_commit_unlock();
+#if XTC_DST_BUG(XTC_DST_BUG_FLUSHBND)
+	b = wal_end_wa(g_xwal);   /* planted: ignore the commits in flight */
+#endif
+	if ((cn = xl_enc_checkpoint(ck, sizeof ck, clk, 0)) > 0)
+		(void)xs_wal_emit(ck, (size_t)cn, &lsn);
+	return b;
+}
+
+/* The WAL release boundary (STORAGE_COMMON, phase b): the flush
+ * boundary, lowered to the first spill record of a live STEAL
+ * transaction.  Commit lock taken here. */
+static uint64_t
+xs_release_boundary(uint64_t flush_b)
+{
+	uint64_t b = flush_b;
+	int i;
+
+	xs_commit_lock();
+	for (i = 0; i < g_steal_n; i++)
+		if (g_steal_live[i].wa != 0 && g_steal_live[i].wa < b)
+			b = g_steal_live[i].wa;
+	xs_commit_unlock();
+	return b;
+}
+
+/* Test hook (xstore_rowlog_flush_hook): runs at each step of a flush. */
+static void (*g_rlflush_hook)(int step);
+
+void
+xstore_rowlog_flush_hook(void (*fn)(int step))
+{
+	g_rlflush_hook = fn;
+	mf_set_step_hook(fn);
+}
+
+static void
+xs_rl_step(int step)
+{
+	void (*fn)(int) = g_rlflush_hook;
+
+	if (fn != NULL)
+		fn(step);
+}
+
+int
+xstore_rowlog_flush(bt_t *bt)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+	int rc;
+
+	if (rl == NULL || g_xwal == NULL)
+		return XTC_E_INVAL;
+	xs_rl_step(XS_RLFLUSH_BEGIN);
+#if XTC_DST_BUG(XTC_DST_BUG_MFSWITCH)
+	/* planted: release the WAL below the boundary the flush will set,
+	 * before its manifest is durable (and roll, so it takes effect) */
+	wal_set_release(g_xwal, xs_release_boundary(wal_end_wa(g_xwal)));
+	(void)wal_roll(g_xwal);
+#endif
+	rc = rl_flush(rl, xs_flush_boundary, NULL);
+	if (rc == XTC_E_NOTFOUND)
+		return XTC_OK;                 /* an empty nursery */
+	if (rc != XTC_OK) {
+		/* Past the rename the new manifest may be durable while its
+		 * directory fsync failed: nothing written later is safe to
+		 * count on (STORAGE_DESIGN 7.5, the sbf2 requirement). */
+		if (rl_manifest_failed(rl))
+			wal_fail_stop(g_xwal);
+		return rc;
+	}
+	xs_rl_step(XS_RLFLUSH_INSTALLED);
+	/* Segments below the boundary hold only flushed rows now: the next
+	 * roll deletes them. */
+	wal_set_release(g_xwal, xs_release_boundary(rl_boundary(rl)));
+	xs_rl_step(XS_RLFLUSH_RELEASED);
+	return XTC_OK;
+}
+
+uint64_t
+xstore_rowlog_nursery_rows(bt_t *bt)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+
+	return rl != NULL ? rl_nursery_rows(rl) : 0;
+}
+
+/* Replay of the nursery: committed XL_UPDATE frames into the row log. */
+struct xs_nreplay {
+	rowlog_t *rl;
+	uint64_t  max_ts;
+	uint64_t  frames, rows;
+	int       rc;
+#if XTC_DST_BUG(XTC_DST_BUG_REPLAY)
+	uint32_t  seg0;
+#endif
+};
+
+static int
+xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
+    void *user)
+{
+	struct xs_nreplay *r = user;
+	const uint8_t *base = rec;
+	uint32_t off = 0;
+	int committed = 0, rl, rc;
+	xl_hdr_t h;
+
+	(void)lsn;
+	(void)wa;
+	r->frames++;
+	xs_rl_step(XS_RLREPLAY_FRAME);
+#if XTC_DST_BUG(XTC_DST_BUG_REPLAY)
+	/* planted 90: the replay starts at the segment after the boundary's */
+	if (r->frames == 1)
+		r->seg0 = (uint32_t)(wa >> 32);
+	if ((uint32_t)(wa >> 32) == r->seg0)
+		return 0;
+#endif
+	/* A commit's frame is [XL_UPDATE ...][XL_COMMIT]: find its commit
+	 * first, then install its updates.  Spill records (a steal
+	 * transaction's, never committed in their own frame), CLRs, page
+	 * images and checkpoints install nothing. */
+	while (off < len) {
+		if ((rl = xl_record_len(base + off, len - off)) <= 0 ||
+		    xl_parse_hdr(base + off, (uint32_t)rl, &h) != XTC_OK)
+			break;
+		if (h.type == XL_COMMIT)
+			committed = 1;
+		if (h.type == XL_CHECKPOINT) {
+			uint64_t clk, start;
+			if (xl_parse_checkpoint(base + off, (uint32_t)rl, &clk,
+			    &start) == XTC_OK && clk > r->max_ts)
+				r->max_ts = clk;
+		}
+		off += (uint32_t)rl;
+	}
+	if (!committed)
+		return 0;
+	for (off = 0; off < len; off += (uint32_t)rl) {
+		xl_hdr_t uh;
+		xl_body_t b;
+		if ((rl = xl_record_len(base + off, len - off)) <= 0 ||
+		    xl_parse_hdr(base + off, (uint32_t)rl, &h) != XTC_OK)
+			break;
+		if (h.type != XL_UPDATE ||
+		    xl_parse_update(base + off, (uint32_t)rl, &uh, &b) != XTC_OK ||
+		    b.tableid == XS_STAGE_TID)
+			continue;
+		rc = rl_install(r->rl, b.tableid, b.rowid, b.commit_ts,
+		    b.flags & XS_F_DELETED ? RL_F_DELETED : 0, b.redo,
+		    b.redo_len, RL_NEWER);
+		if (rc < 0) {
+			r->rc = rc;
+			return 1;
+		}
+		r->rows++;
+		if (b.commit_ts > r->max_ts)
+			r->max_ts = b.commit_ts;
+	}
+	return 0;
+}
+
+/* Load every current version of the row log into a fresh tree (the
+ * interim dual write: the tree still holds the current versions, and a
+ * crash discards the page file).  Tables are visited downward from the
+ * largest id. */
+static int
+xs_rl_fill_tree(bt_t *bt, rowlog_t *rl)
+{
+	uint8_t key[XS_VKLEN], buf[1 + XS_VMAX];
+	uint32_t tid, below = UINT32_MAX;
+	int64_t from;
+	rl_ver_t v;
+	int rc, ic;
+
+	for (;;) {
+		if ((rc = rl_max_tid(rl, below, &tid)) <= 0)
+			return rc;
+		if (tid != XS_STAGE_TID) {
+			for (from = INT64_MIN;
+			    (rc = rl_next(rl, tid, from, &v, buf + 1, XS_VMAX)) == 1;
+			    from = v.rid + 1) {
+				enc_vkey(tid, v.rid, v.ts, key);
+				buf[0] = v.flags & RL_F_DELETED ? XS_F_DELETED : 0;
+				if ((ic = bt_insert(bt, key, XS_VKLEN, buf,
+				    (uint16_t)(1 + (v.len > XS_VMAX ? XS_VMAX :
+				    v.len)))) != XTC_OK)
+					return ic;
+				if (v.rid == INT64_MAX)
+					break;
+			}
+			if (rc < 0)
+				return rc;
+		}
+		if (tid == 0)
+			return XTC_OK;
+		below = tid;
+	}
+}
+
+/*
+ * Mark dropped every table whose table-catalog row is a tombstone the
+ * catalog's high-water row covers, as GC would (xs_gc, xs_dropset).  GC
+ * forgets a dropped table's rows in the row log without logging it, so
+ * a replay of the WAL brings them back; the catalog says which tables
+ * they belong to.  A tombstone above the mark (a DROP by a release
+ * without the mark) keeps its rows, as GC keeps them.
+ */
+static int
+xs_rl_apply_drops(bt_t *bt, rowlog_t *rl)
+{
+	uint8_t val[1 + XS_VMAX];
+	uint32_t mark = 0;
+	int64_t from = 1;
+	rl_ver_t v;
+	int rc;
+
+	if ((rc = rl_get(rl, XS_CAT_TABLEID, 0, &v, val, XS_VMAX)) < 0)
+		return rc;
+	if (rc == 1 && !(v.flags & RL_F_DELETED))
+		mark = xs_hw_parse(val, (int)(v.len > XS_VMAX ? XS_VMAX : v.len));
+	(void)bt;
+	while ((rc = rl_next(rl, XS_CAT_TABLEID, from, &v, NULL, 0)) == 1) {
+		if ((v.flags & RL_F_DELETED) && v.rid > 0 &&
+		    (uint64_t)v.rid <= mark)
+			(void)rl_drop_table(rl, (uint32_t)v.rid);
+		if (v.rid == INT64_MAX)
+			break;
+		from = v.rid + 1;
+	}
+	return rc < 0 ? rc : XTC_OK;
+}
+
+int
+xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
+    uint64_t *clock)
+{
+	struct xs_nreplay r;
+	manifest_t *mf = NULL;
+	rowlog_t *rl = NULL;
+	char mfp[1100];
+	int rc;
+
+	if (bt == NULL || dir == NULL)
+		return XTC_E_INVAL;
+	xs_rl_drop(bt);
+	memset(&r, 0, sizeof r);
+	/* A page file that closed cleanly (fill_tree 0) over a store with no
+	 * MANIFEST (the WAL directory removed) has lost its rows: the row
+	 * log holds them, not the page file.  Refused before anything is
+	 * created there. */
+	snprintf(mfp, sizeof mfp, "%s/MANIFEST", dir);
+	if (!fill_tree && !xtc_fs_exists(mfp)) {
+		fprintf(stderr, "sqlxtc row log: %s holds no MANIFEST beside a "
+		    "page file that has been used: the store is damaged and is "
+		    "not opened\n", dir);
+		return XTC_E_IO;
+	}
+	/* The store's directory: created by the first open. */
+	if (xtc_fs_mkdir(dir) != XTC_OK && !xtc_fs_exists(dir))
+		return XTC_E_IO;
+	if ((rc = rl_create(&rl)) != XTC_OK)
+		return rc;
+	if ((rc = mf_open(dir, bt_bm(bt), rl_keydir(rl), &mf)) != XTC_OK) {
+		rl_destroy(rl);
+		return rc;
+	}
+	(void)rl_attach(rl, mf);
+	r.rl = rl;
+	/* Retention never deletes the segment holding the boundary (only
+	 * segments below it), so a missing one is damage: refuse
+	 * (XTC_E_NOTFOUND from the scan), never replay from a later point. */
+	rc = wal_scan_segs(dir, mf_boundary(mf), xs_nreplay_cb, &r);
+	if (rc == XTC_OK)
+		rc = r.rc;
+	if (rc == XTC_E_NOTFOUND) {
+		fprintf(stderr, "sqlxtc row log: %s: the WAL segment holding "
+		    "the flush boundary %#llx is missing: the store is damaged "
+		    "and is not opened\n", dir,
+		    (unsigned long long)mf_boundary(mf));
+		rc = XTC_E_IO;
+	}
+	if (rc == XTC_OK)
+		rc = xs_rl_apply_drops(bt, rl);
+	if (rc == XTC_OK && fill_tree) {
+		xs_rl_step(XS_RLREPLAY_FILL);
+		rc = xs_rl_fill_tree(bt, rl);
+	}
+	if (rc != XTC_OK) {
+		rl_destroy(rl);
+		return rc;
+	}
+	bt_set_close_hook(xstore_cat_forget);
+	bt_set_user(bt, rl);
+	if (clock != NULL)
+		*clock = r.max_ts;
+	return XTC_OK;
+}
+
 /*
  * Recovery driver.  One forward scan over the log redoes every update
  * (idempotent: version keys (rowid, ~commit_ts) are immutable) and, as
@@ -11739,10 +12135,7 @@ xstore_recover_inplace(bt_t *bt, bm_t *bm, const char *wal_path,
  * regardless of how much churn preceded it, the dump -- and the log it
  * replaces -- is proportional to the live row count.  Safe only at a
  * quiesced checkpoint.  Original commit timestamps are preserved. */
-/* snap != 0: dump each row as of that snapshot (the newest version
- * with ts <= snap), for an online checkpoint; 0 = the newest version. */
-struct xs_dump_ctx { bt_t *bt; uint64_t clock; uint64_t snap; uint64_t n;
-    int cancelled; };
+struct xs_dump_ctx { bt_t *bt; uint64_t clock; int cancelled; };
 
 static int
 xs_dump_tree(wal_emit_fn emit, void *ectx, void *user)
@@ -11780,19 +12173,6 @@ xs_dump_tree(wal_emit_fn emit, void *ectx, void *user)
 		uint16_t payl;
 		int n;
 
-		if (dc->snap != 0 && (++dc->n & 1023) == 0) {
-			/* Online dump: let writers at the leaf now and then, and
-			 * stop at once if the engine is shutting down. */
-			if (xtc_atomic_load_i32(&g_ock_cancel,
-			        xtc_mo_acquire)) {
-				dc->cancelled = 1;
-				break;
-			}
-			if (bt_cursor_park(cur) != XTC_OK || bt_cursor_resume(cur) != XTC_OK) {
-				dc->cancelled = 1;
-				break;
-			}
-		}
 		if ((n = bt_cursor_next(cur, &k, &klen, &vv, &vl)) != XTC_OK) {
 			/* NOTFOUND is the end of the tree; anything else would
 			 * leave a truncated image, which neither checkpoint
@@ -11831,8 +12211,6 @@ xs_dump_tree(wal_emit_fn emit, void *ectx, void *user)
 		if (have_last && tableid == last_tid && rowid == last_rid)
 			continue;                  /* older version of a key already dumped */
 		ts = dec_ts(kb);
-		if (dc->snap != 0 && ts > dc->snap)
-			continue;                  /* committed after the snapshot */
 		last_tid = tableid; last_rid = rowid; have_last = 1;
 		flags = (vl >= 1) ? ((const uint8_t *)vv)[0] : 0;
 		if ((tableid == XS_CAT_TABLEID || tableid == XS_IDXCAT_TABLEID) &&
@@ -11883,137 +12261,6 @@ xstore_checkpoint_wal(bt_t *bt, struct wal *w, const char *wal_path)
 	dc.bt = bt;
 	dc.clock = xtc_atomic_load_u64(&g_xclock, xtc_mo_relaxed);
 	return wal_checkpoint((wal_t *)w, wal_path, xs_dump_tree, &dc);
-}
-
-/*
- * Online log checkpoint.  xstore_checkpoint_wal rewrites the log with
- * commits quiesced for the whole dump -- 0.5-3.5 s at TPC-C W=1, ~16 s
- * at W=10, a third of the run with no commit.  This one quiesces only
- * to take the start point and to swap files:
- *
- *   1. quiesced: snap = the clock (nothing in flight, so every commit
- *      at or below it is applied and durable, and its log frame lies
- *      before the live log's durable end L0); pin snap against version
- *      GC; wal_ockpt_begin records L0.  Release.
- *   2. not quiesced: dump the tree AS OF snap, then copy the live log's
- *      frames after L0 (every commit after the release has ts > snap and
- *      a frame after L0).  Rounds of copying until the uncopied tail is
- *      small.  Version keys are immutable, so a version present in both
- *      the dump and the tail replays harmlessly.
- *   3. quiesced: copy the last frames, fsync, rename, rebind.
- *
- * Step 2 runs on a blocking-pool thread when called on a proc: the
- * checkpoint proc shares loop 0 with the WAL writer, and a dump on the
- * fiber would stall every commit's log ack anyway.  Under simulation the
- * pool runs inline (deterministic).  Returns XTC_OK, or an error with
- * the live log unchanged; *tail (optional) = live frames copied, by the
- * catch-up rounds and the quiesced finish together.
- */
-static int    g_ock_slot = -1;           /* GC pin for the online dump */
-
-/* DST pessimal point between the online checkpoint's phases: under the
- * simulator with buggify on, stall the checkpoint 1 ms (virtual) on a
- * seeded coin -- a slow dump or a slow disk -- so commits, and a
- * simulated crash, land between the dump, the catch-up rounds and the
- * quiesced finish.  A single relaxed load in production. */
-static void
-xs_ock_yield(const char *site)
-{
-	if (XTC_SIM_BUGGIFY(site) && xtc_sim_buggify_fault(500) &&
-	    !xtc_pid_is_none(xtc_self()))
-		(void)xtc_proc_sleep(1000LL * 1000);
-}
-struct xs_ock_job {
-	struct xs_dump_ctx dc;
-	wal_ock_t *k;
-	int rc;
-};
-
-static int
-xs_ock_body(void *arg)
-{
-	struct xs_ock_job *j = arg;
-	wal_emit_fn fn;
-	void *ctx;
-	uint64_t left = 0;
-	int round;
-	wal_ockpt_emitter(j->k, &fn, &ctx);
-	if (xs_dump_tree(fn, ctx, &j->dc) != XTC_OK) {
-		j->rc = XTC_E_AGAIN;
-		return 0;
-	}
-	for (round = 0; round < 64; round++) {
-		xs_ock_yield("xstore.ockpt.catchup");
-		if (xtc_atomic_load_i32(&g_ock_cancel, xtc_mo_acquire)) {
-			j->rc = XTC_E_AGAIN;
-			return 0;
-		}
-		if ((j->rc = wal_ockpt_catchup(j->k, &left)) != XTC_OK)
-			return 0;
-		if (left < (256u << 10))
-			break;
-	}
-	return 0;
-}
-
-/* Test hook (xstore_checkpoint_online_hook); NULL in production. */
-static void (*g_ock_hook)(void);
-
-void
-xstore_checkpoint_online_hook(void (*fn)(void))
-{
-	g_ock_hook = fn;
-}
-
-void
-xstore_checkpoint_cancel(int on)
-{
-	xtc_atomic_store_i32(&g_ock_cancel, on ? 1 : 0, xtc_mo_release);
-}
-
-int
-xstore_checkpoint_wal_online(bt_t *bt, struct wal *w, const char *wal_path,
-    uint64_t *tail)
-{
-	struct xs_ock_job j;
-	int rc, res = 0;
-
-	if (bt == NULL || w == NULL || wal_path == NULL)
-		return XTC_E_INVAL;
-	memset(&j, 0, sizeof j);
-	j.dc.bt = bt;
-	if (!xs_quiesce_begin(XS_QB_CKPT))
-		return XTC_E_AGAIN;
-	j.dc.snap = xtc_atomic_load_u64(&g_xclock, xtc_mo_relaxed);
-	if (j.dc.snap == 0)
-		j.dc.snap = 1;
-	j.dc.clock = j.dc.snap;
-	snap_set(&g_ock_slot, j.dc.snap);
-	rc = wal_ockpt_begin((wal_t *)w, wal_path, &j.k);
-	xstore_quiesce_end();
-	if (rc != XTC_OK) {
-		snap_set(&g_ock_slot, 0);
-		return rc;
-	}
-	xs_ock_yield("xstore.ockpt.dump");
-	if (xtc_pid_is_none(xtc_self()) ||
-	    xtc_blocking_run(xs_ock_body, &j, &res) != XTC_OK)
-		(void)xs_ock_body(&j);   /* RDERR_OK: its result is j.rc */
-	snap_set(&g_ock_slot, 0);
-	if (j.rc != XTC_OK) {
-		wal_ockpt_abort(j.k);
-		return j.rc;
-	}
-	if (g_ock_hook != NULL)
-		g_ock_hook();
-	xs_ock_yield("xstore.ockpt.finish");
-	if (!xs_quiesce_begin(XS_QB_CKPT)) {
-		wal_ockpt_abort(j.k);
-		return XTC_E_AGAIN;
-	}
-	rc = wal_ockpt_finish(j.k, tail);       /* frees j.k */
-	xstore_quiesce_end();
-	return rc;
 }
 
 /*

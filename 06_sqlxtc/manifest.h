@@ -65,6 +65,10 @@ void mf_close(manifest_t *m);
 /* The flush boundary of the durable manifest (a WAL address), and the
  * number of runs. */
 uint64_t mf_boundary(const manifest_t *m);
+/* 1 once the manifest fail-stopped (an install whose durability is
+ * unknown, see mf_flush's NB). */
+int      mf_failed(const manifest_t *m);
+
 uint32_t mf_nruns(const manifest_t *m);
 
 /*
@@ -106,6 +110,15 @@ typedef int (*mf_row_fn)(void *ctx, uint32_t frame, run_row_t *row);
  */
 int  mf_flush(manifest_t *m, mf_row_fn row, void *row_ctx,
          uint64_t (*boundary_fn)(void *ctx), void *bctx);
+
+/* Test hook: called at each step of a flush (a crash test kills the
+ * process there).  NULL disarms.  The steps, in order: */
+#define MF_STEP_FROZEN    1   /* the delta is frozen, nothing written */
+#define MF_STEP_RUN       2   /* the run file is written and fsynced */
+#define MF_STEP_TMP       3   /* MANIFEST.tmp is written and fsynced */
+#define MF_STEP_RENAMED   4   /* renamed over MANIFEST, directory fsynced */
+#define MF_STEP_DROPPED   5   /* the frozen delta dropped (rows in the run) */
+void mf_set_step_hook(void (*fn)(int step));
 
 /* Retry writing a frozen delta left by a failed mf_flush, with the
  * boundary the freeze set. */

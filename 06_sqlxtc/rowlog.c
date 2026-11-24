@@ -27,6 +27,7 @@
 #include "xtc_proc.h"
 #include "xtc_rcu.h"
 #include "xtc_sync.h"
+#include "sx_dst.h"
 
 #include <string.h>
 
@@ -715,6 +716,12 @@ uint64_t
 rl_boundary(const rowlog_t *rl)
 {
 	return rl->mf != NULL ? mf_boundary(rl->mf) : 0;
+}
+
+int
+rl_manifest_failed(const rowlog_t *rl)
+{
+	return rl->mf != NULL && mf_failed(rl->mf);
 }
 
 uint64_t

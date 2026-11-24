@@ -196,7 +196,9 @@ for victim in bm-provider bm-trickler checkpoint wal; do
         FAIL=1
     fi
     echo "  $victim: $what; acked $acked, after restart $rows rows"
-    rm -f "$WORK/$db"*
+    # The store is a page file and a WAL directory.
+    find "$WORK" -mindepth 1 -maxdepth 1 -name "$db*" \
+        -exec find {} -depth -delete \;
 done
 
 if [ "$FAIL" -ne 0 ]; then

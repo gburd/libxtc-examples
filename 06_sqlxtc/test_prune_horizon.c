@@ -79,7 +79,7 @@ main(void)
 
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path); unlink(wal);
+	t_store_rm(path);
 	if (g_fail) { fprintf(stderr, "FAIL: test_prune_horizon\n"); return 1; }
 	printf("  ok   a write computes the GC horizon only when it prunes\n");
 	return 0;

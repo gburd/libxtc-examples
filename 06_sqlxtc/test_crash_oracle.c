@@ -78,6 +78,7 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "manifest.h"
 #include "xstore.h"
 #include "xtc.h"
 #include "xtc_loop.h"
@@ -144,6 +145,32 @@ commit_hook(int phase)
 			send_msg('H', phase, g_lane_id[l], 0);
 			(void)kill(getpid(), SIGKILL);
 		}
+}
+
+/*
+ * A planned kill at a step of the row log's flush or replay (the steps
+ * of xstore_rowlog_flush_hook), the n-th time that step is reached.  -1:
+ * none.  The worker kills itself there after telling the parent ("S").
+ * A replay step fires while the store opens, so it plans the next open:
+ * the worker's own, or the verify child's.
+ */
+static const int k_steps[] = { XS_RLFLUSH_BEGIN, MF_STEP_FROZEN,
+	MF_STEP_RUN, MF_STEP_TMP, MF_STEP_RENAMED, MF_STEP_DROPPED,
+	XS_RLFLUSH_INSTALLED, XS_RLFLUSH_RELEASED, XS_RLREPLAY_FRAME,
+	XS_RLREPLAY_FILL };
+#define NSTEP ((int)(sizeof k_steps / sizeof k_steps[0]))
+static int g_step_plan = -1;       /* index into k_steps */
+static int g_step_nth;             /* kill at this reach of it (1-based) */
+static int g_step_seen;
+
+static void
+step_hook(int step)
+{
+	if (g_step_plan < 0 || step != k_steps[g_step_plan] ||
+	    ++g_step_seen != g_step_nth)
+		return;
+	send_msg('S', g_step_plan, 0, 0);
+	(void)kill(getpid(), SIGKILL);
 }
 
 struct seg { int64_t a, b, round_start; };
@@ -337,7 +364,17 @@ worker(int64_t round_start, const int64_t *cuts, int ncut, int create)
 	int i, l, n;
 	if (xtc_runtime_set_stack_size(512u * 1024u) != XTC_OK) return 1;
 	if (sx_init() != SX_OK) return 1;
-	sx_storage_set_checkpoint(64u << 10);   /* online checkpoints */
+	sx_storage_set_checkpoint(64u << 10);   /* flushes */
+	sx_storage_set_segment(64u << 10);       /* rolls and releases */
+	/* A replay step kill needs a crash open: open, crash, and let the
+	 * planned kill land in the recovery. */
+	if (g_step_plan >= 0 && !create &&
+	    k_steps[g_step_plan] >= XS_RLREPLAY_FRAME) {
+		if (sx_storage_open(g_path, FRAMES) != SX_OK) return 1;
+		sx_storage_abandon();
+	}
+	if (g_step_plan >= 0)
+		xstore_rowlog_flush_hook(step_hook);
 	if (sx_storage_open(g_path, FRAMES) != SX_OK) return 1;
 	if (g_plan_kind >= 0)
 		xstore_implicit_commit_hook(commit_hook);
@@ -462,6 +499,7 @@ static uint64_t g_rng;
 /* Planned kills: plan p is kind K_MUPD + p / 2 at phase p % 2.  g_hit is
  * the op the last planned kill landed in (-1: none), g_hit_want the
  * status the verify must settle it to. */
+static int      g_steps_done;      /* bit s: a step-s kill landed */
 static int      g_plans_done;      /* bit p: plan p killed its op */
 static int      g_plans_cycle;     /* the same, for the current cycle */
 static int64_t  g_hit = -1;
@@ -717,7 +755,7 @@ round_run(uint64_t seed, int64_t start, int64_t len, int create,
 	int fds[2], status, killed = 0, ready = 0, ncut = 2, i;
 	int64_t cuts[4];
 	int64_t kill_ms = (rnd() % 4 == 0) ? -1 : (int64_t)(rnd() % 1500) + 5;
-	if (g_plan_kind >= 0)
+	if (g_plan_kind >= 0 || g_step_plan >= 0)
 		kill_ms = -1;                  /* the worker kills itself */
 	int64_t t0 = 0;
 	uint64_t rck = 0;                  /* checkpoints by this process */
@@ -766,6 +804,10 @@ round_run(uint64_t seed, int64_t start, int64_t len, int create,
 				    "an index (%d indexes checked)", (long long)m.id, m.kind);
 		}
 		else if (m.tag == 'O') (*reopens)++;
+		else if (m.tag == 'S') {           /* a step kill, about to land */
+			killed = 1;
+			g_steps_done |= 1 << m.kind;
+		}
 		else if (m.tag == 'H') {           /* a planned kill, about to land */
 			killed = 1;
 			g_hit = m.id;
@@ -807,6 +849,7 @@ main(int argc, char **argv)
 	uint64_t first = argc > 2 ? strtoull(argv[2], NULL, 0) : 1, seed;
 	uint64_t tot_acked = 0, tot_ckpt = 0, tot_rows = 0;
 	int tot_kills = 0, tot_reopens = 0, tot_verifies = 0, fd, s, plan = 0;
+	int g_step_next = 0, i;
 	char p2[320];
 	const char *sfx[] = { "", "-wal", ".dwb", "-wal.compact", "-wal.ocompact" };
 	t_tmpl(g_path, sizeof g_path, "sqlxtc-oracle");
@@ -816,6 +859,7 @@ main(int argc, char **argv)
 		int64_t start = 0, maxid = 0;
 		int rounds, r, k;
 		uint64_t rows = 0;
+		t_store_rm(g_path);
 		for (s = 0; s < 5; s++) {
 			snprintf(p2, sizeof p2, "%s%s", g_path, sfx[s]);
 			unlink(p2);
@@ -832,7 +876,25 @@ main(int argc, char **argv)
 			 * this cycle. */
 			g_plan_kind = -1;
 			g_plan_lane = -1;
-			if (r == 0 && seed == first) {
+			g_step_plan = -1;
+			g_step_seen = 0;
+			if (r % 2 == 0 && r > 0) {
+				/* Even rounds kill at a flush / replay step: the
+				 * next one not landed yet, in turn (a step that did
+				 * not fire stays next).  The refill step fires only in
+				 * an open after a crash, and every odd round's kill
+				 * gives this round one. */
+				while (g_steps_done != (1 << NSTEP) - 1 &&
+				    (g_steps_done & (1 << (g_step_next % NSTEP))))
+					g_step_next++;
+				g_step_plan = g_step_next % NSTEP;
+				if (g_steps_done == (1 << NSTEP) - 1)
+					g_step_next++;
+				/* The refill runs once per open: its first reach is
+				 * the only one. */
+				g_step_nth = k_steps[g_step_plan] == XS_RLREPLAY_FILL ?
+				    1 : 1 + (int)(rnd() % 3);
+			} else if (r == 0 && seed == first) {
 				g_plan_kind = K_MUPD;
 				g_plan_phase = XS_ICOMMIT_PRELOG;
 				g_plan_lane = NLANE - 1;
@@ -860,12 +922,13 @@ main(int argc, char **argv)
 		    (unsigned long long)seed, rounds, (unsigned long long)rows);
 		if (g_fails) break;
 	}
+	t_store_rm(g_path);
 	for (s = 0; s < 5; s++) {
 		snprintf(p2, sizeof p2, "%s%s", g_path, sfx[s]);
 		unlink(p2);
 	}
 	printf("  %d seeds: %llu acked commits, %d SIGKILLs, %d in-process clean "
-	    "reopens, %llu online checkpoints, %d verifies (%llu rows in the "
+	    "reopens, %llu nursery flushes, %d verifies (%llu rows in the "
 	    "last of each seed) -- %d violations\n",
 	    nseeds, (unsigned long long)tot_acked, tot_kills, tot_reopens,
 	    (unsigned long long)tot_ckpt, tot_verifies,
@@ -875,8 +938,15 @@ main(int argc, char **argv)
 	    "%d %d\n", g_plans_done & 1, (g_plans_done >> 1) & 1,
 	    (g_plans_done >> 2) & 1, (g_plans_done >> 3) & 1,
 	    (g_plans_done >> 4) & 1, (g_plans_done >> 5) & 1);
+	printf("  planned kills at flush / replay steps:");
+	for (i = 0; i < NSTEP; i++)
+		printf(" %d", (g_steps_done >> i) & 1);
+	printf("\n");
 	if (nseeds >= 6 && g_plans_done != 0x3f && !g_fails)
 		BAD("not every planned kill landed in %d seeds", nseeds);
+	if (nseeds >= 8 && g_steps_done != (1 << NSTEP) - 1 && !g_fails)
+		BAD("not every flush / replay step kill landed in %d seeds",
+		    nseeds);
 	if (g_fails) {
 		fprintf(stderr, "FAIL: test_crash_oracle\n");
 		return 1;

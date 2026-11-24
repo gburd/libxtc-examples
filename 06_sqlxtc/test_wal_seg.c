@@ -28,7 +28,7 @@
  *	             middle segment, refuses both the append open and the
  *	             scan (XTC_E_IO): no commit is acknowledged past a point
  *	             recovery cannot read;
- *	  refuse     wal_checkpoint, the online checkpoint and wal_truncate
+ *	  refuse     wal_checkpoint and wal_truncate
  *	             refuse a segmented log; a one-file log reports wa 0.
  */
 
@@ -511,7 +511,6 @@ t_refuse(void)
 {
 	char one[300];
 	wal_opts_t wo = { 0 };
-	wal_ock_t *k = NULL;
 	uint64_t lsn, wa = 99;
 	wal_t *w;
 	int fd;
@@ -520,7 +519,6 @@ t_refuse(void)
 	if (w == NULL)
 		return;
 	CK(wal_checkpoint(w, g_dir, dump_one, NULL) == XTC_E_INVAL);
-	CK(wal_ockpt_begin(w, g_dir, &k) == XTC_E_INVAL);
 	CK(wal_truncate(w) == XTC_E_INVAL);
 	wal_close(w);
 	t_tmpl(one, sizeof one, "walseg-one");

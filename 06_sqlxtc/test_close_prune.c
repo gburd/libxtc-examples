@@ -196,10 +196,7 @@ main(void)
 	for (j = 0; j < 4; j++) {
 		long live;
 		uint64_t miss = 0, stale = 0;
-		for (i = 0; i < 5; i++) {   /* a fresh store: no log to recover */
-			snprintf(side, sizeof side, "%s%s", path, sfx[i]);
-			unlink(side);
-		}
+		t_store_rm(path);           /* a fresh store: no log to recover */
 		CK(sx_storage_open(path, 4096) == SX_OK);
 		CK(sx_open(":memory:", &db) == SX_OK);
 		if (db == NULL)
@@ -237,6 +234,7 @@ main(void)
 		CK(sx_storage_close() == SX_OK);
 	}
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 5; i++) {
 		snprintf(side, sizeof side, "%s%s", path, sfx[i]);
 		unlink(side);

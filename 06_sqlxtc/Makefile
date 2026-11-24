@@ -178,13 +178,13 @@ clean:
 	rm -f test_redo_page
 	rm -f test_inplace_redo
 	rm -f test_fuzzy_checkpoint
-	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_prealloc test_close_prune test_gc_index
+	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_flush_fail test_page_prealloc test_close_prune test_gc_index
 	rm -f test_steal
 	rm -f test_steal_page
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_wal_get_tail test_idx_trust test_crash_oracle
 	rm -f bench_wal test_wal_crc test_wal_crc_sw test_wal_dsync test_wal_dio
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_uniq_commit test_uniq_long
-	rm -f test_steal_leaf test_cat_reopen test_drop_id test_ckpt_online test_wal_group_sync test_intents_thread test_torn_base test_snap_registry test_rowid_minmax test_btree_fill test_wal_bigtxn test_steal_reclaim test_dio_restart test_wal_prealloc
+	rm -f test_steal_leaf test_cat_reopen test_drop_id test_flush_online test_wal_group_sync test_intents_thread test_torn_base test_snap_registry test_rowid_minmax test_btree_fill test_wal_bigtxn test_steal_reclaim test_dio_restart test_wal_prealloc
 	rm -f test_bufmgr test_bufmgr.o bufmgr.o test_bufmgr_dio test_bufmgr_dio.o
 	rm -f test_bm_files test_wal_seg test_ef ef.o test_run run.o test_keydir keydir.o test_rowlog rowlog.o test_manifest manifest.o test_onloop_io test_durable_order test_wal_wide
 	rm -f test_bufmgr_mt
@@ -217,7 +217,7 @@ distclean: clean
 	-$(MAKE) -C lime clean 2>/dev/null || true
 	rm -f sql_parse_gen.c sql_parse_gen.h sql_grammar.out
 
-test: $(TARGET) test-quack test-quack-range test-sql-parse test-admin test-wal test-wal-group-sync test-wal-bigtxn test-wal-prealloc test-wal-recover test-wal-fail test-torn-smo test-wal-compact test-wal-lsn-monotone test-shard test-mvcc test-xstore test-xstore-scan test-index test-tpcc-seek test-bulk-insert test-plan-cache test-rowid-minmax test-cat-reopen test-drop-id test-savepoint test-isolation test-ww-conflict test-row-intents test-intents-thread test-snap-registry test-commit-visibility test-ssi-skew test-dup-insert test-dup-composite test-ckpt-bound test-ckpt-online test-torn-base test-recover-fast test-native-txn test-xlog test-recover-undo test-bufmgr test-redo-page test-inplace-redo test-fuzzy-checkpoint test-bufmgr-mt test-scan-resist test-sweep-bound test-persist test-cursor-resume test-clean-restart test-dw-fail test-steal test-steal-reclaim test-dio-restart test-steal-torn test-steal-page test-steal-leaf test-btnode test-btree test-btree-fill test-btree-loop test-btree-mt test-btree-delete-merge
+test: $(TARGET) test-quack test-quack-range test-sql-parse test-admin test-wal test-wal-group-sync test-wal-bigtxn test-wal-prealloc test-wal-recover test-wal-fail test-torn-smo test-wal-compact test-wal-lsn-monotone test-shard test-mvcc test-xstore test-xstore-scan test-index test-tpcc-seek test-bulk-insert test-plan-cache test-rowid-minmax test-cat-reopen test-drop-id test-savepoint test-isolation test-ww-conflict test-row-intents test-intents-thread test-snap-registry test-commit-visibility test-ssi-skew test-dup-insert test-dup-composite test-ckpt-bound test-flush-online test-torn-base test-recover-fast test-native-txn test-xlog test-recover-undo test-bufmgr test-redo-page test-inplace-redo test-fuzzy-checkpoint test-bufmgr-mt test-scan-resist test-sweep-bound test-persist test-cursor-resume test-clean-restart test-dw-fail test-steal test-steal-reclaim test-dio-restart test-steal-torn test-steal-page test-steal-leaf test-btnode test-btree test-btree-fill test-btree-loop test-btree-mt test-btree-delete-merge
 	@bash test/test_sqlxtc_smoke.sh
 
 # ---- amalgamation build ----
@@ -991,11 +991,11 @@ test_steal_leaf: test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(RL
 test-steal-leaf: test_steal_leaf
 	./test_steal_leaf
 
-test_ckpt_online: test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_ckpt_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_flush_online: test_flush_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_flush_online.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
-test-ckpt-online: test_ckpt_online
-	TMPDIR=$${TMPDIR:-/tmp} ./test_ckpt_online
+test-flush-online: test_flush_online
+	TMPDIR=$${TMPDIR:-/tmp} ./test_flush_online
 
 test_wal_group_sync: test_wal_group_sync.c wal.o
 	$(CC) $(CFLAGS) -o $@ test_wal_group_sync.c wal.o $(LDFLAGS)
@@ -1517,3 +1517,13 @@ test_page_eio: test_page_eio.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ
 
 test-page-eio: test_page_eio
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_eio
+
+# The nursery flush: a failed directory fsync after the MANIFEST rename
+# fail-stops the log; an open STEAL transaction holds the WAL from its
+# first spill record.
+test: test-flush-fail
+test_flush_fail: test_flush_fail.c $(ENGINE_NATIVE)
+	$(CC) $(CFLAGS) -o $@ test_flush_fail.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+test-flush-fail: test_flush_fail
+	TMPDIR=$${TMPDIR:-/tmp} ./test_flush_fail

@@ -562,12 +562,8 @@ struct wal {
 
 	uint64_t durable_lsn;
 	/* Byte offset of the durable end of the file (always a frame
-	 * boundary), published with durable_lsn so an online checkpoint can
-	 * copy the durable tail from another thread; and a generation bumped
-	 * whenever the handle is rebound to a new file or truncated, so one
-	 * that raced a quiesced rewrite aborts instead of renaming over it. */
+	 * boundary), published with durable_lsn. */
 	uint64_t durable_off;
-	uint64_t gen;
 	/* Fail-stop latch.  Set on the first failed or short log write or
 	 * fdatasync; once set, nothing more is written and every commit
 	 * fails with XTC_E_IO until the log is reopened (process restart).
@@ -1828,7 +1824,6 @@ wal_roll_swap(wal_t *w, const struct wal_roll_job *j)
 		w->seg_lo = j->del_upto;
 	w->seg_base = j->base;
 	wal_reset_marks(w, j->base + WAL_SEG_HDR, w->next_lsn);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	wal_unlock(&w->fl_mu);
 	wal_unlock(&w->res_mu);
 }
@@ -2356,7 +2351,6 @@ wal_rebind_at(wal_t *w, const char *path, off_t off, uint64_t lsn)
 	w->dsync = dsync;
 	wal_reset_marks(w, (uint64_t)off, lsn);
 	wal_dio_setup(w);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	return XTC_OK;
 }
 
@@ -2539,215 +2533,6 @@ wal_checkpoint(wal_t *w, const char *path,
 	return XTC_OK;
 }
 
-/*
- * Online checkpoint (see wal.h).  The compacted file is written exactly
- * as wal_checkpoint writes it (wal_cmp_emit), then the live log's
- * durable frames after the begin point are appended to it, re-numbered
- * so the new file's LSNs keep rising past every LSN the old file handed
- * out (each copied frame takes one new LSN, and the dump adds at least
- * one, so the final next_lsn exceeds the old one).
- */
-struct wal_ock {
-	wal_t   *w;
-	char     path[1100], tmp[1100];
-	int      src_fd;              /* the live log, read side */
-	off_t    src_off;             /* next live-log byte to copy */
-	uint64_t gen;                 /* w->gen at begin */
-	uint64_t frames;              /* live-log frames copied */
-	uint8_t *rbuf;
-	size_t   rcap;
-	struct wal_cmp_ctx c;
-};
-
-int
-wal_ockpt_begin(wal_t *w, const char *path, wal_ock_t **out)
-{
-	wal_ock_t *k;
-	if (w == NULL || path == NULL || out == NULL ||
-	    (int)strlen(path) + 9 >= (int)sizeof k->tmp || w->seg_bytes != 0)
-		return XTC_E_INVAL;
-	if (xtc_atomic_load_i32(&w->failed, xtc_mo_acquire))
-		return XTC_E_IO;
-	if ((k = calloc(1, sizeof *k)) == NULL)
-		return XTC_E_NOMEM;
-	k->w = w;
-	k->src_fd = -1;
-	k->c.fd = -1;
-	snprintf(k->path, sizeof k->path, "%s", path);
-	snprintf(k->tmp, sizeof k->tmp, "%s.ocompact", path);
-	k->rcap = WAL_CMP_BUF;
-	k->rbuf = malloc(k->rcap);
-	k->c.buf = malloc(WAL_CMP_BUF);
-	k->src_fd = open(path, O_RDONLY);
-	if (k->src_fd >= 0)
-		wal_rd_seq(k->src_fd);
-	k->c.fd = open(k->tmp, O_RDWR | O_CREAT | O_TRUNC, 0600);
-	if (k->rbuf == NULL || k->c.buf == NULL || k->src_fd < 0 || k->c.fd < 0) {
-		wal_ockpt_abort(k);
-		return XTC_E_INTERNAL;
-	}
-	/* Quiesced: every logged record is durable, so the durable end is
-	 * the append end and the durable LSN the last one handed out. */
-	k->src_off =
-	    (off_t)xtc_atomic_load_u64(&w->durable_off, xtc_mo_acquire);
-	k->c.lsn = xtc_atomic_load_u64(&w->durable_lsn, xtc_mo_acquire);
-	k->gen = xtc_atomic_load_u64(&w->gen, xtc_mo_acquire);
-	*out = k;
-	return XTC_OK;
-}
-
-void
-wal_ockpt_emitter(wal_ock_t *k, wal_emit_fn *fn, void **ctx)
-{
-	*fn = wal_cmp_emit;
-	*ctx = &k->c;
-}
-
-/* Copy the live log's frames in [src_off, end) to the compacted file,
- * re-numbered.  `end` is a durable frame boundary.  Stops after about
- * `max` bytes (0 = no limit) so a caller can check for cancellation
- * between slices. */
-static int
-wal_ock_copy(wal_ock_t *k, off_t end, off_t max)
-{
-	off_t start = k->src_off;
-	while (k->src_off < end && !k->c.err &&
-	    (max == 0 || k->src_off - start < max)) {
-		size_t want = (size_t)(end - k->src_off), pos = 0;
-		ssize_t n;
-		if (want > k->rcap)
-			want = k->rcap;
-		n = pread(k->src_fd, k->rbuf, want, k->src_off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n < (ssize_t)WAL_REC_HDR)
-			return XTC_E_INTERNAL;    /* end is not a frame boundary */
-		for (;;) {
-			uint64_t lsn, crc;
-			uint32_t len;
-			size_t fl;
-			if (pos + WAL_REC_HDR > (size_t)n)
-				break;
-			memcpy(&lsn, k->rbuf + pos, 8);
-			memcpy(&len, k->rbuf + pos + 8, 4);
-			/* durable frames below `end`: a length past it is corrupt */
-			if ((off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC >
-			    end - (k->src_off + (off_t)pos))
-				return XTC_E_INTERNAL;
-			fl = WAL_REC_HDR + len + WAL_REC_CRC;
-			if (pos + fl > (size_t)n) {
-				if (pos == 0) {       /* one frame larger than the buffer */
-					uint8_t *nb;
-					if ((off_t)fl > end - k->src_off)
-						return XTC_E_INTERNAL;
-					if ((nb = realloc(k->rbuf, fl)) == NULL)
-						return XTC_E_NOMEM;
-					k->rbuf = nb;
-					k->rcap = fl;
-				}
-				break;
-			}
-			memcpy(&crc, k->rbuf + pos + WAL_REC_HDR + len, WAL_REC_CRC);
-			if (!wal_sum_ok(crc, k->rbuf + pos, len))
-				return XTC_E_INTERNAL;   /* never launder a bad frame */
-#if XTC_DST_BUG(XTC_DST_BUG_OCKDROP)
-			/* planted: a copy round drops its last frame */
-			if (k->src_off + (off_t)(pos + fl) == end) {
-				pos += fl;
-				continue;
-			}
-#endif
-			wal_cmp_emit(&k->c, k->rbuf + pos + WAL_REC_HDR, len);
-			k->frames++;
-			pos += fl;
-		}
-		k->src_off += (off_t)pos;
-	}
-	return k->c.err ? XTC_E_INTERNAL : XTC_OK;
-}
-
-int
-wal_ockpt_catchup(wal_ock_t *k, uint64_t *left)
-{
-	off_t end;
-	int rc;
-	if (xtc_atomic_load_u64(&k->w->gen, xtc_mo_acquire) != k->gen)
-		return XTC_E_AGAIN;           /* the log was rewritten under us */
-	end = (off_t)xtc_atomic_load_u64(&k->w->durable_off, xtc_mo_acquire);
-	rc = wal_ock_copy(k, end, (off_t)(64u << 20));   /* bounded slice */
-	wal_cmp_flush(&k->c);
-	/*
-	 * Write the new log back now, while commits run: wal_ockpt_finish's
-	 * fsync runs with commits quiesced, and with the whole dump still
-	 * dirty it took 109-175 ms on a 100k-account ledger and 455-506 ms on
-	 * a TPC-C W=10 store -- every commit waited for it.  After this it
-	 * flushes only the last slice.  Correctness does not depend on it
-	 * (finish still fsyncs); a failure here is left for finish to see.
-	 */
-	if (rc == XTC_OK && !k->c.err)
-		(void)fdatasync(k->c.fd);
-	if (left != NULL)
-		*left = (uint64_t)xtc_atomic_load_u64(&k->w->durable_off,
-		            xtc_mo_acquire) -
-		    (uint64_t)k->src_off;
-	return rc != XTC_OK ? rc : (k->c.err ? XTC_E_INTERNAL : XTC_OK);
-}
-
-int
-wal_ockpt_finish(wal_ock_t *k, uint64_t *frames)
-{
-	wal_t *w = k->w;
-	int rc;
-	if (xtc_atomic_load_u64(&w->gen, xtc_mo_acquire) != k->gen) {
-		wal_ockpt_abort(k);
-		return XTC_E_AGAIN;
-	}
-	if (xtc_atomic_load_i32(&w->failed, xtc_mo_acquire)) {
-		wal_ockpt_abort(k);
-		return XTC_E_IO;
-	}
-	/* Quiesced: the durable end is the append end, so after this copy
-	 * the new file holds every record the old one does past the dump. */
-	rc = wal_ock_copy(k,
-	    (off_t)xtc_atomic_load_u64(&w->durable_off, xtc_mo_acquire), 0);
-	wal_cmp_flush(&k->c);
-	if (rc != XTC_OK || k->c.err || k->c.off == 0 || fsync(k->c.fd) != 0) {
-		wal_ockpt_abort(k);
-		return rc != XTC_OK ? rc : XTC_E_INTERNAL;
-	}
-	(void)close(k->c.fd);
-	k->c.fd = -1;
-	if (rename(k->tmp, k->path) != 0) {
-		wal_ockpt_abort(k);
-		return XTC_E_INTERNAL;
-	}
-	wal_sync_dir(k->path);
-	rc = wal_rebind_at(w, k->path, k->c.off, k->c.lsn);
-	if (rc == XTC_OK)
-		w->last_pos = (uint64_t)k->c.last;
-	if (rc == XTC_OK && frames != NULL)
-		*frames = k->frames;
-	k->tmp[0] = '\0';                /* renamed: nothing to unlink */
-	wal_ockpt_abort(k);              /* release the rest */
-	return rc;
-}
-
-void
-wal_ockpt_abort(wal_ock_t *k)
-{
-	if (k == NULL)
-		return;
-	if (k->c.fd >= 0)
-		(void)close(k->c.fd);
-	if (k->src_fd >= 0)
-		(void)close(k->src_fd);
-	if (k->tmp[0] != '\0')
-		(void)unlink(k->tmp);
-	free(k->c.buf);
-	free(k->rbuf);
-	free(k);
-}
-
 int
 wal_scan_ex(const char *path, wal_replay_cb cb, void *user, wal_tail_t *tail)
 {
@@ -2850,7 +2635,6 @@ wal_truncate(wal_t *w)
 	}
 	/* next append at offset 0; next_lsn keeps rising */
 	wal_reset_marks(w, 0, w->next_lsn);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	wal_unlock(&w->fl_mu);
 	wal_unlock(&w->res_mu);
 	return XTC_OK;

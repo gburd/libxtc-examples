@@ -145,7 +145,7 @@ out:
 		sx_close(h);
 	(void)sx_storage_close();
 	free(buf);
-	unlink(path);
+	t_store_rm(path);
 	unlink(wal);
 	if (!g_fail)
 		printf("ok test_page_checksum\n");

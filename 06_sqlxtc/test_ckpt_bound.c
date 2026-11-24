@@ -9,10 +9,13 @@
  *	after periodic checkpoints keeps every committed write.
  *
  *	The engine is opened exactly as the server does (sx_storage_open +
- *	sx_storage_run on a loop) with a 256 KiB checkpoint floor.  Eight
+ *	sx_storage_run on a loop) with a 256 KiB checkpoint floor and 256
+ *	KiB WAL segments (a checkpoint flushes the row log's nursery, and
+ *	the segments below the flush boundary are deleted).  Eight
  *	committer procs churn 64 rows (UPDATE, autocommit and BEGIN/COMMIT)
  *	for ~8 MB of log writes, so the live data stays tiny while the
- *	history is large.  The log file is sampled while they run.  Then
+ *	history is large.  The WAL's segment files are sampled while they
+ *	run.  Then
  *	the engine is abandoned (a crash: no flush, no clean marker),
  *	reopened, and every row must hold its last committed value.
  *
@@ -23,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,11 +51,27 @@ static long g_last[NROW]; /* last committed value per row */
 
 /* The log's length (the file runs up to 8 MiB ahead of it: the log
  * preallocates, see wal_prealloc). */
+/* Bytes of WAL on disk: the segment files in the log's directory. */
 static long
 wal_bytes(void)
 {
-	struct wal *w = sx_storage_wal();
-	return w != NULL ? (long)wal_size(w) : -1;
+	char p[sizeof g_wal + 300];
+	struct dirent *e;
+	struct stat sb;
+	long n = 0;
+	DIR *d;
+
+	if ((d = opendir(g_wal)) == NULL)
+		return -1;
+	while ((e = readdir(d)) != NULL) {
+		if (strncmp(e->d_name, "wal-", 4) != 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", g_wal, e->d_name);
+		if (stat(p, &sb) == 0)
+			n += (long)sb.st_size;
+	}
+	closedir(d);
+	return n;
 }
 
 static void
@@ -117,6 +137,7 @@ main(void)
 #ifdef SX_HAVE_PERIODIC_CHECKPOINT
 	sx_storage_set_checkpoint(256u << 10);
 #endif
+	sx_storage_set_segment(256u << 10);
 	CK(sx_storage_open(path, 256) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER, pad TEXT)", NULL) == SX_OK);
@@ -165,13 +186,16 @@ main(void)
 	    0ull,
 #endif
 	    bad);
-	/* Bound: the trigger is max(256 KiB, 2 x post-checkpoint size); the
-	 * live data is ~64 x 300 B, so the log must never pass ~1 MiB. */
-	CK(xtc_atomic_load_long(&g_max_wal, xtc_mo_seq_cst) < 1024L * 1024L);
+	/* Bound: a flush every 256 KiB of WAL, and each releases the
+	 * segments below its boundary (256 KiB each, deleted at the next
+	 * roll): the WAL on disk must stay a few segments, never pass ~2 MiB
+	 * (each segment file is preallocated up to its full size). */
+	CK(xtc_atomic_load_long(&g_max_wal, xtc_mo_seq_cst) < 2048L * 1024L);
+	CK(sx_storage_checkpoints() > 2);
 	CK(bad == 0);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
-	unlink(path); unlink(g_wal);
+	t_store_rm(path);
 	snprintf(side, sizeof side, "%s.dwb", path); unlink(side);
 	if (g_fail) { fprintf(stderr, "FAIL: test_ckpt_bound\n"); return 1; }
 	printf("  ok   periodic checkpoint: log bounded while running; crash"

@@ -5,23 +5,24 @@
  * SPDX-License-Identifier: ISC
  *
  * examples/06_sqlxtc/test_ckpt_offloop.c
- *	The periodic log checkpoint must not freeze the loop it is started
- *	from.
+ *	The periodic checkpoint (the row log's nursery flush) must not
+ *	freeze the loop it is started from.
  *
- *	The online checkpoint's dump ran on the blocking pool, but its
- *	quiesced finish -- copy the log tail, fsync the new log, rename,
- *	fsync the directory, reopen -- ran on the checkpoint fiber with plain
- *	syscalls, so the whole loop stopped for it: 134 ms on a 100k-account
- *	ledger store, 1.1 s (one fsync) on a 10-warehouse TPC-C store.  In
- *	sqlxtc-server that loop is loop 0: the listener, the page provider,
- *	the trickler and every Nth connection (all of them at -t 1).
+ *	The one-file log's online checkpoint ran its quiesced finish -- copy
+ *	the log tail, fsync the new log, rename, fsync the directory, reopen
+ *	-- on the checkpoint fiber with plain syscalls, so the whole loop
+ *	stopped for it: 134 ms on a 100k-account ledger store, 1.1 s (one
+ *	fsync) on a 10-warehouse TPC-C store.  In sqlxtc-server that loop is
+ *	loop 0: the listener, the page provider, the trickler and every Nth
+ *	connection (all of them at -t 1).  The flush fsyncs a run file, a
+ *	MANIFEST and their directory, and must keep them off the loop too.
  *
  *	The engine runs as the server runs it (sx_storage_run on one loop,
  *	a 256 KiB checkpoint floor).  A committer churns rows on the loop so
  *	periodic checkpoints happen, while a ticker on the SAME loop sleeps
  *	1 ms at a time and records the longest gap between its wake-ups.
  *	fsync is interposed to take SLOW_FSYNC_MS (a slow disk), which only
- *	the checkpoint's finish calls (commits use fdatasync).  Asserts:
+ *	the flush calls (commits use fdatasync).  Asserts:
  *	  (1) CKPTS checkpoints completed, each calling the slow fsync;
  *	  (2) the ticker never went SLOW_FSYNC_MS without running (on the
  *	      fiber, every slow fsync froze it for at least that long);
@@ -122,7 +123,7 @@ one(sx_db *h, const char *sql)
 int
 main(void)
 {
-	char path[256], sql[128], side[320];
+	char path[256], sql[128];
 	xtc_loop_t *loop = NULL;
 	xtc_proc_opts_t po = { .size = sizeof(xtc_proc_opts_t), .name = "cmt" };
 	xtc_pid_t pid;
@@ -181,7 +182,7 @@ main(void)
 	CK(bad == 0);                                 /* (3) */
 
 	unlink(path);
-	snprintf(side, sizeof side, "%s-wal", path); unlink(side);
+	t_store_rm(path);
 	if (g_fail) { fprintf(stderr, "FAIL: test_ckpt_offloop\n"); return 1; }
 	printf("  ok   periodic checkpoint runs off the loop: the loop kept "
 	    "running through its fsyncs\n");

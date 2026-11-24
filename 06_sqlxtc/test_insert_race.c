@@ -197,7 +197,7 @@ main(void)
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
 	(void)sx_shutdown();
-	unlink(g_path); unlink(wal); unlink(dwb);
+	t_store_rm(g_path); unlink(dwb);
 	if (g_fail) {
 		fprintf(stderr, "FAIL: test_insert_race\n");
 		return 1;

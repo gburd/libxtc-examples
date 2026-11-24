@@ -866,7 +866,7 @@ case_gc_restart(void)
 	close(fd);
 	snprintf(walp, sizeof walp, "%s-wal", path);
 	for (n = 1; n < 1000; n++) {
-		unlink(path); unlink(walp);
+		t_store_rm(path);
 		CK(sx_storage_open(path, 256) == SX_OK);
 		CK(sx_open(":memory:", &h) == SX_OK);
 		CK(sx_exec(h, "CREATE TABLE d(k INTEGER PRIMARY KEY, v INTEGER)",
@@ -902,7 +902,7 @@ case_gc_restart(void)
 		errs++;
 	}
 	CK(n < 1000 && errs > 0);
-	unlink(path); unlink(walp);
+	t_store_rm(path);
 	printf("  ok   read errors: GC with each of %d reads failing leaves no "
 	    "deleted row to come back at a restart\n", errs);
 }
@@ -926,7 +926,7 @@ case_install(void)
 	close(fd);
 	snprintf(walp, sizeof walp, "%s-wal", path);
 	for (t = 0; t < 2; t++) {
-		unlink(path); unlink(walp);
+		t_store_rm(path);
 		CK(sx_storage_open(path, 256) == SX_OK);
 		CK(sx_open(":memory:", &h) == SX_OK);
 		CK(sx_exec(h, "CREATE TABLE i(k INTEGER PRIMARY KEY, v INTEGER)",
@@ -957,7 +957,7 @@ case_install(void)
 		sx_close(h);
 		CK(sx_storage_close() == SX_OK);
 	}
-	unlink(path); unlink(walp);
+	t_store_rm(path);
 	printf("  ok   read errors: a failed row-log install after a durable "
 	    "commit reports it, fail-stops, and the next open has it\n");
 }
@@ -966,7 +966,7 @@ case_install(void)
 static void
 case_open(void)
 {
-	char path[256], walp[300], sql[64];
+	char path[256], sql[64];
 	sx_db *h = NULL;
 	xstore_index_info_t ix[4];
 	int n, rc, errs = 0, faults, fd;
@@ -974,7 +974,6 @@ case_open(void)
 	fd = mkstemp(path);
 	if (fd < 0) { g_fail = 1; return; }
 	close(fd);
-	snprintf(walp, sizeof walp, "%s-wal", path);
 	CK(sx_storage_open(path, 256) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE o(k INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
@@ -1005,7 +1004,7 @@ case_open(void)
 	CK(sx_exec(h, sql, NULL) == SX_CONSTRAINT);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path); unlink(walp);
+	t_store_rm(path);
 	printf("  ok   read errors: an open with each of %d catalog reads "
 	    "failing fails; the next has every index\n", errs);
 }

@@ -375,9 +375,7 @@ t_sql(void)
 	    "predicates: the index seek returns exactly SQLite's rows (asc + desc)\n", n);
 	sx_close(db);
 	(void)sx_storage_close();
-	unlink(path);
-	snprintf(sql, sizeof sql, "%s-wal", path);
-	unlink(sql);
+	t_store_rm(path);
 }
 
 int

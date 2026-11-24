@@ -108,6 +108,7 @@ main(void)
 	sx_close(h);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 3; i++) { snprintf(side, sizeof side, "%s%s", path, sfx[i]); unlink(side); }
 	if (g_fail) { fprintf(stderr, "FAIL: test_rowid_minmax\n"); return 1; }
 	printf("  ok   MAX/MIN(rowid) without a table scan; correct under deletes, snapshots, own writes\n");

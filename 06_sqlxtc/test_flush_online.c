@@ -4,49 +4,45 @@
  *
  * SPDX-License-Identifier: ISC
  *
- * examples/06_sqlxtc/test_ckpt_online.c
- *	The periodic log checkpoint must not stop commits for the whole
- *	rewrite, and must keep every acknowledged commit.
+ * examples/06_sqlxtc/test_flush_online.c
+ *	The checkpoint (the row log's nursery flush) must not stop commits,
+ *	and must keep every acknowledged commit.
  *
- *	The quiesced checkpoint (xstore_checkpoint_wal under
- *	xstore_quiesce_*) held every commit while it dumped the live tree:
- *	0.5-3.5 s per checkpoint at TPC-C W=1 and ~16 s at W=10, a third of
- *	a C=1 run with no commit at all.  The online checkpoint quiesces only
- *	to take a start point and to swap files.
- *
- *	A loaded table (NBIG rows, so a dump takes measurable time) plus a
- *	small hot table; committer procs update the hot rows while a
- *	checkpointer proc runs CHECKPOINTS checkpoints back to back.  Asserts:
- *	  (1) commits completed WHILE a checkpoint was between its start
- *	      point and its swap (the quiesced version: 0 -- every commit
- *	      waits at the gate for the whole dump);
- *	  (2) each online checkpoint copied, and counted, at least one live
- *	      frame per commit acknowledged inside it.  The window is not
- *	      left to the scheduler: xstore_checkpoint_online_hook holds each
- *	      checkpoint after its dump and catch-up rounds until a committer
- *	      has run a whole commit, whose frame only the quiesced finish
- *	      can then copy.  So the check holds under any load, and it fails
- *	      if the finish's copies go uncounted (*tail read before it);
- *	  (3) after a crash (no flush, no clean marker) recovery from the
- *	      compacted log alone restores every row's last acknowledged
- *	      value, and the big table intact;
- *	  (4) the log stayed bounded (it is compacted, not just copied);
- *	  (5) shutdown during an online checkpoint does not hang: a
- *	      checkpoint still dumping when the engine stops (its final
- *	      quiesce closes the gate for good) gives up and leaves the old
- *	      log, which still recovers every acknowledged commit.  (A W=10
- *	      TPC-C load hung here: the dump outlived sx_ckpt_stop's wait.)
- *	SQLXTC_CKPT_QUIESCED=1 runs the same workload with the quiesced
- *	checkpoint, for the fail-before.
+ *	A loaded table (NBIG rows, so a flush writes a run of measurable
+ *	size) plus a small hot table; committer procs update the hot rows
+ *	while a checkpointer proc runs CHECKPOINTS flushes back to back,
+ *	with 256 KiB WAL segments so each releases WAL.  Asserts:
+ *	  (1) commits completed WHILE a flush was between its freeze and its
+ *	      install, and in each flush one commit straddles the boundary.
+ *	      The window is not left to the scheduler: each statement updates
+ *	      two rows (an implicit transaction), and its commit hook
+ *	      (xstore_implicit_commit_hook, at XS_ICOMMIT_LOGGED: the record
+ *	      durable, no row installed) parks inside an open window until
+ *	      the flush has frozen its delta; the flush hook
+ *	      (xstore_rowlog_flush_hook) holds each flush at its start until
+ *	      such a commit is parked.  That commit's frame is below the WAL
+ *	      end the boundary reads, and its rows go to the new delta;
+ *	  (2) after a crash (no flush, no clean marker) recovery from the
+ *	      runs and the WAL left by retention restores every row's last
+ *	      acknowledged value and every acknowledged INSERT (half the
+ *	      statements insert rows nothing overwrites), and the big table
+ *	      intact (a flush boundary
+ *	      past an in-flight commit would lose it: plant 88);
+ *	  (3) the WAL on disk stayed bounded (segments below each flush
+ *	      boundary are deleted);
+ *	  (4) shutdown during a flush does not hang, and the store still
+ *	      recovers every acknowledged commit.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "engine.h"
+#include "manifest.h"
 #include "wal.h"
 #include "xstore.h"
 #include "xtc.h"
@@ -62,12 +58,12 @@
 #define CHECKPOINTS 4
 
 static int          g_fail;
-static int          g_quiesced;
 static char         g_path[256], g_wal[300];
 static int g_left, g_stop, g_in_ckpt;
 static long g_commits, g_during, g_last[NHOT];
-static uint64_t     g_tail;
+static long g_ins[NCMT];         /* rows of ins acknowledged, per committer */
 static long g_wgen, g_wcommits;  /* the hook's window: odd = open */
+static int g_parked, g_frozen;   /* a commit parked in it; the flush froze */
 static long         g_max_wal;
 
 #ifdef CK
@@ -77,13 +73,27 @@ static long         g_max_wal;
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
 	g_fail = 1; } } while (0)
 
-/* The log's length (the file runs up to 8 MiB ahead of it: the log
- * preallocates, see wal_prealloc). */
+/* Bytes of WAL on disk: the segment files in the log's directory. */
 static long
 wal_bytes(void)
 {
-	struct wal *w = sx_storage_wal();
-	return w != NULL ? (long)wal_size(w) : -1;
+	char p[sizeof g_wal + 300];
+	struct dirent *e;
+	struct stat sb;
+	long n = 0;
+	DIR *d;
+
+	if ((d = opendir(g_wal)) == NULL)
+		return -1;
+	while ((e = readdir(d)) != NULL) {
+		if (strncmp(e->d_name, "wal-", 4) != 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", g_wal, e->d_name);
+		if (stat(p, &sb) == 0)
+			n += (long)sb.st_size;
+	}
+	closedir(d);
+	return n;
 }
 
 static void
@@ -94,17 +104,28 @@ committer(void *arg)
 	char sql[160];
 	if (sx_open(":memory:", &h) != SX_OK) { g_fail = 1; goto out; }
 	for (r = 0; !xtc_atomic_load_i32(&g_stop, xtc_mo_seq_cst); r++) {
-		int row = (int)id + NCMT * (int)(r % (NHOT / NCMT));
+		int row = (int)id + NCMT * (int)(r % (NHOT / NCMT / 2));
+		int row2 = row + NHOT / 2;
 		long val = r * 100 + id;
 		int during = xtc_atomic_load_i32(&g_in_ckpt, xtc_mo_seq_cst);
-		long gen = xtc_atomic_load_long(&g_wgen, xtc_mo_seq_cst);
-		snprintf(sql, sizeof sql, "UPDATE hot SET v=%ld WHERE k=%d", val, row);
+		/* Odd rounds insert two new rows into ins, which nothing
+		 * overwrites, so a lost commit shows (a lost UPDATE of hot is
+		 * often hidden by a later one). */
+		if (r & 1)
+			snprintf(sql, sizeof sql, "INSERT INTO ins VALUES(%ld, 0), "
+			    "(%ld, 0)", id * 1000000 + g_ins[id],
+			    id * 1000000 + g_ins[id] + 1);
+		else
+			snprintf(sql, sizeof sql, "UPDATE hot SET v=%ld WHERE k=%d "
+			    "OR k=%d", val, row, row2);
 		if (sx_exec(h, sql, NULL) != SX_OK) { g_fail = 1; break; }
-		/* Began and was acknowledged inside one hook window. */
-		if ((gen & 1) &&
-		    xtc_atomic_load_long(&g_wgen, xtc_mo_seq_cst) == gen)
-			xtc_atomic_fetch_add_long(&g_wcommits, 1, xtc_mo_seq_cst);
-		xtc_atomic_store_long(&g_last[row], val, xtc_mo_seq_cst);
+		if (r & 1) {
+			g_ins[id] += 2;
+		} else {
+			xtc_atomic_store_long(&g_last[row], val, xtc_mo_seq_cst);
+			xtc_atomic_store_long(&g_last[row2], val,
+			    xtc_mo_seq_cst);
+		}
 		xtc_atomic_fetch_add_long(&g_commits, 1, xtc_mo_seq_cst);
 		if (during && xtc_atomic_load_i32(&g_in_ckpt, xtc_mo_seq_cst))
 			xtc_atomic_fetch_add_long(&g_during, 1,
@@ -117,22 +138,52 @@ out:
 }
 
 /*
- * xstore_checkpoint_online_hook: runs on the checkpointer between the
- * checkpoint's catch-up rounds and its quiesced finish, with commits
- * running.  Opens a window and waits (parked, so the committers on this
- * loop run) until a commit has both begun and been acknowledged inside
- * it, then closes it.  That commit's frame is durable, past the start
- * point and past every catch-up round, so the finish copies it.  Gives
- * up after ~60 s so a wedged committer fails the test, not hangs it.
+ * The commit hook at XS_ICOMMIT_LOGGED (the statement's record durable,
+ * its in-flight entry linked, no row installed).  The first commit that
+ * gets here while a window is open parks until the flush has frozen its
+ * delta, so its rows go into the new delta although its frame lies below
+ * the WAL end the flush read for its boundary.  Gives up after ~60 s.
  */
 static void
-ock_window(void)
+commit_hook(int phase)
 {
-	long c0 = xtc_atomic_load_long(&g_wcommits, xtc_mo_seq_cst);
+	int zero = 0, ms;
+
+	if (phase != XS_ICOMMIT_LOGGED ||
+	    !(xtc_atomic_load_long(&g_wgen, xtc_mo_seq_cst) & 1) ||
+	    !xtc_atomic_cas_i32(&g_parked, &zero, 1, xtc_mo_seq_cst,
+	    xtc_mo_seq_cst))
+		return;
+	xtc_atomic_fetch_add_long(&g_wcommits, 1, xtc_mo_seq_cst);
+	for (ms = 0; ms < 60000 &&
+	    !xtc_atomic_load_i32(&g_frozen, xtc_mo_seq_cst); ms++)
+		(void)xtc_proc_sleep(1000LL * 1000);
+}
+
+/*
+ * The flush hook (xstore_rowlog_flush_hook), on the checkpointer.  At
+ * XS_RLFLUSH_BEGIN, before the boundary and the freeze: open a window
+ * and wait (parked, so the committers on this loop run) until a commit
+ * is parked in commit_hook, then go on with it in flight.  At
+ * MF_STEP_FROZEN: let it install.  Gives up after ~60 s so a wedged
+ * committer fails the test.
+ */
+static void
+flush_window(int step)
+{
 	int ms;
+
+	if (step == MF_STEP_FROZEN) {
+		xtc_atomic_store_i32(&g_frozen, 1, xtc_mo_seq_cst);
+		return;
+	}
+	if (step != XS_RLFLUSH_BEGIN)
+		return;
+	xtc_atomic_store_i32(&g_parked, 0, xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_frozen, 0, xtc_mo_seq_cst);
 	xtc_atomic_fetch_add_long(&g_wgen, 1, xtc_mo_seq_cst);
 	for (ms = 0; ms < 60000 &&
-	    xtc_atomic_load_long(&g_wcommits, xtc_mo_seq_cst) == c0; ms++)
+	    !xtc_atomic_load_i32(&g_parked, xtc_mo_seq_cst); ms++)
 		(void)xtc_proc_sleep(1000LL * 1000);
 	xtc_atomic_fetch_add_long(&g_wgen, 1, xtc_mo_seq_cst);
 }
@@ -144,26 +195,10 @@ checkpointer(void *arg)
 	(void)arg;
 	(void)xtc_proc_sleep(20LL * 1000 * 1000);     /* let commits start */
 	for (i = 0; i < CHECKPOINTS; i++) {
-		uint64_t tail = 0;
-		long sz, w0 = xtc_atomic_load_long(&g_wcommits, xtc_mo_seq_cst);
+		long sz;
 		xtc_atomic_store_i32(&g_in_ckpt, 1, xtc_mo_seq_cst);
-		if (g_quiesced) {
-			xstore_quiesce_begin();
-			CK(xstore_checkpoint_wal(sx_storage_bt(), sx_storage_wal(),
-			    sx_storage_wal_path()) == XTC_OK);
-			xstore_quiesce_end();
-		} else {
-			CK(xstore_checkpoint_wal_online(sx_storage_bt(),
-			    sx_storage_wal(), sx_storage_wal_path(), &tail) == XTC_OK);
-		}
+		CK(sx_storage_checkpoint() == SX_OK);
 		xtc_atomic_store_i32(&g_in_ckpt, 0, xtc_mo_seq_cst);
-		if (!g_quiesced) {
-			long seen = xtc_atomic_load_long(&g_wcommits,
-			    xtc_mo_seq_cst) - w0;
-			CK(seen >= 1);
-			CK(tail >= (uint64_t)seen);   /* one frame per commit, at least */
-		}
-		g_tail += tail;
 		if ((sz = wal_bytes()) > g_max_wal) g_max_wal = sz;
 		(void)xtc_proc_sleep(5LL * 1000 * 1000);
 	}
@@ -176,19 +211,17 @@ static void
 ock_proc(void *arg)
 {
 	(void)arg;
-	xtc_atomic_store_i32(&g_ock_rc,
-	    xstore_checkpoint_wal_online(sx_storage_bt(), sx_storage_wal(),
-	        sx_storage_wal_path(), NULL),
+	xtc_atomic_store_i32(&g_ock_rc, sx_storage_checkpoint(),
 	    xtc_mo_seq_cst);
 }
 
 /* A proc that stops the engine (as the server's drain does) while the
- * checkpoint proc is inside its dump. */
+ * checkpoint proc is inside its flush. */
 static void
 stopper(void *arg)
 {
 	(void)arg;
-	(void)xtc_proc_sleep(1LL * 1000 * 1000);   /* let the dump start */
+	(void)xtc_proc_sleep(1LL * 1000 * 1000);   /* let the flush start */
 	sx_storage_quiesce();
 }
 
@@ -212,7 +245,7 @@ stop_during_checkpoint(void)
 	t0 = xtc_clock_mono();
 	CK(xtc_loop_run(loop) == XTC_OK);      /* hung forever before the fix */
 	xtc_loop_destroy(loop);
-	printf("  stop during an online checkpoint: loop drained in %lld ms, "
+	printf("  stop during a flush: loop drained in %lld ms, "
 	       "checkpoint rc=%d\n",
 	    (long long)((xtc_clock_mono() - t0) / 1000000),
 	    xtc_atomic_load_i32(&g_ock_rc, xtc_mo_seq_cst));
@@ -247,20 +280,20 @@ main(void)
 	sx_db *h = NULL;
 	long bad = 0;
 	int fd, i;
-	const char *q = getenv("SQLXTC_CKPT_QUIESCED");
 
-	g_quiesced = q != NULL && q[0] == '1';
 	if (xtc_runtime_set_stack_size(512u * 1024u) != XTC_OK) return 1;
-	t_tmpl(g_path, sizeof g_path, "sqlxtc-ockpt");
+	t_tmpl(g_path, sizeof g_path, "sqlxtc-flushonl");
 	if ((fd = mkstemp(g_path)) < 0) return 1;
 	close(fd);
 	snprintf(g_wal, sizeof g_wal, "%s-wal", g_path);
 	CK(sx_init() == SX_OK);
 	sx_storage_set_checkpoint(1ull << 40);        /* no periodic ones */
+	sx_storage_set_segment(256u << 10);
 	CK(sx_storage_open(g_path, 2048) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE big(k INTEGER PRIMARY KEY, pad TEXT)", NULL) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE hot(k INTEGER PRIMARY KEY, v INTEGER)", NULL) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE ins(k INTEGER PRIMARY KEY, v INTEGER)", NULL) == SX_OK);
 	CK(sx_exec(h, "BEGIN", NULL) == SX_OK);
 	for (i = 0; i < NBIG; i++) {
 		snprintf(sql, sizeof sql, "INSERT INTO big VALUES(%d, "
@@ -276,8 +309,8 @@ main(void)
 	sx_close(h);
 
 	xtc_atomic_store_i32(&g_left, NCMT, xtc_mo_seq_cst);
-	if (!g_quiesced)
-		xstore_checkpoint_online_hook(ock_window);
+	xstore_rowlog_flush_hook(flush_window);
+	xstore_implicit_commit_hook(commit_hook);
 	if (xtc_loop_create(&loop) != XTC_OK) return 1;
 	CK(sx_storage_run(loop) == SX_OK);
 	for (i = 0; i < NCMT; i++)
@@ -288,9 +321,10 @@ main(void)
 		return 1;
 	if (xtc_loop_run(loop) != XTC_OK) return 1;
 	xtc_loop_destroy(loop);
-	xstore_checkpoint_online_hook(NULL);
+	xstore_rowlog_flush_hook(NULL);
+	xstore_implicit_commit_hook(NULL);
 
-	/* crash, then recover from the (compacted) log alone */
+	/* crash, then recover from the runs and the WAL left */
 	sx_storage_abandon();
 	CK(sx_storage_open(g_path, 2048) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
@@ -300,29 +334,36 @@ main(void)
 		    xtc_atomic_load_long(&g_last[i], xtc_mo_seq_cst))
 			bad++;
 	}
+	for (i = 0; i < NCMT; i++) {
+		snprintf(sql, sizeof sql, "SELECT count(*) FROM ins WHERE k >= "
+		    "%d AND k < %d", i * 1000000, i * 1000000 + 1000000);
+		if (one(h, sql) != g_ins[i])
+			bad++;
+	}
 	CK(one(h, "SELECT count(*) FROM big") == NBIG);
 	CK(one(h, "SELECT k FROM big WHERE k = 12345") == 12345);
 	sx_close(h);
 	printf(
-	    "  %s: commits=%ld during-checkpoint=%ld live-frames-copied=%llu "
+	    "  flush: commits=%ld during-flush=%ld in-window=%ld "
 	    "max-wal=%ld KB rows-wrong-after-crash=%ld\n",
-	    g_quiesced ? "quiesced" : "online",
 	    xtc_atomic_load_long(&g_commits, xtc_mo_seq_cst),
 	    xtc_atomic_load_long(&g_during, xtc_mo_seq_cst),
-	    (unsigned long long)g_tail, g_max_wal / 1024, bad);
+	    xtc_atomic_load_long(&g_wcommits, xtc_mo_seq_cst), g_max_wal / 1024,
+	    bad);
 	CK(xtc_atomic_load_long(&g_during, xtc_mo_seq_cst) > 0);
+	CK(xtc_atomic_load_long(&g_wcommits, xtc_mo_seq_cst) >= CHECKPOINTS);
 	CK(bad == 0);
-	CK(g_max_wal < 16L * 1024 * 1024);          /* compacted (~4 MB live) */
+	CK(g_max_wal < 16L * 1024 * 1024);          /* released (~4 MB live) */
 	(void)sx_storage_close();
 
-	/* (5) stop the engine while an online checkpoint is dumping */
+	/* (4) stop the engine while a flush is running */
 	stop_during_checkpoint();
 
 	(void)sx_shutdown();
-	unlink(g_path); unlink(g_wal);
+	t_store_rm(g_path);
 	snprintf(side, sizeof side, "%s.dwb", g_path); unlink(side);
-	if (g_fail) { fprintf(stderr, "FAIL: test_ckpt_online\n"); return 1; }
-	printf("  ok   online checkpoint: commits run during the rewrite; crash"
-	    " recovery keeps every acknowledged commit\n");
+	if (g_fail) { fprintf(stderr, "FAIL: test_flush_online\n"); return 1; }
+	printf("  ok   flush: commits run during the flush; crash recovery keeps"
+	    " every acknowledged commit\n");
 	return 0;
 }

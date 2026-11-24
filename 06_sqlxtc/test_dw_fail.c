@@ -134,7 +134,7 @@ test_shutdown_failure(void)
 	printf("  shutdown: failed flush -> not marked clean -> reopen replays"
 	    " the log (%d/40 rows) (%s)\n", rows, g_fail ? "FAIL" : "ok");
 	unlink(path); unlink(side);
-	snprintf(side, sizeof side, "%s-wal", path); unlink(side);
+	t_store_rm(path);
 	return 0;
 }
 

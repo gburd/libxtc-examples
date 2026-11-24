@@ -8,8 +8,7 @@
  *	wal_get_tail: the tail of an open, quiesced log, so a clean close can
  *	record where the log ends and the next open skip the scan.  After
  *	each way the tail can move -- small appends, a direct (oversized)
- *	append, a compaction (wal_checkpoint), an online compaction, a reopen
- *	with a verified hint, an empty log -- the reported tail must equal
+ *	append, a compaction (wal_checkpoint), a reopen with a verified hint, an empty log -- the reported tail must equal
  *	what wal_scan_ex finds in the file, and wal_open must accept it.
  *	After a reopen that SCANNED a non-empty log the handle does not know
  *	where its last frame starts: valid = 0 (the caller then records no
@@ -82,11 +81,8 @@ main(void)
 	wal_opts_t wo;
 	wal_t *w = NULL;
 	wal_tail_t t;
-	wal_ock_t *k = NULL;
-	wal_emit_fn fn;
-	void *ctx;
 	uint8_t *big;
-	uint64_t lsn = 0, left = 0;
+	uint64_t lsn = 0;
 	int fd, i;
 
 	t_tmpl(path, sizeof path, "sqlxtc-walgettail");
@@ -126,15 +122,6 @@ main(void)
 	CK(wal_commit_sync(w, "after", 5, &lsn) == XTC_OK);
 	CK(lsn == t.max_lsn + 1);
 	CK(same_as_scan(w, path, "append after hint"));
-
-	/* an online compaction */
-	CK(wal_ockpt_begin(w, path, &k) == XTC_OK);
-	wal_ockpt_emitter(k, &fn, &ctx);
-	fn(ctx, "ock", 3);
-	CK(wal_commit_sync(w, "concurrent", 10, &lsn) == XTC_OK);
-	CK(wal_ockpt_catchup(k, &left) == XTC_OK);
-	CK(wal_ockpt_finish(k, NULL) == XTC_OK);
-	CK(same_as_scan(w, path, "online checkpoint"));
 	wal_close(w);
 
 	/* a reopen that scans a non-empty log does not know its last frame */

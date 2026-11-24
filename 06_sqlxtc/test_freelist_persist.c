@@ -278,7 +278,7 @@ t_engine(void)
 	}
 	CK(sx_storage_close() == SX_OK);
 	(void)sx_shutdown();
-	unlink(path);
+	t_store_rm(path);
 	unlink(wal);
 	if (!g_fail) printf("  ok   engine: staging pages freed at commit are reused after a clean reopen\n");
 }

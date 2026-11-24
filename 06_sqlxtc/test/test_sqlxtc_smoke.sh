@@ -42,11 +42,12 @@ cleanup() {
     done
     kill -9 "$SVR_PID" 2>/dev/null || true
     # A :memory: database's store is /tmp/sqlxtc-mem-<pid>.xstore plus
-    # its log and double-write files; nothing reuses them.
+    # its WAL directory; nothing reuses them.
     rm -f "$PIDFILE" /tmp/sqlxtc-mem-"$SVR_PID".xstore \
-        /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal \
-        /tmp/sqlxtc-mem-"$SVR_PID".xstore.dwb \
-        /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal.compact
+        /tmp/sqlxtc-mem-"$SVR_PID".xstore.dwb
+    if [ -d /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal ]; then
+        find /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal -depth -delete
+    fi
 }
 trap cleanup EXIT
 

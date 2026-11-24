@@ -210,8 +210,7 @@ static void
 teardown(void)
 {
 	(void)sx_storage_close();
-	unlink(g_path);
-	unlink(g_wal);
+	t_store_rm(g_path);
 }
 
 /* The index leaf of t_v that holds row k's entry (-1 if none).  Leaves
@@ -479,9 +478,7 @@ t_oldformat(void)
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(all_rows_ok());
 	CK(sx_storage_close() == SX_OK);
-	/* The rebuilt store is a trusted 1.60 one from then on: with the
-	 * log gone, the rows come from the page file alone. */
-	unlink(g_wal);
+	/* The rebuilt store is a trusted 1.60 one from then on. */
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(all_rows_ok());
 	CK(sx_storage_close() == SX_OK);
@@ -490,8 +487,8 @@ t_oldformat(void)
 	teardown();
 }
 
-/* The root page damaged.  The open reads it itself (the index catalog
- * load descends from the root), so the open must notice and rebuild from
+/* The root page damaged.  The open reads it itself (it descends from
+ * the root once), so the open must notice and rebuild from
  * the log at once -- coming up fail-stopped, refusing every write until
  * another restart, would be the wrong answer. */
 static void
@@ -512,9 +509,8 @@ t_root(void)
 	CK(rw_page((off_t)root, p, 1) == 0);
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	sx_storage_bm_stats(&bs);
-	/* The trusted open saw the failure (2, the catalog load and its
-	 * retry, checked with a probe in sx_storage_open) and reopened on a
-	 * fresh page file: its counters start at zero. */
+	/* The trusted open saw the failure (its descent from the root) and
+	 * reopened on a fresh page file: its counters start at zero. */
 	CK(bs.cksum_failures == 0);
 	CK(all_rows_ok());
 	CK(sx_open(":memory:", &h) == SX_OK);

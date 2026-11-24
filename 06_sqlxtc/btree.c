@@ -1012,6 +1012,12 @@ bt_set_user(bt_t *bt, void *p)
 	xtc_atomic_store_ptr(&bt->user, p, xtc_mo_release);
 }
 
+bm_t *
+bt_bm(const bt_t *bt)
+{
+	return bt->bm;
+}
+
 void *
 bt_user(const bt_t *bt)
 {

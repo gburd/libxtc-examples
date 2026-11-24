@@ -154,6 +154,7 @@ main(void)
 	CK(n == NROW);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 5; i++) {
 		snprintf(side, sizeof side, "%s%s", path, sfx[i]);
 		unlink(side);

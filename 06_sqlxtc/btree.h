@@ -65,6 +65,8 @@ uint64_t bt_get_ext(const bt_t *bt, int i);
  * the close hook must release what it names.  Set and read with
  * acquire / release, so a reader that sees it sees what it points at. */
 void  bt_set_user(bt_t *bt, void *p);
+/* The buffer manager the tree runs on. */
+bm_t *bt_bm(const bt_t *bt);
 void *bt_user(const bt_t *bt);
 /* Stamp `lsn` (the log LSN of the change about to be made) onto every
  * page this tree dirties from now on -- the ARIES page LSN. */

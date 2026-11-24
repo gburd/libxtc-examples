@@ -78,14 +78,17 @@ void sx_storage_set_claim(uint32_t threshold);
 /* Start the background storage procs (WAL group-commit writer, page
  * provider, trickler) on `loop`.  Call after the loop exists. */
 int  sx_storage_run(struct xtc_loop *loop);
-/* Checkpoint now: compact the log to a CHECKPOINT record + the live rows
- * (commits are held back while it runs).  The server also does this
- * automatically from a background proc whenever the log passes
- * max(min_bytes, 2 x its post-checkpoint size); set the floor with
- * sx_storage_set_checkpoint before sx_storage_run (default 64 MiB). */
+/* Checkpoint now: flush the row log's nursery into a run, so recovery
+ * replays the WAL from there (commits keep running).  The server also
+ * does this from a background proc whenever the WAL written since the
+ * last flush passes min_bytes or the nursery passes 2^16 rows; set the
+ * floor with sx_storage_set_checkpoint before sx_storage_run (default
+ * 64 MiB). */
 int  sx_storage_checkpoint(void);
 #define SX_HAVE_PERIODIC_CHECKPOINT 1
 void sx_storage_set_checkpoint(uint64_t min_bytes);
+/* WAL segment size for the next sx_storage_open (default 64 MiB). */
+void sx_storage_set_segment(uint64_t bytes);
 uint64_t sx_storage_checkpoints(void);   /* checkpoints completed */
 /* The checkpoint proc's pid in *out: 1, or 0 when none is running.
  * For tests that kill it. */

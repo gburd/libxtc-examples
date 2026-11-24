@@ -351,6 +351,7 @@ main(void)
 
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(g_path);
 	for (i = 0; i < 3; i++) { snprintf(side, sizeof side, "%s%s", g_path, sfx[i]); unlink(side); }
 	if (g_fail) { fprintf(stderr, "FAIL: test_snap_registry\n"); return 1; }
 	printf("  ok   snapshot registry scales and never under-protects a live snapshot\n");

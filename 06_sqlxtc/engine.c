@@ -225,18 +225,18 @@ static char   g_xwal_path[1024];
 static int    g_xrunning;        /* background procs spawned */
 
 /*
- * Periodic checkpoint.  The log is compacted (xstore_checkpoint_wal: a
- * CHECKPOINT record plus the live rows replace the whole log) whenever
- * it grows past max(g_ckpt_min, 2 x its size after the last checkpoint)
- * -- the doubling keeps the O(live data) dump amortized against the
- * writes that triggered it.  The checkpoint is online
- * (xstore_checkpoint_wal_online): commits are held back only to take
- * its start point and to swap the files, not while the dump runs (the
- * frames committed meanwhile are copied after it).  Recovery replays the
- * compacted log, so its work is O(live data + writes since the last
- * checkpoint).  A failed checkpoint leaves the old (complete) log in
- * place and is retried.
+ * Periodic checkpoint: the nursery flush.  The checkpoint proc moves the
+ * row log's nursery (the rows committed since the last flush, held in
+ * memory and replayed from the WAL at open) into a run file, and the
+ * WAL below the new flush boundary is deleted at the next segment roll
+ * (xstore_rowlog_flush).  It flushes when the WAL written since the
+ * last flush passes g_ckpt_min (the --checkpoint-mb knob), or the
+ * nursery passes SX_NURSERY_ROWS rows (2^16, the level n0 of
+ * STORAGE_DESIGN 9.1), so recovery replays at most about that much.
+ * Commits keep running during a flush.  A failed flush keeps the
+ * nursery (frozen) and is retried on a later tick.
  */
+#define SX_NURSERY_ROWS 65536u
 static uint64_t     g_ckpt_min = 64ull << 20;  /* bytes; sx_storage_set_checkpoint */
 static int g_ckpt_stop, g_ckpt_alive;
 static xtc_pid_t    g_ckpt_pid;
@@ -299,31 +299,6 @@ sx_storage_ckpt_pid(xtc_pid_t *out)
 	return 1;
 }
 
-/*
- * The checkpoint itself runs on a blocking-pool thread, not on the
- * checkpoint fiber.  Its dump already did, but the quiesced finish --
- * copy the log tail, fsync the new log, rename, fsync the directory,
- * reopen -- ran on the fiber with plain syscalls, freezing the fiber's
- * loop: 134 ms on a 100k-account ledger store, 1.1 s (one fsync) on a
- * 10-warehouse TPC-C store.  That loop is loop 0, which also hosts the
- * listener, the provider, the trickler and (round-robin) every Nth
- * connection -- at -t 1, all of them: every read stalled with it.
- * Commits wait at the checkpoint gate for the finish either way.  Off a
- * proc xstore_checkpoint_wal_online runs its dump inline and naps the
- * thread, so it is correct on a pool thread; under simulation
- * xtc_blocking_run runs it inline (deterministic).
- */
-struct sx_ckpt_job { int rc; };
-
-static int
-sx_ckpt_run(void *arg)
-{
-	struct sx_ckpt_job *j = arg;
-	j->rc = xstore_checkpoint_wal_online(g_xbt, (struct wal *)g_xwal,
-	    g_xwal_path, NULL);
-	return 0;
-}
-
 /* At-exit hook: clear the alive flag on every exit path (a killed
  * checkpoint proc left it set, and sx_ckpt_stop waited 2 s for it). */
 static void
@@ -333,16 +308,23 @@ sx_ckpt_dead(void *arg)
 	xtc_atomic_store_i32(&g_ckpt_alive, 0, xtc_mo_seq_cst);
 }
 
+/* Flush the nursery once.  SX_OK, or SX_ERROR (the nursery is kept). */
+static int
+sx_flush_once(void)
+{
+	if (xstore_rowlog_flush(g_xbt) != XTC_OK)
+		return SX_ERROR;
+	xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+	return SX_OK;
+}
+
 static void
 sx_ckpt_proc(void *arg)
 {
-	uint64_t floor = 0;
-	struct sx_ckpt_job job;
-	int res;
+	uint64_t floor = 0, sz;
 	(void)arg;
 	(void)xtc_proc_at_exit(sx_ckpt_dead, NULL);
 	while (!xtc_atomic_load_i32(&g_ckpt_stop, xtc_mo_seq_cst)) {
-		uint64_t sz, trig;
 		void *m = NULL;
 		size_t mn = 0;
 		/* Tick every 50 ms; sx_ckpt_stop's message ends the wait early. */
@@ -352,20 +334,14 @@ sx_ckpt_proc(void *arg)
 			break;
 		if (g_xwal == NULL || wal_failed(g_xwal))
 			continue;
+		/* wal_size is a log position: it only rises while the log is
+		 * open, across segment rolls too. */
 		sz = wal_size(g_xwal);
-		trig = floor * 2 > g_ckpt_min ? floor * 2 : g_ckpt_min;
-		if (sz < trig)
+		if (sz - floor < g_ckpt_min &&
+		    xstore_rowlog_nursery_rows(g_xbt) < SX_NURSERY_ROWS)
 			continue;
-		/* Online: commits keep running during the dump (they used to
-		 * stop for all of it: 0.5-3.5 s at TPC-C W=1, ~16 s at W=10). */
-		job.rc = XTC_E_AGAIN;
-		if (xtc_blocking_run(sx_ckpt_run, &job, &res) != XTC_OK)
-			continue;                  /* pool unavailable: next tick */
-		if (job.rc == XTC_OK) {
-			floor = wal_size(g_xwal);
-			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1,
-			    xtc_mo_seq_cst);
-		}
+		if (sx_flush_once() == SX_OK)
+			floor = sz;
 	}
 }
 
@@ -381,7 +357,6 @@ sx_ckpt_stop(void)
 	if (!xtc_atomic_load_i32(&g_ckpt_alive, xtc_mo_seq_cst))
 		return;
 	xtc_atomic_store_i32(&g_ckpt_stop, 1, xtc_mo_seq_cst);
-	xstore_checkpoint_cancel(1);            /* an online one in progress: abort */
 	(void)xtc_send(g_ckpt_pid, "s", 1);     /* end its tick wait now */
 	if (xtc_pid_is_none(xtc_self()))
 		return;
@@ -474,23 +449,23 @@ sx_cksum_cb(void *ctx, bm_pid_t pid)
 }
 
 /*
- * Open (or reopen) the libxtc-native storage engine.  Two paths:
+ * Open (or reopen) the libxtc-native storage engine.  The store is the
+ * page file `path` (the B-tree: indexes, catalogs, and in phase (b) a
+ * copy of the rows) and the directory `path`-wal, which holds the
+ * segmented WAL, the row log's MANIFEST and its run files.
  *
- *   Clean restart (fast): if the base was cleanly shut down (its
- *   superblock clean flag is set), trust it -- reopen the page file in
- *   place, restore the commit clock from the superblock, and skip
- *   recovery entirely.  This is the ARIES clean-restart case (no
- *   losers, nothing to redo).  The flag is cleared and fsync'd before
- *   any work, so a crash from here on falls back to a rebuild.  The
- *   secondary indexes are trusted too when the close recorded them
- *   complete (SX_SUP_IDX), and the log is reopened at the end the close
- *   recorded (SX_SUP_TAIL_*) instead of being scanned.
+ *   The row log (always): the manifest's runs are opened and the
+ *   nursery -- every committed frame of the WAL from the manifest's
+ *   flush boundary -- is replayed into memory (xstore_rowlog_open).
+ *   That is all of recovery: O(nursery), not O(database).
  *
- *   Crash recovery (rebuild): otherwise the base may be structurally
- *   torn by partial mid-SMO eviction, so it is discarded and the tree
- *   is rebuilt by replaying the (bounded) log onto a fresh page file --
- *   the redo-only path proven by test_torn_smo.  An open then
- *   re-checkpoints so the working page file plus the log are fresh.
+ *   The page file: trusted after a clean close (the superblock clean
+ *   flag), cleared and fsync'd before any work so a crash from here on
+ *   refills it.  The secondary indexes are trusted too when the close
+ *   recorded them complete (SX_SUP_IDX).  Otherwise the base may be
+ *   torn by a partial mid-SMO eviction, so it is discarded and the tree
+ *   is refilled with every current version from the row log, and the
+ *   indexes are rebuilt from the rows.
  *
  * No loop is required; call sx_storage_run once the loop is up.
  */
@@ -498,14 +473,12 @@ static int g_storage_direct = 0;
 static int g_storage_adaptive = 0;
 
 /* Superblock words (bt_set_ext) a clean close records and the next open
- * reads: the index trust tag (xstore_index_trust_tag) and where the log
- * ends (a wal_tail_t; TAIL_END 0 with TAIL_LSN 0 = none recorded).  A
- * store from before them reads zeros: rebuild the indexes, scan the log. */
+ * reads: the index trust tag (xstore_index_trust_tag) and the stale
+ * entries left.  A store from before them reads zeros: rebuild the
+ * indexes. */
 #define SX_SUP_IDX       0
-#define SX_SUP_TAIL_END  1
-#define SX_SUP_TAIL_LAST 2
-#define SX_SUP_TAIL_LSN  3
-#define SX_SUP_TAIL_OK   4   /* 1: the three words above are a tail */
+/* Words 1-4 held the one-file log's tail (1.60 - 2.2); a clean open
+ * clears them. */
 #define SX_SUP_IDX_GARB  5   /* stale index entries left (xstore_index_close) */
 
 /* Opens that found a trusted base failing a page checksum and rebuilt
@@ -518,10 +491,14 @@ sx_storage_cksum_rebuilds(void)
 	return g_cksum_rebuilds;
 }
 
-/* The log's last LSN once the open finished: the log is then a compacted
- * dump of the base (the last clean close's, or the open's own after a
- * recovery), so a close that finds no frame appended since can keep it. */
-static uint64_t g_open_lsn;
+/* WAL segment size (wal_opts_t.segment_bytes): sx_storage_set_segment. */
+static uint64_t g_seg_bytes = 64ull << 20;
+
+void
+sx_storage_set_segment(uint64_t bytes)
+{
+	g_seg_bytes = bytes > 0 ? bytes : (64ull << 20);
+}
 
 /* Configure direct I/O + adaptive writeback for the next sx_storage_open. */
 /* CLOCK sweep bound for the next sx_storage_open (bm_opts_t
@@ -549,9 +526,8 @@ sx_storage_open(const char *path, unsigned int n_frames)
 {
 	bm_opts_t o = BM_OPTS_DEFAULT;
 	wal_opts_t wo;
-	wal_tail_t tail;
 	const char *dpath = (path && path[0]) ? path : "sqlxtc.xdb";
-	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0;
+	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0, rclock = 0;
 	int trusted = 0, i, rc;
 
 	if (g_xbt != NULL)
@@ -603,32 +579,23 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		if (!trusted) { bm_destroy(g_xbm); g_xbm = NULL; }
 	}
 
-	memset(&tail, 0, sizeof tail);
 	if (trusted) {
 		idxtag = bt_get_ext(g_xbt, SX_SUP_IDX);
 		idxgarb = bt_get_ext(g_xbt, SX_SUP_IDX_GARB);
-		if (bt_get_ext(g_xbt, SX_SUP_TAIL_OK) == 1) {
-			tail.valid = 1;
-			tail.end = bt_get_ext(g_xbt, SX_SUP_TAIL_END);
-			tail.last_off = bt_get_ext(g_xbt, SX_SUP_TAIL_LAST);
-			tail.max_lsn = bt_get_ext(g_xbt, SX_SUP_TAIL_LSN);
-		}
 		/* Cleared with the clean flag: a crash from here on must not
-		 * trust the indexes or the old tail. */
+		 * trust the indexes. */
 		for (i = 0; i < BT_SUPER_EXT; i++)
 			bt_set_ext(g_xbt, i, 0);
-		xstore_set_clock(clock);          /* restore the commit clock */
 		bt_set_meta(g_xbt, 0, clock);     /* mark dirty: a crash now rebuilds */
 		/* The cleared flag MUST be durable before any change: otherwise
-		 * a crash leaves a "clean" base that misses later commits and
-		 * the next open would skip the log replay that holds them. */
+		 * a crash leaves a "clean" base that misses later commits. */
 		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK) {
 			bt_close(g_xbt); g_xbt = NULL;
 			bm_destroy(g_xbm); g_xbm = NULL;
 			return SX_ERROR;
 		}
 	} else {
-		/* Fresh page file; rebuild the tree from the (bounded) log. */
+		/* A fresh page file: the tree is filled from the row log. */
 		o.reopen = 0;
 		if (bm_create(&o, &g_xbm) != XTC_OK)
 			return SX_ERROR;
@@ -636,28 +603,22 @@ sx_storage_open(const char *path, unsigned int n_frames)
 			bm_destroy(g_xbm); g_xbm = NULL;
 			return SX_ERROR;
 		}
-		/*
-		 * Replay.  The page file is fresh and no open trusts it until a
-		 * clean shutdown has flushed it and set the clean flag, so a
-		 * crash during or after replay finds the flag clear and rebuilds
-		 * again from the log.  Replay only reads the log (undo appends
-		 * CLRs, which replay idempotently), so recovery can be repeated.
-		 * The checkpoint below makes the log compact and durable before
-		 * any new commit.
-		 */
-		/* A replay that did not apply every record (a page read or
-		 * write failed, no frame, no memory) refuses the open: the tree
-		 * misses committed rows, and the compaction below would replace
-		 * the only complete copy of them with its dump.  Nothing wrote
-		 * the log, so a retry replays it all again. */
-		if (xstore_recover_ex(g_xbt, g_xwal_path, &tail) != XTC_OK) {
-			bt_close(g_xbt);
-			g_xbt = NULL;
-			bm_destroy(g_xbm);
-			g_xbm = NULL;
-			return SX_ERROR;
-		}
 	}
+	/*
+	 * The row log (STORAGE_DESIGN 7.4): open the manifest and its runs,
+	 * then replay the nursery, every committed frame from the flush
+	 * boundary.  A fresh page file is filled with every current version
+	 * (phase b keeps them in the tree too).  Replay only reads the log,
+	 * so a crash here repeats it.  A replay that cannot finish refuses
+	 * the open with the log and the runs untouched.
+	 */
+	if (xstore_rowlog_open(g_xbt, g_xwal_path, !trusted, &rclock) !=
+	    XTC_OK) {
+		bt_close(g_xbt); g_xbt = NULL;
+		bm_destroy(g_xbm); g_xbm = NULL;
+		return SX_ERROR;
+	}
+	xstore_set_clock((trusted && clock > rclock ? clock : rclock) + 1);
 
 	/* Open the log (append past whatever is there). */
 	memset(&wo, 0, sizeof wo);
@@ -665,7 +626,7 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	wo.window_ns = 500LL * 1000;       /* 0.5ms group-commit window */
 	wo.max_batch = 256;
 	wo.append = 1;
-	wo.tail = &tail;                   /* verified in O(1); else a scan */
+	wo.segment_bytes = g_seg_bytes;
 	if (wal_open(&wo, &g_xwal) != XTC_OK) {
 		bt_close(g_xbt); g_xbt = NULL;
 		bm_destroy(g_xbm); g_xbm = NULL;
@@ -677,12 +638,6 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	bm_set_wal_flush(g_xbm, sx_wal_flush_cb, g_xwal);
 	/* A page that fails its checksum fail-stops the log (sx_cksum_cb). */
 	bm_set_cksum_hook(g_xbm, sx_cksum_cb, g_xwal);
-	/* On a rebuild, compact the log so this run starts bounded; on a
-	 * trusted reopen the log is already the compacted log from the clean
-	 * shutdown, so leave it. */
-	if (!trusted)
-		(void)xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal, g_xwal_path);
-	g_open_lsn = wal_failed(g_xwal) ? 0 : wal_durable_lsn(g_xwal);
 	/* Secondary indexes are DERIVED data not carried by the WAL body.  A
 	 * clean close that left them complete (the trust tag) lets the
 	 * trusted base keep them; otherwise every index is rebuilt from the
@@ -696,11 +651,19 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	/* rc < 0 fails the open below (after the checksum retry). */
 	rc = xstore_index_open(g_xbt, /* RDERR_OK: rc < 0 below */
 	    trusted ? idxtag : 0, idxgarb, !trusted, i);
+	/* The catalogs come from the row log, so nothing above read the
+	 * tree: one descent from the root to the first index leaf checks
+	 * the pages every later read goes through first. */
+	if (trusted && rc >= 0) {
+		uint8_t lead = 0xFE, k[1100];
+		uint16_t kl = 0;
+		(void)bt_seek_ge(g_xbt, &lead, 1, /* RDERR_OK: cksum below */
+		    k, (uint16_t)sizeof k, &kl, NULL, 0, NULL);
+	}
 	/* A trusted base that failed a page checksum while the open read it
-	 * (the row log's load, the index catalog load): drop it and rebuild
-	 * from the log now,
-	 * rather than run fail-stopped until the next restart.  The log is
-	 * complete (sx_cksum_cb kept it from being compacted). */
+	 * (that descent): drop it and refill it from the row log now, rather
+	 * than run fail-stopped until the next restart.  The row log is
+	 * untouched by a page-file failure. */
 	if (trusted && bm_cksum_failures(g_xbm, NULL) > 0) {
 		g_cksum_rebuilds++;
 		sx_storage_abandon();
@@ -861,7 +824,6 @@ sx_storage_run(xtc_loop_t *loop)
 		xtc_pid_t cp;
 		co.name = "checkpoint";
 		xtc_atomic_store_i32(&g_ckpt_stop, 0, xtc_mo_seq_cst);
-		xstore_checkpoint_cancel(0);
 		xtc_atomic_store_i32(&g_ckpt_alive, 1, xtc_mo_seq_cst);
 		if (xtc_proc_spawn(loop, sx_ckpt_proc, NULL, &co, &cp) != XTC_OK)
 			xtc_atomic_store_i32(&g_ckpt_alive, 0, xtc_mo_seq_cst);
@@ -881,31 +843,19 @@ sx_storage_run(xtc_loop_t *loop)
 }
 
 /*
- * Checkpoint: bound the log.  Flushes dirty pages (memory relief) and
- * then COMPACTS THE LOG IN PLACE via xstore_checkpoint_wal -- a
- * CHECKPOINT record plus a dump of the live tree atomically replace the
- * log, so the write history before it is discarded and replay stays
- * proportional to the live data.  Call when commits are quiesced (the
- * compaction rewrites and rebinds the log file).
+ * Checkpoint now: flush dirty pages (memory relief, not durability) and
+ * the row log's nursery into a run (see the periodic checkpoint above).
+ * Commits may run meanwhile.
  */
 int
 sx_storage_checkpoint(void)
 {
-	int rc = SX_OK;
 	if (g_xbm == NULL)
 		return SX_OK;
-	(void)bm_checkpoint(g_xbm);            /* flush dirty pages (not for durability) */
-	if (g_xwal != NULL) {
-		xstore_quiesce_begin();
-		if (xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal,
-		    g_xwal_path) != XTC_OK)
-			rc = SX_ERROR;
-		else
-			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1,
-			    xtc_mo_seq_cst);
-		xstore_quiesce_end();
-	}
-	return rc;
+	(void)bm_checkpoint(g_xbm);
+	if (g_xwal == NULL)
+		return SX_OK;
+	return sx_flush_once();
 }
 
 /*
@@ -937,7 +887,6 @@ sx_storage_quiesce(void)
 int
 sx_storage_close(void)
 {
-	wal_tail_t tail;
 	uint64_t garb = 0;
 	int ok = 1;
 
@@ -951,17 +900,16 @@ sx_storage_close(void)
 	}
 	/*
 	 * Clean shutdown.  Flush the base durable while the log is still
-	 * open (the write-ahead hook reads it), compact the log so a future
-	 * crash replays a bounded log, then mark the base clean and fsync
-	 * the marker so the next open can trust the base and skip recovery.
-	 * The marker is written ONLY if every step succeeded: a page that
-	 * did not reach the file, a failed sync, a failed compaction, or a
-	 * log that fail-stopped earlier all leave the flag unset, so the next
-	 * open rebuilds from the (complete) log -- always safe.  A crash
-	 * anywhere before the marker is durable has the same effect.
+	 * open (the write-ahead hook reads it), then mark the base clean and
+	 * fsync the marker so the next open can trust the page file.  The
+	 * marker is written ONLY if every step succeeded: a page that did not
+	 * reach the file, a failed sync, or a log that fail-stopped earlier
+	 * all leave the flag unset, so the next open refills the page file
+	 * from the row log -- always safe.  The row log needs nothing at
+	 * close: its runs are durable and the WAL holds its nursery.
 	 */
-	memset(&tail, 0, sizeof tail);
 	if (g_xbt != NULL && g_xbm != NULL) {
+		uint64_t rderr = xstore_read_errors();
 		if (g_xwal != NULL && wal_failed(g_xwal))
 			ok = 0;                    /* do not trust anything after an I/O error */
 		/* Reap the queued superseded index entries before the flush, so
@@ -970,28 +918,15 @@ sx_storage_close(void)
 			garb = xstore_index_close(g_xbt);
 		/* Drop the versions no snapshot can reach (autovacuum backs off
 		 * when prunes stop paying, so a load leaves several per row):
-		 * the closed store keeps one per live row.  Only when the log
-		 * is compacted below -- that dump reads the same pages anyway;
-		 * a close that logged nothing does not read the cold base. */
-		if (ok && g_xwal != NULL &&
-		    (g_open_lsn == 0 || wal_durable_lsn(g_xwal) != g_open_lsn))
+		 * the closed store keeps one per live row. */
+		if (ok)
 			(void)xstore_gc_close(g_xbt);
 		if (ok && bm_checkpoint(g_xbm) != XTC_OK)   /* flush all dirty pages + fsync */
 			ok = 0;
-		/* Compact the log -- unless nothing was logged since the open,
-		 * when it still is the compacted dump of this base: rewriting it
-		 * reads the whole base (13 s on a cold TPC-C W=10 store).  Kept
-		 * only if its end is known, so the next open need not scan it
-		 * (an open that scanned the log does not know it). */
-		if (ok && g_xwal != NULL &&
-		    (g_open_lsn == 0 || wal_durable_lsn(g_xwal) != g_open_lsn ||
-		    wal_get_tail(g_xwal, &tail) != XTC_OK) &&
-		    xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal,
-		    g_xwal_path) != XTC_OK)
+		/* A page the close could not read (GC's walk, the reap) may be
+		 * one the next open would trust: refill the page file instead. */
+		if (xstore_read_errors() != rderr)
 			ok = 0;
-		/* Where the compacted log ends, for the next open (no scan). */
-		if (ok && g_xwal != NULL)
-			(void)wal_get_tail(g_xwal, &tail);
 		bm_set_wal_flush(g_xbm, NULL, NULL);   /* drop the hook before closing the log */
 	}
 	xstore_set_wal(NULL);
@@ -1001,10 +936,6 @@ sx_storage_close(void)
 		 * they are trusted exactly when it is. */
 		bt_set_ext(g_xbt, SX_SUP_IDX, xstore_index_trust_tag(g_xbt));
 		bt_set_ext(g_xbt, SX_SUP_IDX_GARB, garb);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_OK, tail.valid ? 1 : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_END, tail.valid ? tail.end : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_LAST, tail.valid ? tail.last_off : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_LSN, tail.valid ? tail.max_lsn : 0);
 		bt_set_meta(g_xbt, 1, xstore_clock());  /* base is consistent up to here */
 		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK)
 			ok = 0;                    /* marker may be torn: next open rebuilds */

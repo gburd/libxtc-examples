@@ -131,7 +131,7 @@ unlink_store(const char *path)
 {
 	char p[320];
 	unlink(path);
-	snprintf(p, sizeof p, "%s-wal", path); unlink(p);
+	t_store_rm(path);
 	snprintf(p, sizeof p, "%s.dwb", path); unlink(p);
 }
 

@@ -24,8 +24,8 @@ struct wal;
  *	CREATE VIRTUAL TABLE t USING xstore;
  * creates a t(k INTEGER PRIMARY KEY, v) table whose rows live in `bt`
  * (the cooling buffer pool) rather than in SQLite's built-in B-tree.
- * NB: until the row log's flush lands, every row is also held in memory
- * (the row log, loaded at open), so the store is not larger than RAM. */
+ * Each row's current version is also in the row log: the rows committed
+ * since its last flush in memory, the rest in run files. */
 int xstore_register(struct xsql *db, bt_t *bt);
 /* Native registration: the only connection model.  Wires the ctx +
  * g_dbmap mapping over the shared engine B-tree `bt` (no vtab module /
@@ -79,6 +79,46 @@ int  xstore_ddl_lock(void);
 void xstore_ddl_unlock(void);
 void xstore_quiesce_end(void);
 
+/*
+ * The row log's durable stage (STORAGE_DESIGN 7.4, 9.2).  The WAL is a
+ * segmented log in directory `dir`, which also holds the MANIFEST and
+ * the run files.  xstore_rowlog_open gives `bt` a row log over the
+ * manifest's runs and replays its nursery: every committed frame of the
+ * WAL from the manifest's flush boundary.  fill_tree 1 (a fresh page
+ * file) also puts every current version into the tree, which still
+ * holds them in phase (b) for the snapshot reads.  *clock (optional)
+ * gets the highest commit stamp the replay saw.  Call before the log is
+ * opened for append, with no connection on bt.  XTC_OK, or the
+ * manifest's or the replay's error (the store is not usable).
+ *
+ * xstore_rowlog_flush moves the nursery into a run at level n0, with
+ * the flush boundary computed under the commit lock from the commits in
+ * flight (each records wal_end_wa() when it is linked), and raises the
+ * WAL release boundary to min(flush boundary, the first spill record of
+ * a live STEAL transaction).  A failure after the manifest's rename
+ * fail-stops the log.  XTC_OK (an empty nursery too), or an error with
+ * the nursery kept (frozen) for a later retry.  One flusher at a time;
+ * commits run meanwhile.
+ */
+int  xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
+         uint64_t *clock);
+int  xstore_rowlog_flush(bt_t *bt);
+/* Rows in the nursery (0 with no row log). */
+uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
+/* Test hook: runs at each step of xstore_rowlog_flush and of the open's
+ * replay (a crash test kills itself there).  NULL disarms.  A flush
+ * passes XS_RLFLUSH_BEGIN, then the manifest's steps (MF_STEP_*,
+ * manifest.h: frozen, run written, MANIFEST.tmp written, renamed,
+ * frozen delta dropped), then XS_RLFLUSH_INSTALLED and
+ * XS_RLFLUSH_RELEASED; the replay XS_RLREPLAY_FRAME per WAL frame and
+ * XS_RLREPLAY_FILL before it refills a fresh page file. */
+#define XS_RLFLUSH_BEGIN     11  /* before the boundary and the freeze */
+#define XS_RLFLUSH_INSTALLED 12  /* the run is installed, before release */
+#define XS_RLFLUSH_RELEASED  13  /* the WAL release boundary raised */
+#define XS_RLREPLAY_FRAME    21  /* a WAL frame replayed */
+#define XS_RLREPLAY_FILL     22  /* before the page file is refilled */
+void xstore_rowlog_flush_hook(void (*fn)(int step));
+
 /* Recover the B-tree from the log at `wal_path`: replay every committed
  * transaction's versions (idempotent -- version keys are immutable),
  * and advance the commit clock past the highest recovered timestamp.
@@ -109,27 +149,6 @@ void xstore_register_smo(int enable);
 /* In-WAL checkpoint: compact the log to a CHECKPOINT record plus a dump
  * of the live tree, bounding it.  Call only when commits are quiesced. */
 int xstore_checkpoint_wal(bt_t *bt, struct wal *w, const char *wal_path);
-
-/* Online in-WAL checkpoint: the same compacted log as
- * xstore_checkpoint_wal, but commits are quiesced only to take the start
- * point and to swap files, not for the dump (see xstore.c).  Call from a
- * proc or off a loop, NOT quiesced.  *tail (optional) receives the live
- * log frames copied after the dump: every frame made durable between the
- * start point and the quiesced finish, which copies the rest, so at least
- * one per commit acknowledged in that window.  The live log is unchanged
- * on error. */
-int xstore_checkpoint_wal_online(bt_t *bt, struct wal *w, const char *wal_path,
-    uint64_t *tail);
-/* Test hook: fn() runs inside each online checkpoint, on its caller,
- * after the dump and the catch-up rounds and before the quiesced finish,
- * with commits running.  A commit acknowledged while fn() runs is copied
- * by the finish alone, and counts in *tail.  NULL disarms.  Note that
- * the hook is one for the process. */
-void xstore_checkpoint_online_hook(void (*fn)(void));
-/* Make a running (and any later) online checkpoint give up promptly and
- * leave the live log as it is: set before stopping the engine; cleared
- * when the storage procs start. */
-void xstore_checkpoint_cancel(int on);
 
 /*
  * Fuzzy (ARIES-style) checkpoint -- O(dirty), not O(live-data).  Instead

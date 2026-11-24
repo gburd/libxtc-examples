@@ -280,7 +280,7 @@ main(void)
 
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(g_path); unlink(wal); unlink(dwb);
+	t_store_rm(g_path); unlink(dwb);
 	if (g_fail) { fprintf(stderr, "FAIL: test_intents_thread\n"); return 1; }
 	printf("  ok   row intents wait on plain threads as on fibers\n");
 	return 0;

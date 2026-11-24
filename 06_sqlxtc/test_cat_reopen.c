@@ -163,7 +163,7 @@ main(void)
 	CK(one(h, "SELECT count(*) FROM b") == 0);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path); unlink(wal); unlink(dwb);
+	t_store_rm(path); unlink(dwb);
 	if (g_fail) { fprintf(stderr, "FAIL: test_cat_reopen\n"); return 1; }
 	printf("  ok   a reopened store resolves tables without scanning the catalog tree\n");
 	return 0;

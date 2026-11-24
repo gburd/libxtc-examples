@@ -27,9 +27,9 @@
  *	A RID no delta holds is looked up in the runs of the attached
  *	manifest (rl_attach), newest first.  Rows of the delta stay resident
  *	until a flush writes them to a run (rl_flush); there is no row cache
- *	yet (phase e).  NB: until the store's flush lands (phase b's
- *	durability half), every row of every table is held in the delta and
- *	loaded at open: memory and open time grow with the tables.
+ *	yet (phase e).  NB: a row log loaded from a tree (rl_create plus
+ *	rl_install of every row, no manifest) holds every row in the delta;
+ *	the engine's is attached to a manifest and flushed.
  */
 
 #ifndef SQLXTC_ROWLOG_H
@@ -147,6 +147,8 @@ int  rl_install_fail_at(int n);
 /* The installed manifest's flush boundary (0 when not attached), and the
  * rows in the nursery. */
 uint64_t rl_boundary(const rowlog_t *rl);
+/* 1 once the attached manifest fail-stopped (mf_failed). */
+int  rl_manifest_failed(const rowlog_t *rl);
 uint64_t rl_nursery_rows(rowlog_t *rl);
 
 /* Versions held, and record bytes held (frame memory, approximately). */
