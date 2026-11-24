@@ -503,10 +503,10 @@ sx_wal_flush_cb(void *ctx, uint64_t lsn)
  * reader gets an error, not the page.  A commit's log frame is durable
  * before it is applied, so a commit whose apply hit the bad page is in
  * the log but not in the base, and the base must never be trusted again:
- * with the log failed, every later commit is refused, no checkpoint
- * replaces the log, and sx_storage_close sets no clean flag.  The next
- * open rebuilds the page file from the complete log, which repairs the
- * damage.
+ * with the log failed, every later commit is refused, no flush runs,
+ * and sx_storage_close sets no clean flag.  The next open refills the
+ * page file from the row log (its runs and the nursery the log holds),
+ * which repairs the damage.
  */
 static void
 sx_cksum_cb(void *ctx, bm_pid_t pid)
@@ -1096,10 +1096,10 @@ void
 sx_storage_abandon(void)
 {
 	/* Crash simulation: stop the background procs, then drop all state
-	 * WITHOUT a checkpoint or a clean marker.  Dirty pages are lost
-	 * (bm_destroy does not flush); the log is closed but NOT truncated,
-	 * so it keeps the full durable history.  The next open finds no
-	 * marker and rebuilds the tree from the log. */
+	 * WITHOUT a flush or a clean marker.  Dirty pages are lost
+	 * (bm_destroy does not flush); the log and the runs stay as they
+	 * are on disk.  The next open finds no marker, replays the nursery
+	 * and refills the page file from the row log. */
 	if (g_xrunning) {
 		sx_sw_stop();
 		sx_ckpt_stop();

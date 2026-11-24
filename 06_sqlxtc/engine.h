@@ -116,18 +116,22 @@ int  sx_storage_proc_pid(int which, struct xtc_pid *out);
 void sx_storage_on_failure(void (*fn)(const char *what, void *arg),
     void *arg);
 void sx_storage_quiesce(void);
-/* Clean shutdown: flush, compact the log, mark the base clean.  Returns
- * SX_OK, or SX_ERROR if any flush/sync/compaction failed -- the base is
- * then NOT marked clean and the next open replays the log. */
+/* Clean shutdown: write the page file's dirty pages, sync it, record
+ * the log's end and mark the page file clean.  The row log needs
+ * nothing (its runs are durable and the log holds its nursery).
+ * Returns SX_OK, or SX_ERROR if any write or sync failed, or the log
+ * had fail-stopped -- the page file is then NOT marked clean and the
+ * next open refills it from the row log. */
 int  sx_storage_close(void);
-/* Drop all in-memory engine state WITHOUT a checkpoint or clean marker,
- * simulating a crash (dirty pages lost, the log left intact and
- * durable).  The next sx_storage_open rebuilds the tree from the full
- * log.  Intended for crash-recovery tests. */
+/* Drop all in-memory engine state WITHOUT a flush or clean marker,
+ * simulating a crash (dirty pages lost, the log and the runs left as
+ * they are on disk).  The next sx_storage_open replays the nursery from
+ * the log and refills the page file from the row log.  Intended for
+ * crash-recovery tests. */
 void sx_storage_abandon(void);
 /* Opens that found the cleanly closed base failing a page checksum (the
- * open reads every row page to load the row log, and the index
- * catalog) and rebuilt it from the log instead. */
+ * open's one descent to the first index leaf reads it) and refilled it
+ * from the row log instead. */
 uint64_t sx_storage_cksum_rebuilds(void);
 /* Buffer-pool statistics of the open store (zeroed when closed). */
 struct bm_stats;
