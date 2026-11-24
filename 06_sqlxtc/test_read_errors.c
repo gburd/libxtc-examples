@@ -79,6 +79,7 @@
 #include "xstore.h"
 #include "xtc.h"
 #include "wal.h"
+#include "rowlog.h"
 #include "t_tmp.h"
 
 #define PAGE_SZ 4096
@@ -906,6 +907,61 @@ case_gc_restart(void)
 	    "deleted row to come back at a restart\n", errs);
 }
 
+/* 9, the engine: a row-log install that fails (out of memory) after the
+ * commit's log record is durable.  The commit has happened: it reports
+ * success, the store fail-stops (writes refused), and after a crash the
+ * next open has the row, through its index too.  Once for an autocommit
+ * INSERT, once for a COMMIT. */
+static void
+case_install(void)
+{
+	static const char *const how[2] = { "INSERT INTO i VALUES(2, 20)",
+		"COMMIT" };
+	char path[256], walp[300];
+	sx_db *h = NULL;
+	int t, fd;
+	t_tmpl(path, sizeof path, "sqlxtc-read-errors-install");
+	fd = mkstemp(path);
+	if (fd < 0) { g_fail = 1; return; }
+	close(fd);
+	snprintf(walp, sizeof walp, "%s-wal", path);
+	for (t = 0; t < 2; t++) {
+		unlink(path); unlink(walp);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(sx_exec(h, "CREATE TABLE i(k INTEGER PRIMARY KEY, v INTEGER)",
+		    NULL) == SX_OK);
+		CK(sx_exec(h, "CREATE INDEX i_v ON i(v)", NULL) == SX_OK);
+		CK(sx_exec(h, "INSERT INTO i VALUES(1, 10)", NULL) == SX_OK);
+		if (t == 1) {
+			CK(sx_exec(h, "BEGIN", NULL) == SX_OK);
+			CK(sx_exec(h, "INSERT INTO i VALUES(2, 20)", NULL) ==
+			    SX_OK);
+		}
+		(void)rl_install_fail_at(1);
+		if (sx_exec(h, how[t], NULL) != SX_OK) {
+			fprintf(stderr, "  %s: a durable commit reported \"%s\"\n",
+			    how[t], sx_errmsg(h));
+			g_fail = 1;
+		}
+		(void)rl_install_fail_at(0);
+		CK(xstore_wal_failed() == 1);
+		CK(sx_exec(h, "INSERT INTO i VALUES(3, 30)", NULL) != SX_OK);
+		sx_close(h);
+		sx_storage_abandon();
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(one_int(h, "SELECT count(*) FROM i") == 2);
+		CK(one_int(h, "SELECT count(*) FROM i WHERE v = 20") == 1);
+		CK(one_int(h, "SELECT count(*) FROM i WHERE v + 0 = 20") == 1);
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+	}
+	unlink(path); unlink(walp);
+	printf("  ok   read errors: a failed row-log install after a durable "
+	    "commit reports it, fail-stops, and the next open has it\n");
+}
+
 /* 7, the engine: sx_storage_open with the n-th catalog read failing. */
 static void
 case_open(void)
@@ -1000,6 +1056,7 @@ main(void)
 	unlink(path); unlink(logp);
 	case_open();
 	case_gc_restart();
+	case_install();
 	if (g_fail) return 1;
 	printf("test_read_errors: OK\n");
 	return 0;

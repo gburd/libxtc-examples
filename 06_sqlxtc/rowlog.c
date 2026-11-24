@@ -302,6 +302,22 @@ rl_run_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 	return 1;
 }
 
+static int g_install_failat;  /* test hook: the install to fail, 1-based */
+
+int
+rl_install_fail_at(int n)
+{
+	return xtc_atomic_exchange_i32(&g_install_failat, n, xtc_mo_relaxed);
+}
+
+/* Should this install fail as out of memory (rl_install_fail_at)? */
+static int
+rl_install_fault(void)
+{
+	return xtc_atomic_load_i32(&g_install_failat, xtc_mo_relaxed) > 0 &&
+	    xtc_atomic_fetch_sub_i32(&g_install_failat, 1, xtc_mo_relaxed) == 1;
+}
+
 int
 rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
     uint8_t flags, const void *rec, uint32_t len, uint64_t expect)
@@ -315,7 +331,7 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 
 	if (ts == 0)
 		return XTC_E_INVAL;
-	if ((f = xtc_malloc(sizeof *f + len)) == NULL)
+	if (rl_install_fault() || (f = xtc_malloc(sizeof *f + len)) == NULL)
 		goto oom;
 	f->tid = tid;
 	f->rid = rid;

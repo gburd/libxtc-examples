@@ -139,6 +139,9 @@ int  rl_flush(rowlog_t *rl, uint64_t (*boundary_fn)(void *ctx), void *bctx);
 /* Test hook: the n-th row the next flushes write fails (the run is
  * abandoned, the delta stays frozen); 0 disarms.  Returns the old n. */
 int  rl_flush_fail_at(int n);
+/* Test hook: the n-th rl_install from now fails as out of memory (the
+ * store goes broken, as a real one does); 0 disarms.  Returns the old n. */
+int  rl_install_fail_at(int n);
 /* The installed manifest's flush boundary (0 when not attached), and the
  * rows in the nursery. */
 uint64_t rl_boundary(const rowlog_t *rl);

@@ -2388,6 +2388,25 @@ xs_rl_put(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts, int deleted,
 	return rc < 0 ? rc : XTC_OK;
 }
 
+/*
+ * Install a committed version in the row log after its log record is
+ * durable and its tree write is done: the commit has happened, whatever
+ * the install does.  A failed install (out of memory: the row log is
+ * then broken, and every read of it fails) fail-stops the store, as a
+ * failed log write does, and taints the indexes, so the next open
+ * recovers the commit and rebuilds them.  The caller reports the commit
+ * as committed.
+ */
+static void
+xs_rl_put_committed(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
+    int deleted, const void *rec, int len)
+{
+	if (xs_rl_put(bt, tid, rid, ts, deleted, rec, len) == XTC_OK)
+		return;
+	xtc_atomic_store_i32(&g_idx_taint, 1, xtc_mo_release);
+	wal_fail_stop(g_xwal);
+}
+
 /* The newest committed version of (tableid, rowid): 1 with *v and up
  * to cap record bytes in rec, 0 if the row has none, or the XTC_E_*
  * code of a row log that cannot answer (not counted: the caller does,
@@ -5461,9 +5480,8 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
 	if (!deleted && n > 0) memcpy(buf + 1, blob, (size_t)n);
 	rc = bt_insert(bt, key, XS_VKLEN, buf, (uint16_t)(1 + (deleted ? 0 : n)))
 	    == XTC_OK ? SX_OK : SX_ERROR;
-	if (rc == SX_OK && xs_rl_put(bt, tableid, rowid, ts, deleted, blob, n) !=
-	    XTC_OK)
-		rc = SX_ERROR;
+	if (rc == SX_OK)
+		xs_rl_put_committed(bt, tableid, rowid, ts, deleted, blob, n);
 	/* Index entries go in BEFORE the commit leaves the in-flight set: a
 	 * concurrent UNIQUE check always sees one or the other. */
 	if (rc == SX_OK && idx)
@@ -7275,11 +7293,11 @@ xs_commit_ctx(xstore_ctx_t *cx)
 			buf[0] = w->deleted ? XS_F_DELETED : 0;
 			if (!w->deleted && w->len) memcpy(buf + 1, w->data, w->len);
 			if (bt_insert(cx->bt, key, XS_VKLEN, buf,
-			    (uint16_t)(1 + (w->deleted ? 0 : w->len))) != XTC_OK ||
-			    xs_rl_put(cx->bt, w->tableid, w->rowid, ts, w->deleted,
-			    w->data, (int)w->len) != XTC_OK)
+			    (uint16_t)(1 + (w->deleted ? 0 : w->len))) != XTC_OK)
 				rc = SX_ERROR;
 			else {
+				xs_rl_put_committed(cx->bt, w->tableid, w->rowid,
+				    ts, w->deleted, w->data, (int)w->len);
 				xs_idx_maintain_ts(cx->bt, w->tableid, w->rowid,
 				    w->data, w->deleted ? 0 : (int)w->len, w->deleted,
 				    prelen > 0 ? pre : NULL, prelen, ts);
