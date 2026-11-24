@@ -323,6 +323,11 @@ int  wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
  * directory: no segment is opened or checked. */
 void wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi);
 
+/* fsync the directory holding `path` (its parent), so a rename into it,
+ * or a file or directory created in it, is durable.  Best effort: an
+ * error is ignored. */
+void wal_sync_dir(const char *path);
+
 /* Ask the writer to flush any pending batch and exit.  Call once all
  * committers are done so the loop can drain. */
 int  wal_writer_stop(wal_t *w);

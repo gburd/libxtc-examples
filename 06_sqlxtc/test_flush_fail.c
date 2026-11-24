@@ -27,6 +27,9 @@
  *	           twice its bound the log fail-stops, every later write is
  *	           refused with the read-only I/O error, and after a crash
  *	           every acknowledged row is there.
+ *	The first open of t_dirsync's new store also checks that the WAL
+ *	directory's name is durable when the open returns: its parent was
+ *	fsynced after the mkdir (mkdir and fsync are interposed).
  *	fsync is interposed: once armed (by the flush's step hook, when
  *	MANIFEST.tmp is written), the next fsync of a directory, the one
  *	after the rename, fails with EIO.  The run is bounded by alarm(120).
@@ -51,12 +54,15 @@
 #include "t_tmp.h"
 
 static int g_dirsync_fail;   /* 1: fail the next fsync of a directory */
+static struct stat g_wal_parent; /* parent of a new "-wal" directory */
+static int g_wal_mkdir_pending;  /* made, parent not fsynced since */
 
 int
 fsync(int fd)
 {
 	static int (*real)(int);
 	struct stat sb;
+	int rc;
 
 	if (real == NULL)
 		*(void **)&real = dlsym(RTLD_NEXT, "fsync");
@@ -65,7 +71,35 @@ fsync(int fd)
 		errno = EIO;
 		return -1;
 	}
-	return real(fd);
+	rc = real(fd);
+	if (rc == 0 && g_wal_mkdir_pending && fstat(fd, &sb) == 0 &&
+	    sb.st_dev == g_wal_parent.st_dev && sb.st_ino == g_wal_parent.st_ino)
+		g_wal_mkdir_pending = 0;
+	return rc;
+}
+
+/* A new store's WAL directory: its name is durable only once its parent
+ * is fsynced (POSIX does not order a mkdir before a later fsync of
+ * another file). */
+int
+mkdir(const char *path, mode_t mode)
+{
+	static int (*real)(const char *, mode_t);
+	char parent[300], *slash;
+	size_t n = strlen(path);
+
+	if (real == NULL)
+		*(void **)&real = dlsym(RTLD_NEXT, "mkdir");
+	if (real(path, mode) != 0)
+		return -1;
+	snprintf(parent, sizeof parent, "%s", path);
+	if (n > 4 && strcmp(path + n - 4, "-wal") == 0 &&
+	    (slash = strrchr(parent, '/')) != NULL) {
+		*slash = '\0';
+		if (stat(parent, &g_wal_parent) == 0)
+			g_wal_mkdir_pending = 1;
+	}
+	return 0;
 }
 
 /* The flush's step hook: arm the fault once MANIFEST.tmp is durable. */
@@ -147,6 +181,7 @@ t_dirsync(const char *path)
 
 	t_store_rm(path);
 	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(g_wal_parent.st_ino != 0 && g_wal_mkdir_pending == 0);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	if (h == NULL)
 		return;

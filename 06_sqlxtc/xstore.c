@@ -11770,8 +11770,13 @@ xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
 		    "MANIFEST");
 		return XTC_E_IO;
 	}
-	/* The store's directory: created by the first open. */
-	if (xtc_fs_mkdir(dir) != XTC_OK && !xtc_fs_exists(dir))
+	/* The store's directory: created by the first open, and its name
+	 * made durable in its parent before the MANIFEST and the first
+	 * segment go in it (POSIX does not order a mkdir before a later
+	 * fsync of some other file). */
+	if (xtc_fs_mkdir(dir) == XTC_OK)
+		wal_sync_dir(dir);
+	else if (!xtc_fs_exists(dir))
 		return XTC_E_IO;
 	if ((rc = rl_create(&rl)) != XTC_OK)
 		return rc;

@@ -762,8 +762,6 @@ wal_dio_job(void *arg)
 
 /* ---- segments (wal_opts_t.segment_bytes) ---- */
 
-static void wal_sync_dir(const char *path);
-
 #define WAL_SEG_FMT "%s/wal-%08u.log"
 
 /* The path of segment `seg` of the log in `dir`. */
@@ -2354,8 +2352,7 @@ wal_rebind_at(wal_t *w, const char *path, off_t off, uint64_t lsn)
 	return XTC_OK;
 }
 
-/* fsync the directory holding `path`, so a rename into it is durable. */
-static void
+void
 wal_sync_dir(const char *path)
 {
 	char dir[1100];
