@@ -37,7 +37,15 @@
  *	      for a flush of its own; the second waits for the first, and
  *	      after a crash every acknowledged row is there and the store
  *	      opens.  Without the lock the second works on the first's
- *	      frozen delta at the same time.
+ *	      frozen delta at the same time;
+ *	  (6) the boundary's two reads (every in-flight entry's address and
+ *	      the WAL end) happen at one instant, under the commit lock: the
+ *	      flush is held right after it releases that lock
+ *	      (XS_RLFLUSH_BOUNDARY) until a commit has entered the registry
+ *	      and logged its frame, which then parks until the freeze so its
+ *	      rows go to the new delta.  After a crash it must be there.  A
+ *	      WAL end read after the unlock would put the boundary past its
+ *	      frame, and the replay would skip it.
  */
 
 #include <stdio.h>
@@ -373,6 +381,108 @@ two_flushers(void)
 	(void)sx_storage_close();
 }
 
+/* (6): the window between the boundary's lock release and the freeze. */
+static int g_n10_armed, g_n10_open, g_n10_parked, g_n10_frozen, g_n10_crc = 99;
+
+static void
+n10_flush_hook(int step)
+{
+	int ms;
+
+	if (step == MF_STEP_FROZEN && xtc_atomic_load_i32(&g_n10_open,
+	    xtc_mo_seq_cst)) {
+		xtc_atomic_store_i32(&g_n10_frozen, 1, xtc_mo_seq_cst);
+		return;
+	}
+	if (step != XS_RLFLUSH_BOUNDARY || !xtc_atomic_load_i32(&g_n10_armed,
+	    xtc_mo_seq_cst))
+		return;
+	xtc_atomic_store_i32(&g_n10_armed, 0, xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_n10_open, 1, xtc_mo_seq_cst);
+	for (ms = 0; ms < 60000 && !xtc_atomic_load_i32(&g_n10_parked,
+	    xtc_mo_seq_cst); ms++)
+		(void)xtc_proc_sleep(1000LL * 1000);
+}
+
+static void
+n10_commit_hook(int phase)
+{
+	int zero = 0, ms;
+
+	if (phase != XS_ICOMMIT_LOGGED || !xtc_atomic_load_i32(&g_n10_open,
+	    xtc_mo_seq_cst) || !xtc_atomic_cas_i32(&g_n10_parked, &zero, 1,
+	    xtc_mo_seq_cst, xtc_mo_seq_cst))
+		return;
+	for (ms = 0; ms < 60000 && !xtc_atomic_load_i32(&g_n10_frozen,
+	    xtc_mo_seq_cst); ms++)
+		(void)xtc_proc_sleep(1000LL * 1000);
+}
+
+static void
+n10_flusher(void *arg)
+{
+	(void)arg;
+	CK(sx_storage_checkpoint() == SX_OK);
+	while (xtc_atomic_load_i32(&g_n10_crc, xtc_mo_seq_cst) == 99)
+		(void)xtc_proc_sleep(1000LL * 1000);
+	sx_storage_quiesce();
+}
+
+static void
+n10_committer(void *arg)
+{
+	sx_db *h = NULL;
+
+	(void)arg;
+	while (!xtc_atomic_load_i32(&g_n10_open, xtc_mo_seq_cst))
+		(void)xtc_proc_sleep(1000LL * 1000);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	/* Two rows: an implicit transaction, so the commit hook runs. */
+	xtc_atomic_store_i32(&g_n10_crc, h == NULL ? SX_ERROR :
+	    sx_exec(h, "INSERT INTO n10 VALUES(1, 1), (2, 2)", NULL),
+	    xtc_mo_seq_cst);
+	sx_close(h);
+}
+
+static void
+boundary_instant(void)
+{
+	xtc_loop_t *loop = NULL;
+	xtc_proc_opts_t po = { .size = sizeof(xtc_proc_opts_t), .name = "n10f" };
+	xtc_pid_t pid;
+	sx_db *h = NULL;
+
+	CK(sx_storage_open(g_path, 2048) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE n10(k INTEGER PRIMARY KEY, v INTEGER)",
+	    NULL) == SX_OK);
+	CK(sx_exec(h, "INSERT INTO n10 VALUES(0, 0)", NULL) == SX_OK);
+	sx_close(h);
+	xtc_atomic_store_i32(&g_n10_armed, 1, xtc_mo_seq_cst);
+	xstore_rowlog_flush_hook(n10_flush_hook);
+	xstore_implicit_commit_hook(n10_commit_hook);
+	if (xtc_loop_create(&loop) != XTC_OK) { g_fail = 1; return; }
+	CK(sx_storage_run(loop) == SX_OK);
+	(void)xtc_proc_spawn(loop, n10_flusher, NULL, &po, &pid);
+	po.name = "n10c";
+	(void)xtc_proc_spawn(loop, n10_committer, NULL, &po, &pid);
+	CK(xtc_loop_run(loop) == XTC_OK);
+	xtc_loop_destroy(loop);
+	xstore_rowlog_flush_hook(NULL);
+	xstore_implicit_commit_hook(NULL);
+	CK(xtc_atomic_load_i32(&g_n10_parked, xtc_mo_seq_cst) == 1);
+	CK(xtc_atomic_load_i32(&g_n10_crc, xtc_mo_seq_cst) == SX_OK);
+	sx_storage_abandon();
+	CK(sx_storage_open(g_path, 2048) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM n10") == 3);
+	printf("  boundary instant: a commit logged after the boundary's "
+	    "read and installed after the freeze: %lld of 3 rows after a "
+	    "crash\n", (long long)one(h, "SELECT count(*) FROM n10"));
+	sx_close(h);
+	(void)sx_storage_close();
+}
+
 static int64_t
 one(sx_db *h, const char *sql)
 {
@@ -474,6 +584,8 @@ main(void)
 	stop_during_checkpoint();
 	/* (5) a second flusher while one is held mid-flush */
 	two_flushers();
+	/* (6) a commit in the window after the boundary's lock is released */
+	boundary_instant();
 
 	(void)sx_shutdown();
 	t_store_rm(g_path);

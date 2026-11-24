@@ -130,12 +130,14 @@ int  xstore_rowlog_flush_due(bt_t *bt, uint64_t max_rows, uint64_t max_bytes);
 uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
 /* Test hook: runs at each step of xstore_rowlog_flush and of the open's
  * replay (a crash test kills itself there).  NULL disarms.  A flush
- * passes XS_RLFLUSH_BEGIN, then the manifest's steps (MF_STEP_*,
+ * passes XS_RLFLUSH_BEGIN, XS_RLFLUSH_BOUNDARY once the boundary is
+ * read and the commit lock released, then the manifest's steps (MF_STEP_*,
  * manifest.h: frozen, run written, MANIFEST.tmp written, renamed,
  * frozen delta dropped), then XS_RLFLUSH_INSTALLED and
  * XS_RLFLUSH_RELEASED; the replay XS_RLREPLAY_FRAME per WAL frame and
  * XS_RLREPLAY_FILL before it refills a fresh page file. */
 #define XS_RLFLUSH_BEGIN     11  /* before the boundary and the freeze */
+#define XS_RLFLUSH_BOUNDARY  14  /* the boundary read, the lock released */
 #define XS_RLFLUSH_INSTALLED 12  /* the run is installed, before release */
 #define XS_RLFLUSH_RELEASED  13  /* the WAL release boundary raised */
 #define XS_RLREPLAY_FRAME    21  /* a WAL frame replayed */

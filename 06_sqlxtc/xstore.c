@@ -11399,6 +11399,8 @@ xs_wal_end(void)
  * replay always reads it, and the clock then is past every commit below
  * the boundary, whose segments retention may delete.
  */
+static void xs_rl_step(int step);
+
 static uint64_t
 xs_flush_boundary(void *ctx)
 {
@@ -11422,6 +11424,7 @@ xs_flush_boundary(void *ctx)
 	b = kd_flush_boundary(wa, n, b);
 	clk = xtc_atomic_load_u64(&g_xclock, xtc_mo_relaxed);
 	xs_commit_unlock();
+	xs_rl_step(XS_RLFLUSH_BOUNDARY);
 #if XTC_DST_BUG(XTC_DST_BUG_FLUSHBND)
 	b = wal_end_wa(g_xwal);   /* planted: ignore the commits in flight */
 #endif
