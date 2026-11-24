@@ -305,6 +305,22 @@ empty page file starts a new store.  A store from before the row log
 the open fails with an error naming that format, changes nothing, and
 does not convert it.
 
+What an operator does after a refusal.  The refusal names its cause
+and leaves every file as it was, so each step below can be tried and
+undone.  A <store>-wal directory that is missing, or has no MANIFEST:
+put it back (from wherever it went, or a backup) and the store opens
+with every row.  To accept the loss instead, remove the page file: an
+absent page file starts a new, empty store, since the rows were in the
+directory.  A clean-closed store whose log ends short of the tail its
+close recorded: restore the missing segments, or, to accept losing the
+commits in them, truncate the page file to 0 bytes; the open then
+refills it from the row log that is left and runs with what that log
+holds.  A missing segment that holds the flush boundary (after a
+crash, or with the MANIFEST kept and the segments gone): only
+restoring the segment opens the store.  The runs alone cannot be
+opened by this build, so the choice is to restore it or to move the
+store aside and start a new one.
+
 A failed or short log write or fdatasync fail-stops the log: every
 commit in that batch gets XTC_E_IO (the client sees an I/O error), and
 every later write is refused until restart.  A commit is acked only
