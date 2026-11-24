@@ -9,7 +9,10 @@
  *	table.  SQLite parses/plans/runs the VDBE; rows live in our
  *	on-disk B-tree (bufmgr cooling pool).  The working set is sized
  *	far larger than the buffer pool, so the test exercises eviction
- *	and reload DURING SQL scans -- the larger-than-RAM proof.
+ *	and reload DURING SQL scans.  NB: while the row log holds every
+ *	row in memory (until its flush lands), the scans read the row log
+ *	and page much less (9 loads, not 260), so this proves less than a
+ *	larger-than-RAM store until then.
  *
  *	No daemon; standalone (plain asserts + printf).  Runs the SQL off
  *	a loop (the bufmgr does synchronous I/O off-loop) and again ON a

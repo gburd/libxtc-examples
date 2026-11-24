@@ -27,7 +27,9 @@
  *	A RID no delta holds is looked up in the runs of the attached
  *	manifest (rl_attach), newest first.  Rows of the delta stay resident
  *	until a flush writes them to a run (rl_flush); there is no row cache
- *	yet (phase e).
+ *	yet (phase e).  NB: until the store's flush lands (phase b's
+ *	durability half), every row of every table is held in the delta and
+ *	loaded at open: memory and open time grow with the tables.
  */
 
 #ifndef SQLXTC_ROWLOG_H

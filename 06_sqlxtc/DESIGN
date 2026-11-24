@@ -296,6 +296,16 @@ survives a crash through the WAL.  Each table's rows are versioned;
 storage column 0 is the integer rowid (a table with no explicit primary
 key gets a hidden synthetic rowid column).
 
+Every version of a row is a tree key (table, rowid, commit stamp).  Each
+row's current version is also held in the row log (rowlog.c, over the
+keydir: keydir.c, with runs on disk, run.c, and their Elias-Fano index,
+ef.c), and every current-version read goes there: point reads, scans,
+the write-write and SSI checks, pre-images and the catalog.  A read at
+an older snapshot than a row's current version reads the tree.  This is
+the half-converted state of the storage redesign: until the row log's
+flush lands, every row of every table is held in memory and loaded from
+the tree at open, so the store is not larger than RAM in this state.
+
 The engine provides:
 
   - a transaction per connection, snapshot isolation with first-
@@ -439,6 +449,12 @@ Outside the in-process suite:
     bufmgr.c/.h     the cooling buffer pool (async page I/O, double-write)
     wal.c/.h        the write-ahead log and group-commit writer
     xlog.c/.h       the ARIES log-record codec
+    rowlog.c/.h     the row log: every row's current version
+    keydir.c/.h     the row log's key directory (active and frozen deltas,
+                    runs)
+    run.c/.h        a sorted run of rows on disk
+    ef.c/.h         Elias-Fano chunks, a run's static key index
+    manifest.c/.h   the row log's manifest of runs and flush boundary
     mvcc.c/.h       the sharded MVCC / 2PC scale-out experiment (standalone)
 
   Generated / vendored

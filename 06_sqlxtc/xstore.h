@@ -23,8 +23,9 @@ struct wal;
  * shared engine B-tree `bt`.  Thereafter:
  *	CREATE VIRTUAL TABLE t USING xstore;
  * creates a t(k INTEGER PRIMARY KEY, v) table whose rows live in `bt`
- * (the cooling buffer pool, larger-than-RAM capable) rather than in
- * SQLite's built-in B-tree. */
+ * (the cooling buffer pool) rather than in SQLite's built-in B-tree.
+ * NB: until the row log's flush lands, every row is also held in memory
+ * (the row log, loaded at open), so the store is not larger than RAM. */
 int xstore_register(struct xsql *db, bt_t *bt);
 /* Native registration: the only connection model.  Wires the ctx +
  * g_dbmap mapping over the shared engine B-tree `bt` (no vtab module /
@@ -176,7 +177,8 @@ uint64_t xstore_undo_clrs(void);
  *
  * A read-only MVCC snapshot scan over one table's rows, driven WITHOUT
  * a SQLite connection or the VDBE: the vectorized executor uses this to
- * read rows directly from the B-tree, applying the same snapshot
+ * read rows directly from the store (the row log, and the tree for a
+ * version older than a row's current one), applying the same snapshot
  * visibility (newest non-tombstone version per rowid with commit_ts <=
  * snap) the vtab cursor applies.  The row payload is returned as the
  * engine's record bytes (see xstore's record codec); column 0 is the
@@ -220,9 +222,10 @@ xstore_scan_t *xstore_scan_open_txn(struct xsql *db, const char *table,
  * The table's resolved id is 0 (not found) -> open returns NULL. */
 int xstore_scan_next(xstore_scan_t *s, int64_t *rowid,
                      const uint8_t **rec, int *reclen);
-/* Test hook: the n-th cursor read (1-based) of a base-table scan from
- * now fails with XTC_E_IO, as a page read can; 0 disarms.  A read is a
- * cursor open, resume or step, or bringing back a spilled payload.  The
+/* Test hook: the n-th read (1-based) of a base-table scan from now fails
+ * with XTC_E_IO, as a page read can; 0 disarms.  A read is a row-log
+ * lookup (including the one that finds the end), a tree read of an older
+ * version, or bringing back a spilled payload.  The
  * scan's xstore_scan_next must then return < 0.  Returns the previous
  * setting: still positive when fewer reads ran.  Note that the count is
  * one for the process. */
@@ -259,7 +262,7 @@ uint64_t xstore_read_errors(void);
 
 void xstore_scan_close(xstore_scan_t *s);
 
-/* Base-table version keys examined by all storage scans so far (metric:
+/* Base-table rows examined by all storage scans so far, in the row log (metric:
  * tests assert a point statement visits O(1) rows, not O(table)). */
 uint64_t xstore_rows_visited(void);
 

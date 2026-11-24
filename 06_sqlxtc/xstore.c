@@ -10,8 +10,8 @@
  *	with multi-version concurrency control (MVCC) snapshot reads.
  *
  *	SQLite tokenizes/parses/plans/runs the VDBE; table I/O is
- *	redirected here, into our on-disk, larger-than-RAM-capable
- *	B-tree.  Reimplementing the amalgamation's internal btree.h is
+ *	redirected here, into our on-disk B-tree (larger than RAM once
+ *	the row log flushes: see the MVCC model below).  Reimplementing the amalgamation's internal btree.h is
  *	impractical; the virtual-table seam is the supported mechanism.
  *
  *	MVCC model (see
@@ -24,6 +24,13 @@
  *	snapshot S returns, per rowid, the newest version with
  *	commit_ts <= S that is not a tombstone; newer
  *	versions stand in for xmax.
+ *	Each row's CURRENT version is also held in the row log
+ *	(rowlog.c), and every current-version read (point reads, scans,
+ *	conflict checks, the catalog) goes there; the tree still holds
+ *	every version, and a read at an older snapshot falls back to it.
+ *	Until the row log's flush lands, every row of every table is held
+ *	in memory and loaded at open, so the store is not larger than RAM
+ *	in this state.
  *	Readers never block writers and writers never block readers.
  *
  *	A single global logical clock supplies commit timestamps and
@@ -3246,7 +3253,7 @@ static int xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap,
 /*
  * One step of the scan's visibility walk: 1 with the next visible row
  * past the last one resolved -- its rowid and stored value (flag byte
- * first, in c->val's staging) -- or 0 at the end (c->eof set).  The
+ * first, in c->stage) -- or 0 at the end (c->eof set).  The
  * walk follows the row log's current versions in rowid order; a row
  * whose current version is newer than the snapshot takes its visible
  * version from the tree (xs_point_get).  A read error ends the walk
@@ -3372,10 +3379,9 @@ struct xstore_scan {
 	int             ryw_held;        /* s->c holds a committed row not yet returned */
 	uint8_t         ryw_val[XS_VMAX]; /* staging for a wbuf payload */
 	/* Read-ahead (plain committed scans): visible rows copied out of the
-	 * tree in batches, each from ONE cursor resume, instead of one resume
-	 * (pin, shared latch, leaf binary search) and park per row.  The
-	 * first row is read alone (a point or LIMIT 1 read never fills a
-	 * batch); then batches grow 16, 32, .. XS_RA_MAX rows. */
+	 * row log's walk in batches.  The first row is read alone (a point
+	 * or LIMIT 1 read never fills a batch); then batches grow 16, 32,
+	 * .. XS_RA_MAX rows. */
 	struct xs_ra   *ra;
 	int             ra_n, ra_i, ra_want;
 	xstore_ctx_t   *err_cx;    /* connection a read error is reported to */
@@ -3851,7 +3857,7 @@ xstore_scan_next(xstore_scan_t *s, int64_t *rowid,
 	return xs_scan_end(s);
 }
 
-/* Base-table version keys examined by storage scans (the rows-visited
+/* Base-table rows examined by storage scans, in the row log (the rows-visited
  * metric: a point read touches O(1), a full scan O(table)).  Each scan
  * counts locally and publishes once at close. */
 static uint64_t g_rows_visited;
@@ -7014,8 +7020,8 @@ xs_ssi_validate_locked(xstore_ctx_t *cx)
 		return SX_OK;
 	/*
 	 * Outgoing edge: a key we read was overwritten by a transaction
-	 * that committed after our snapshot -- read straight from the
-	 * shared B-tree's version timestamps, so it sees every committer --
+	 * that committed after our snapshot -- read from the row log's
+	 * current version stamps, so it sees every committer --
 	 * or is being written by a commit still in flight (it holds a
 	 * timestamp newer than our snapshot but its versions may not be in
 	 * the tree yet).  The caller holds the commit lock, so the in-flight
