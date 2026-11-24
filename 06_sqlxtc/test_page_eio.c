@@ -14,11 +14,17 @@
  *	          byte-identical (or keep every row); 1.60-2.1.1 skipped the
  *	          failed insert, compacted the log over the short tree and
  *	          returned SX_OK.
- *	  read    a trusted reopen that reads the bad page (it loads every
- *	          row into the row log): the open is refused with the base
- *	          untrusted, or comes up with every row, and the restart
- *	          serves every row.  2.1.1, which read the page at a SELECT,
+ *	  read    a trusted reopen, then indexed SELECTs until one reads
+ *	          the bad page (an index leaf: the open reads none): that
+ *	          SELECT returns an error, never a wrong count, the read
+ *	          fail-stops the log as a checksum failure does
+ *	          (xstore_wal_failed() == 1), and the close does not mark the
+ *	          base clean, so the restart serves every row.  2.1.1
  *	          returned a bare XTC_E_INTERNAL and kept the base trusted.
+ *	  readopen a trusted reopen that reads the bad page itself (it loads
+ *	          every row into the row log): the open is refused with the
+ *	          base untrusted, or comes up with every row, and the
+ *	          restart serves every row.
  *	  close   a trusted reopen, one more commit, a clean close whose log
  *	          compaction reads the bad page: the close fails, the log is
  *	          byte-identical, and the documented repair (drop the page
@@ -156,9 +162,11 @@ fill_db(sx_db *h, int from, int to)
 	char sql[400];
 	int i, k;
 
-	if (from == 0)
+	if (from == 0) {
 		CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)",
 		       NULL) == SX_OK);
+		CK(sx_exec(h, "CREATE INDEX t_v ON t(v)", NULL) == SX_OK);
+	}
 	for (i = from; i < to; i++) {
 		k = to - from == ROWS ? from + (int)((i * 7919L) % ROWS) : i;
 		snprintf(sql, sizeof sql,
@@ -272,18 +280,86 @@ super_clean(void)
 	return (long)c;
 }
 
+/* SELECT count(*) FROM t WHERE v = <row k's value>: 1, or -1 on an
+ * error (*rc the sx_step result). */
+static long
+count_v(sx_db *h, int k, int *rc)
+{
+	char sql[400];
+	sx_stmt *st = NULL;
+	long n = -1;
+
+	snprintf(sql, sizeof sql, "SELECT count(*) FROM t WHERE v = "
+	    "'ROW%05d-%0180d'", k, 0);
+	*rc = SX_ERROR;
+	if (sx_prepare(h, sql, -1, &st, NULL) != SX_OK)
+		return -1;
+	*rc = sx_step(st);
+	if (*rc == SX_ROW)
+		n = (long)sx_column_int64(st, 0);
+	sx_finalize(st);
+	return n;
+}
+
+/* A trusted reopen, then indexed reads until one needs a page that
+ * cannot be read.  The open reads no index leaf (the index is trusted),
+ * so the first page a point read loads from the disk is one, and it is
+ * the one that fails: that read must be an error, never a short count,
+ * and it must fail-stop the log, so the close leaves the base untrusted
+ * and the restart serves every row. */
+static void
+t_read(void)
+{
+	sx_db *h = NULL;
+	long n = -1;
+	int k, rc = SX_ROW, bad = 0;
+
+	setup("eioread");
+	CK(sx_storage_close() == SX_OK);
+	CK(super_clean() == 1);
+	CK(sx_storage_open(g_path, 64) == SX_OK); /* trusted */
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL) {
+		teardown();
+		return;
+	}
+	arm(-1, EIO);
+	for (k = 0; k < ROWS && rc == SX_ROW; k += 37) {
+		n = count_v(h, k, &rc);
+		if (rc == SX_ROW && n != 1)
+			bad++;              /* a wrong answer: the bug */
+	}
+	g_armed = 0;
+	CK(g_hits > 0);
+	CK(bad == 0);
+	CK(rc == SX_ERROR);
+	CK(xstore_wal_failed() == 1);
+	printf("  read: SELECT %d rc=%d (%ld failed reads), wal_failed=%d\n",
+	    k - 37, rc, g_hits, xstore_wal_failed());
+	sx_close(h);
+	rc = sx_storage_close();
+	CK(rc != SX_OK);
+	CK(super_clean() == 0);
+	printf("  read: close rc=%d, superblock clean=%ld\n", rc,
+	    super_clean());
+	CK(sx_storage_open(g_path, 64) == SX_OK);
+	CK((n = count_rows()) == ROWS);
+	printf("  read: restart: %ld of %d rows\n", n, ROWS);
+	teardown();
+}
+
 /* A trusted reopen that cannot read a page.  The open reads every row
  * page itself (it loads the row log from the tree), so the failed read
  * comes there: the open must refuse the store, with the base left
  * untrusted, and a restart with the page readable again must serve
  * every row.  (A read that answered a query short would be the bug.) */
 static void
-t_read(void)
+t_read_open(void)
 {
 	long n = -1;
 	int rc;
 
-	setup("eioread");
+	setup("eioropen");
 	CK(sx_storage_close() == SX_OK);
 	CK(super_clean() == 1);
 	arm(-1, EIO);
@@ -293,13 +369,15 @@ t_read(void)
 	if (rc == SX_OK) {
 		/* An open that came up must have rebuilt every row. */
 		CK((n = count_rows()) == ROWS);
-		printf("  read: open rc=%d (%ld failed reads), %ld of %d rows\n",
+		printf("  readopen: open rc=%d (%ld failed reads), %ld of %d "
+		    "rows\n",
 		    rc, g_hits, n, ROWS);
 		teardown();
 		return;
 	}
 	CK(super_clean() == 0);
-	printf("  read: open rc=%d (%ld failed reads), superblock clean=%ld\n",
+	printf("  readopen: open rc=%d (%ld failed reads), superblock "
+	    "clean=%ld\n",
 	    rc, g_hits, super_clean());
 	CK(sx_storage_open(g_path, 64) == SX_OK);
 	CK((n = count_rows()) == ROWS);
@@ -415,6 +493,7 @@ main(void)
 	CK(sx_init() == SX_OK);
 	t_replay();
 	t_read();
+	t_read_open();
 	t_close();
 	t_dump();
 	if (!g_fail)
