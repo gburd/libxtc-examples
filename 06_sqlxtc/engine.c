@@ -539,8 +539,12 @@ static int g_storage_adaptive = 0;
  * entries left.  A store from before them reads zeros: rebuild the
  * indexes. */
 #define SX_SUP_IDX       0
-/* Words 1-4 held the one-file log's tail (1.60 - 2.2); a clean open
- * clears them. */
+/* The WAL's end at the clean close (a WAL address, wal_end_wa): the
+ * trusted open refuses a log that ends anywhere else, since the only
+ * way it can end sooner is a lost newest segment, and a later one means
+ * frames the close never wrote.  Words 2-4 held the one-file log's tail
+ * (1.60 - 2.2); a clean open clears them. */
+#define SX_SUP_TAIL      1
 #define SX_SUP_IDX_GARB  5   /* stale index entries left (xstore_index_close) */
 
 /* Opens that found a trusted base failing a page checksum and rebuilt
@@ -605,6 +609,7 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	xtc_fs_stat_t pst = XTC_FS_STAT_INIT;
 	struct rowlog *rl = NULL;
 	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0, rclock = 0;
+	uint64_t tail = 0;
 	int trusted = 0, used, i, rc;
 
 	if (g_xbt != NULL)
@@ -686,8 +691,21 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * it.  A replay that cannot finish refuses the open with the log and
 	 * the runs untouched.
 	 */
-	if (xstore_rowlog_open(g_xbm, g_xwal_path, used, &rl, &rclock) !=
-	    XTC_OK) {
+	if (xstore_rowlog_open(g_xbm, g_xwal_path, used, &rl, &rclock,
+	    &tail) != XTC_OK) {
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	/* After a clean close the log must end where the close left it.  A
+	 * crash can end it anywhere past the flush boundary, so this is the
+	 * only open that can see a lost newest segment that did not hold the
+	 * boundary (the replay finds one that did). */
+	if (trusted && tail != bt_get_ext(g_xbt, SX_SUP_TAIL)) {
+		fprintf(stderr, "sqlxtc: %s: the log ends at %#llx but the clean "
+		    "close left it at %#llx: WAL segments are missing, the store "
+		    "is damaged and is not opened\n", g_xwal_path,
+		    (unsigned long long)tail,
+		    (unsigned long long)bt_get_ext(g_xbt, SX_SUP_TAIL));
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}
@@ -987,7 +1005,7 @@ sx_storage_quiesce(void)
 int
 sx_storage_close(void)
 {
-	uint64_t garb = 0;
+	uint64_t garb = 0, tail = 0;
 	int ok = 1;
 
 	if (g_xrunning) {
@@ -1030,12 +1048,17 @@ sx_storage_close(void)
 		bm_set_wal_flush(g_xbm, NULL, NULL);   /* drop the hook before closing the log */
 	}
 	xstore_set_wal(NULL);
+	/* Every acknowledged frame is durable and nothing is in flight, so
+	 * this is where the log ends on disk (SX_SUP_TAIL). */
+	if (g_xwal != NULL)
+		tail = wal_end_wa(g_xwal);
 	if (g_xwal != NULL) { wal_close(g_xwal); g_xwal = NULL; }
 	if (ok && g_xbt != NULL && g_xbm != NULL) {
 		/* Written in the same superblock write as the clean flag, so
 		 * they are trusted exactly when it is. */
 		bt_set_ext(g_xbt, SX_SUP_IDX, xstore_index_trust_tag(g_xbt));
 		bt_set_ext(g_xbt, SX_SUP_IDX_GARB, garb);
+		bt_set_ext(g_xbt, SX_SUP_TAIL, tail);
 		bt_set_meta(g_xbt, 1, xstore_clock());  /* base is consistent up to here */
 		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK)
 			ok = 0;                    /* marker may be torn: next open rebuilds */

@@ -11701,7 +11701,7 @@ xs_rl_apply_drops(rowlog_t *rl)
 
 int
 xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
-    uint64_t *clock)
+    uint64_t *clock, uint64_t *end_wa)
 {
 	struct xs_nreplay r;
 	manifest_t *mf = NULL;
@@ -11745,7 +11745,8 @@ xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
 	/* Retention never deletes the segment holding the boundary (only
 	 * segments below it), so a missing one is damage: refuse
 	 * (XTC_E_NOTFOUND from the scan), never replay from a later point. */
-	rc = wal_scan_segs(dir, mf_boundary(mf), xs_nreplay_cb, &r);
+	rc = wal_scan_segs_end(dir, mf_boundary(mf), xs_nreplay_cb, &r,
+	    end_wa);
 	if (rc == XTC_OK)
 		rc = r.rc;
 	if (rc == XTC_E_NOTFOUND) {

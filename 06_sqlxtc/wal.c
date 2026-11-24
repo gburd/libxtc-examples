@@ -2602,23 +2602,45 @@ int
 wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
     void *user)
 {
+	return wal_scan_segs_end(dir, from_wa, cb, user, NULL);
+}
+
+int
+wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
+    void *user, uint64_t *end_wa)
+{
 	struct wal_walk k;
 	uint32_t lo, hi, first;
+	int rc;
 
+	if (end_wa != NULL)
+		*end_wa = 0;
 	if (dir == NULL || cb == NULL)
 		return XTC_E_INVAL;
 	wal_seg_list(dir, &lo, &hi);
 	if (hi == 0)
 		return from_wa == 0 ? XTC_OK : XTC_E_NOTFOUND;
 	first = from_wa == 0 ? lo : WAL_WA_SEG(from_wa);
-	if (first < lo)
-		return XTC_E_NOTFOUND;       /* deleted by retention */
+	/* Below the oldest: deleted by retention.  Past the newest: the
+	 * segment that held from_wa is gone, and with it every frame from
+	 * there on (only damage removes the newest segment). */
+	if (first < lo || first > hi)
+		return XTC_E_NOTFOUND;
 	memset(&k, 0, sizeof k);
 	k.dir = dir;
 	k.from_wa = from_wa;
 	k.cb = cb;
 	k.user = user;
-	return wal_seg_walk(&k, first, hi);
+	rc = wal_seg_walk(&k, first, hi);
+	/* The end: the newest segment's append point, or, when it is a
+	 * roll's header-less create, the one before it (if walked). */
+	if (rc == XTC_OK && !k.stopped && end_wa != NULL) {
+		if (!k.nohdr)
+			*end_wa = WAL_WA(hi, (uint64_t)k.end);
+		else if (hi > first)
+			*end_wa = WAL_WA(hi - 1u, (uint64_t)k.end);
+	}
+	return rc;
 }
 
 void

@@ -93,7 +93,9 @@ void xstore_quiesce_end(void);
  * page file, or an empty one) creates `dir` and an empty MANIFEST when
  * they are absent.  Writes nothing else; the page file is never touched.
  * *out gets the row log, *clock (optional) the highest commit stamp the
- * replay saw.  Call before the log is opened for append.  XTC_OK, or the
+ * replay saw, *end_wa (optional) the WAL address where the log ends
+ * (wal_scan_segs_end), which a caller that recorded the end at a clean
+ * close compares to find lost newest segments.  Call before the log is opened for append.  XTC_OK, or the
  * manifest's or the replay's error (the store is not usable).
  *
  * xstore_rowlog_attach gives `bt` that row log (it owns it from then on;
@@ -113,7 +115,7 @@ void xstore_quiesce_end(void);
  */
 struct rowlog;
 int  xstore_rowlog_open(bm_t *bm, const char *dir, int used,
-         struct rowlog **out, uint64_t *clock);
+         struct rowlog **out, uint64_t *clock, uint64_t *end_wa);
 int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fill_tree);
 void xstore_rowlog_free(struct rowlog *rl);
 int  xstore_rowlog_flush(bt_t *bt);

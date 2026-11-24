@@ -298,7 +298,8 @@ int  wal_roll(wal_t *w);
  * consecutive segments, each with an intact header that names it, LSNs
  * without a gap, and every segment but the newest complete to its end.
  * Only the newest may end in a torn frame (the end of the log).
- * XTC_E_NOTFOUND if from_wa's segment is gone (deleted by retention);
+ * XTC_E_NOTFOUND if from_wa's segment is gone (below the oldest on disk:
+ * deleted by retention; past the newest: the newest segments are lost);
  * XTC_E_IO, naming the segment on stderr, if the chain breaks before
  * the newest segment's end (a missing or damaged older segment: the
  * open refuses such a log too, so no commit is acknowledged past a
@@ -310,6 +311,12 @@ typedef int (*wal_replay_wa_cb)(uint64_t lsn, uint64_t wa, const void *rec,
     uint32_t len, void *user);
 int  wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
          void *user);
+/* wal_scan_segs that also sets *end_wa to the address where the next
+ * frame would go (what wal_end_wa says after an append open of the same
+ * log), on XTC_OK when the walk reached the end; else 0.  0 also for a
+ * log with no segment. */
+int  wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
+         void *user, uint64_t *end_wa);
 
 /* The lowest and highest segment numbers of the segmented log in `dir`
  * (both 0 if it holds none, or does not exist).  Only lists the

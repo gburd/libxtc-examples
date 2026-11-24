@@ -20,6 +20,11 @@
  *	    again by a second open, with the page file unchanged (size and
  *	    mtime) both times; the same after a crash (an untrusted page
  *	    file), and for a 2.2 page file whose one-file log was deleted;
+ *	  - lose the newest WAL segment (64 KiB segments): after a clean
+ *	    close the open finds the log ending short of where the close
+ *	    left it, and after a crash whose flush boundary is in that
+ *	    segment the replay finds the boundary past the newest segment
+ *	    left; both are refused, twice, never opened short;
  *	  - a store from before the row log (a one-file log at <path>-wal,
  *	    sqlxtc 2.2 and earlier): refused with an error naming that
  *	    format, and nothing in the store changed.
@@ -125,6 +130,70 @@ refused_twice(const char *path, const char *what)
 		CK(access(wal, F_OK) != 0);
 	}
 	printf("  %s: refused twice, page file unchanged\n", what);
+}
+
+/* Delete the highest-numbered WAL segment of `wal`. */
+static void
+rm_newest_segment(const char *wal)
+{
+	char p[700], best[300] = "";
+	DIR *dh;
+	struct dirent *e;
+
+	if ((dh = opendir(wal)) == NULL)
+		return;
+	while ((e = readdir(dh)) != NULL)
+		if (strncmp(e->d_name, "wal-", 4) == 0 &&
+		    strcmp(e->d_name, best) > 0)
+			snprintf(best, sizeof best, "%s", e->d_name);
+	closedir(dh);
+	snprintf(p, sizeof p, "%s/%s", wal, best);
+	CK(best[0] != '\0' && unlink(p) == 0);
+}
+
+/* A store in 64 KiB segments: 1400 rows of 200 bytes, a flush after
+ * the first 200, and, when `flush_last`, another flush after the last
+ * (so the boundary is in the newest segment).  Then a clean close
+ * (`crash` 0) or a crash, the newest segment deleted, and two opens:
+ * both must refuse. */
+static void
+lost_tail(const char *path, int crash, int flush_last, const char *what)
+{
+	char wal[300], sql[300];
+	sx_db *h = NULL;
+	int i, k;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	sx_storage_set_segment(64u << 10);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	for (i = 0; i < 1400; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%0200d')",
+		    i, i);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		if (i == 199)
+			CK(sx_storage_checkpoint() == SX_OK);
+	}
+	if (flush_last)
+		CK(sx_storage_checkpoint() == SX_OK);
+	sx_close(h);
+	if (crash)
+		sx_storage_abandon();
+	else
+		CK(sx_storage_close() == SX_OK);
+	rm_newest_segment(wal);
+	for (k = 0; k < 2; k++) {
+		int rc = sx_storage_open(path, 256);
+		CK(rc != SX_OK);
+		if (rc == SX_OK)
+			(void)sx_storage_close();
+	}
+	sx_storage_set_segment(0);
+	t_store_rm(path);
+	printf("  %s: refused twice\n", what);
 }
 
 int
@@ -248,6 +317,8 @@ main(void)
 		refused_twice(path, "2.2 page file, its log deleted");
 	}
 
+	lost_tail(path, 0, 0, "clean close, newest segment lost");
+	lost_tail(path, 1, 1, "crash, the segment of the boundary lost");
 	old_format(path);
 	(void)sx_shutdown();
 
