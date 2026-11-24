@@ -2509,7 +2509,16 @@ xs_idx_for_table(bt_t *bt, uint32_t tableid, struct xs_idx_rt *hits, int cap)
 	int n = 0, i, k;
 	if (!XS_IDX_ANY()) return 0;
 	/* No index is on a catalog or staging table; an unresolved index
-	 * carries table id 0, the table catalog's, and must not match it. */
+	 * carries table id 0, the table catalog's, and must not match it.
+	 * Without the first half a catalog commit would build "entries" of
+	 * the unresolved index from catalog records.  No test can see that
+	 * today (REVIEW-sbconv2 N2: a probe with an index on a missing
+	 * table, then CREATE, INSERT, RENAME and DROP, found no entry and
+	 * no wrong answer either way): an unresolved index is never chosen
+	 * for a read, its load taints the indexes so the next open rebuilds
+	 * every one; in the probe the one catalog write that reached index
+	 * maintenance left the key tuple unchanged.  The guard keeps that
+	 * from depending on luck. */
 	if (tableid == XS_CAT_TABLEID || tableid >= XS_IDXCAT_TABLEID)
 		return 0;
 	g = xtc_atomic_load_u64(&g_catc_gen, xtc_mo_acquire);
