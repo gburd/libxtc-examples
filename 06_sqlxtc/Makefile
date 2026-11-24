@@ -337,6 +337,7 @@ test-torn-smo: test_torn_smo
 test: test-rderr-sites
 test-rderr-sites:
 	python3 -B test/test_rderr_sites.py .
+	python3 -B test/test_rderr_selftest.py .
 
 # Elias-Fano chunks, the keydir's static stage (STORAGE_DESIGN 5.2).
 test: test-ef

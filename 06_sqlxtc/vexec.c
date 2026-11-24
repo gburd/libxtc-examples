@@ -9327,10 +9327,13 @@ vx_insert_row(struct xsql *db, uint32_t tableid, int64_t rowid,
     const char *pk, char **errmsg)
 {
 	int rc;
+	/* Every rc but 0 returns -1 below, with its message. */
 	if (replace)
-		rc = xstore_write_txn(db, tableid, rowid, rec, reclen, 0);
+		rc = xstore_write_txn(db, /* RDERR_OK: -1 below */
+		    tableid, rowid, rec, reclen, 0);
 	else
-		rc = xstore_insert_txn(db, tableid, rowid, rec, reclen);
+		rc = xstore_insert_txn(db, /* RDERR_OK: -1 below */
+		    tableid, rowid, rec, reclen);
 	if (rc == 0) return 0;
 	if (rc == 1)
 		vx_write_uniq_err(db, errmsg, table, pk);

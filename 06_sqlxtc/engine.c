@@ -693,8 +693,9 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	i = xtc_ncpus();
 	if (i > 16) i = 16;
 	if ((unsigned)i > o.n_frames / 1024u) i = (int)(o.n_frames / 1024u);
-	rc = xstore_index_open(g_xbt, trusted ? idxtag : 0, idxgarb, !trusted,
-	    i);
+	/* rc < 0 fails the open below (after the checksum retry). */
+	rc = xstore_index_open(g_xbt, /* RDERR_OK: rc < 0 below */
+	    trusted ? idxtag : 0, idxgarb, !trusted, i);
 	/* A trusted base that failed a page checksum while the open read it
 	 * (the row log's load, the index catalog load): drop it and rebuild
 	 * from the log now,

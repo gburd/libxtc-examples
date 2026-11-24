@@ -1698,7 +1698,7 @@ xs_cat_find_or_create(bt_t *bt, const char *name, const char *coldefs,
 			memcpy(vbuf + total, coldefs, clen);
 			total += clen;
 		}
-		prc = xs_put(bt, XS_CAT_TABLEID, (int64_t)id, vbuf, (int)total, 0);
+		prc = xs_put(bt, XS_CAT_TABLEID, (int64_t)id, vbuf, (int)total, 0); /* RDERR_OK: 0 = CREATE fails */
 		xs_cat_unlock();
 		if (prc != SX_OK)
 			return 0;
@@ -3253,7 +3253,8 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 		c->eof = 1;
 		return 0;
 	}
-	if ((rl = xs_rl(c->bt, &c->err)) == NULL) {
+	/* The error is in c->err: the walk ends and xs_scan_end reports it. */
+	if ((rl = xs_rl(c->bt, &c->err)) == NULL) {  /* RDERR_OK: c->err */
 		c->eof = 1;
 		return 0;
 	}
@@ -4408,7 +4409,7 @@ xstore_rowid_split_points(bt_t *bt, uint32_t tableid, int64_t lo, int64_t hi,
 	int m = 0, k;
 
 	if (bt == NULL || out == NULL || n <= 0 || hi <= lo + 1) return 0;
-	if ((rl = xs_rl(bt, NULL)) == NULL) return 0;
+	if ((rl = xs_rl(bt, NULL)) == NULL) return 0;  /* RDERR_OK: a hint */
 	step = ((uint64_t)hi - (uint64_t)lo) / (uint64_t)(n + 1);
 	for (k = 1; k <= n; k++) {
 		probe = (int64_t)((uint64_t)lo + step * (uint64_t)k);
@@ -6369,8 +6370,9 @@ xstore_write_txn(struct xsql *db, uint32_t tableid, int64_t rowid,
 		xs_intents_release(cx);
 		return -1;
 	}
-	rc = xs_put_pruned(cx, tableid, rowid, deleted ? NULL : rec,
-	                   deleted ? 0 : reclen, deleted, 0);
+	/* Every outcome but SX_OK returns -1 or 1 below. */
+	rc = xs_put_pruned(cx, tableid, rowid, /* RDERR_OK: -1 below */
+	    deleted ? NULL : rec, deleted ? 0 : reclen, deleted, 0);
 	if (rc == SX_BUSY)
 		cx->last_conflict = XS_CONFL_STALE;
 	if (rc == SX_OK) {
@@ -8450,7 +8452,7 @@ xs_idx_rebuild(bt_t *bt, int clear, int workers)
 		if (xtc_blocking_submit(xs_rb_worker, &j) != XTC_OK)
 			xtc_atomic_fetch_sub_i32(&j.left, 1,
 			    xtc_mo_seq_cst); /* this thread does its share */
-	(void)xs_rb_worker(&j);
+	(void)xs_rb_worker(&j);   /* RDERR_OK: marks each failed index broken */
 	while (xtc_atomic_load_i32(&j.left, xtc_mo_acquire) > 0) {
 		if (xtc_pid_is_none(xtc_self()))
 			(void)xtc_thrd_sleep_ns(1000LL * 1000);
@@ -8682,8 +8684,8 @@ xstore_create_index_ex(struct xsql *db, const char *name, const char *table,
 	 * would leave the table without its constraint whenever the clean-up
 	 * DROP could not run (a crash, or a second failed read). */
 	if (kind != 0 && kind != 'i') {
-		if (xs_put(bt, XS_IDXCAT_TABLEID, (int64_t)idx_id, vbuf,
-		    (int)off, 0) != SX_OK) {
+		if (xs_put(bt, XS_IDXCAT_TABLEID, /* RDERR_OK: 0 = not created */
+		    (int64_t)idx_id, vbuf, (int)off, 0) != SX_OK) {
 			xs_idx_cache_drop(bt, idx_id);
 			return 0;
 		}
@@ -8710,7 +8712,8 @@ xstore_create_index_ex(struct xsql *db, const char *name, const char *table,
 		xs_idx_clear(bt, idx_id);
 		return rc;
 	}
-	if (xs_put(bt, XS_IDXCAT_TABLEID, (int64_t)idx_id, vbuf, (int)off, 0) != SX_OK)
+	if (xs_put(bt, XS_IDXCAT_TABLEID, /* RDERR_OK: 0 = not created */
+	    (int64_t)idx_id, vbuf, (int)off, 0) != SX_OK)
 		return 0;
 	return 1;
 }
@@ -8815,13 +8818,13 @@ xs_idx_drop_table(bt_t *bt, const char *table)
 
 /* Re-point `table`'s indexes at its new name (ALTER TABLE RENAME): the
  * cache entries and their persisted catalog rows. */
-static void
+static int
 xs_idx_rename_table(bt_t *bt, const char *oldname, const char *newname)
 {
 	struct xs_idx_ent *snap;
-	int n = 0, i, c;
+	int n = 0, i, c, rc = XTC_OK;
 	snap = malloc(sizeof *snap * XS_IDX_MAX);
-	if (snap == NULL) return;
+	if (snap == NULL) return XTC_E_NOMEM;
 	xs_cat_lock();
 	for (i = 0; i < g_idx_n; i++)
 		if (g_idx[i].bt == bt && strcmp(g_idx[i].table, oldname) == 0) {
@@ -8840,10 +8843,12 @@ xs_idx_rename_table(bt_t *bt, const char *oldname, const char *newname)
 			    c ? "," : "", snap[i].col[c]);
 		off++;
 		off = xs_idxcat_tail(vbuf, sizeof vbuf, off, &snap[i].rt);
-		(void)xs_put(bt, XS_IDXCAT_TABLEID, (int64_t)snap[i].rt.idx_id,
-		    vbuf, (int)off, 0);
+		if (xs_put(bt, XS_IDXCAT_TABLEID, (int64_t)snap[i].rt.idx_id,
+		    vbuf, (int)off, 0) != SX_OK)
+			rc = XTC_E_IO;
 	}
 	free(snap);
+	return rc;
 }
 
 int
@@ -10552,7 +10557,7 @@ xstore_iscan_next(xstore_iscan_t *s, int64_t *rowid, const uint8_t **rec,
 		g->i++;
 		return 1;
 	}
-	r = xs_iscan_take(s, rowid, rec, reclen, &k, &kl);
+	r = xs_iscan_take(s, rowid, rec, reclen, &k, &kl); /* RDERR_OK: returned */
 	if (r == 1 && xs_idx_truncated(&s->rt, kl))
 		r = xs_iscan_group(s, rowid, rec, reclen, k);
 	if (r < 0)
@@ -10698,7 +10703,13 @@ xstore_rename_table(struct xsql *db, const char *oldname, const char *newname)
 			break;
 		}
 	xs_cat_unlock();
-	xs_idx_rename_table(bt, oldname, newname);
+	/* An index catalog row not rewritten names the old table: the next
+	 * open would not find the index (neither maintained nor enforced).
+	 * Only a failed log write fails it (a catalog write reads nothing),
+	 * which fail-stops the log; the table's own row is then renamed
+	 * already, so the statement reports the failure it cannot undo. */
+	if (xs_idx_rename_table(bt, oldname, newname) != XTC_OK)
+		return -1;
 	return 0;
 }
 
@@ -11769,7 +11780,7 @@ xstore_checkpoint_wal_online(bt_t *bt, struct wal *w, const char *wal_path,
 	xs_ock_yield("xstore.ockpt.dump");
 	if (xtc_pid_is_none(xtc_self()) ||
 	    xtc_blocking_run(xs_ock_body, &j, &res) != XTC_OK)
-		(void)xs_ock_body(&j);
+		(void)xs_ock_body(&j);   /* RDERR_OK: its result is j.rc */
 	snap_set(&g_ock_slot, 0);
 	if (j.rc != XTC_OK) {
 		wal_ockpt_abort(j.k);
