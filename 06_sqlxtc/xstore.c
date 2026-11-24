@@ -11410,6 +11410,21 @@ xs_wal_end(void)
  */
 static void xs_rl_step(int step);
 
+/*
+ * Release the commit lock and run the flush step hook, as one call.
+ * The S1 test parks the flusher at XS_RLFLUSH_BOUNDARY and lets a commit
+ * log in that window, so it catches a WAL-end read only if no code can
+ * sit between the release and the hook: a read placed there would run
+ * before the test's commit and pass.  Keeping both in one function
+ * leaves no such place.
+ */
+static void
+xs_commit_unlock_step(int step)
+{
+	xs_commit_unlock();
+	xs_rl_step(step);
+}
+
 static uint64_t
 xs_flush_boundary(void *ctx)
 {
@@ -11432,8 +11447,7 @@ xs_flush_boundary(void *ctx)
 	}
 	b = kd_flush_boundary(wa, n, b);
 	clk = xtc_atomic_load_u64(&g_xclock, xtc_mo_relaxed);
-	xs_commit_unlock();
-	xs_rl_step(XS_RLFLUSH_BOUNDARY);
+	xs_commit_unlock_step(XS_RLFLUSH_BOUNDARY);
 #if XTC_DST_BUG(XTC_DST_BUG_FLUSHBND)
 	b = wal_end_wa(g_xwal);   /* planted: ignore the commits in flight */
 #endif
