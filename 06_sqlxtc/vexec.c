@@ -9048,8 +9048,17 @@ vx_kset_free(vx_kset_t *s)
 static int
 vx_kset_add(vx_kset_t *s, int64_t k)
 {
-	uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ull;
-	uint64_t i = (h ^ (h >> 29)) & s->mask;
+	/* splitmix64's finalizer: every key bit reaches the low (mask) bits,
+	 * so rowids whose low bits are all zero do not cluster. */
+	uint64_t h = (uint64_t)k;
+	uint64_t i;
+
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ull;
+	h ^= h >> 27;
+	h *= 0x94d049bb133111ebull;
+	h ^= h >> 31;
+	i = h & s->mask;
 
 	while (s->used[i]) {
 		if (s->key[i] == k)
