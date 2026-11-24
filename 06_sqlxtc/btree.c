@@ -859,8 +859,8 @@ int
 bt_open(bm_t *bm, bt_t **out)
 {
 	bt_t *bt;
-	bm_frame_t *rf = NULL, *sf = NULL;
-	bm_pid_t rpid = BM_PID_NONE, spid = BM_PID_NONE;
+	bm_frame_t *rf = NULL;
+	bm_pid_t rpid = BM_PID_NONE;
 	uint32_t ps;
 	int rc;
 
@@ -873,32 +873,10 @@ bt_open(bm_t *bm, bt_t **out)
 	bt->bm = bm;
 	if (xtc_arwlock_create(&bt->smo) != XTC_OK) { free(bt); return XTC_E_NOMEM; }
 
-	/*
-	 * The buffer manager exposes no page-size accessor and its
-	 * struct is opaque, so discover the page size from the geometry
-	 * of the (contiguous) frame pool: two freshly allocated frames
-	 * are adjacent, so their page pointers differ by exactly one
-	 * page.  The scratch page is left as a never-referenced orphan
-	 * (cheap, and freed with the pool at bm_destroy).
-	 */
 	rc = bt_alloc_node(bm, &rf, &rpid);
 	if (rc != XTC_OK)
 		goto fail;
-	rc = bm_alloc_pid(bm, &sf, &spid);
-	if (rc != XTC_OK) {
-		bm_unfix(bm, rf, 0);
-		goto fail;
-	}
-	{
-		uintptr_t a = (uintptr_t)bm_page(rf);
-		uintptr_t b = (uintptr_t)bm_page(sf);
-		uintptr_t d = a > b ? a - b : b - a;
-
-		ps = (uint32_t)d;
-		if (ps < 64 || ps > 65535)
-			ps = 4096;   /* fall back to the common default */
-	}
-	bm_unfix(bm, sf, 0);             /* scratch becomes an orphan page */
+	ps = bm_page_size(bm);
 	bt->page_size = ps;
 	if ((bt->smo_scratch = calloc(3u, ps)) == NULL) {
 		bm_unfix(bm, rf, 0);

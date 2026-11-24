@@ -2046,6 +2046,33 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	return XTC_OK;
 }
 
+int
+bm_truncate(bm_t *bm)
+{
+	int rc;
+
+	if (bm == NULL)
+		return XTC_E_INVAL;
+	(void)pthread_mutex_lock(&bm->pid_mu);
+	bm->next_pid = 1;
+	bm->free_pids_n = 0;
+	bm->quar_pids_n = 0;
+	if (bm->quar_set != NULL)
+		memset(bm->quar_set, 0, bm->quar_set_cap * sizeof *bm->quar_set);
+	bm->quar_set_n = 0;
+	bm->s_fl_loaded = 0;
+	bm->s_fl_pages = 0;
+	(void)pthread_mutex_unlock(&bm->pid_mu);
+	xtc_atomic_store_u64(&bm->wr_end, 0, xtc_mo_relaxed);
+	xtc_atomic_store_u64(&bm->pre_end, 0, xtc_mo_relaxed);
+	/* A superblock the owner read and refused is gone with the file. */
+	xtc_atomic_store_u64(&bm->s_cksum_bad, 0, xtc_mo_relaxed);
+	xtc_atomic_store_u64(&bm->cksum_bad_pid, 0, xtc_mo_relaxed);
+	while ((rc = ftruncate(bm->fd, 0)) != 0 && errno == EINTR)
+		;
+	return rc == 0 ? XTC_OK : XTC_E_IO;
+}
+
 void
 bm_destroy(bm_t *bm)
 {

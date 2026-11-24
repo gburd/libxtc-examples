@@ -311,6 +311,11 @@ typedef int (*wal_replay_wa_cb)(uint64_t lsn, uint64_t wa, const void *rec,
 int  wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
          void *user);
 
+/* The lowest and highest segment numbers of the segmented log in `dir`
+ * (both 0 if it holds none, or does not exist).  Only lists the
+ * directory: no segment is opened or checked. */
+void wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi);
+
 /* Ask the writer to flush any pending batch and exit.  Call once all
  * committers are done so the loop can drain. */
 int  wal_writer_stop(wal_t *w);

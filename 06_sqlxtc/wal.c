@@ -2621,6 +2621,12 @@ wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
 	return wal_seg_walk(&k, first, hi);
 }
 
+void
+wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi)
+{
+	wal_seg_list(dir, lo, hi);
+}
+
 int
 wal_truncate(wal_t *w)
 {

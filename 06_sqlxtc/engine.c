@@ -510,7 +510,7 @@ sx_storage_is_one_file_log(const char *walpath)
  *   The row log (always): the manifest's runs are opened and the
  *   nursery -- every committed frame of the WAL from the manifest's
  *   flush boundary -- is replayed into memory (xstore_rowlog_open).
- *   That is all of recovery: O(nursery), not O(database).
+ *   That is all of the row log's recovery: O(nursery), not O(database).
  *
  *   The page file: trusted after a clean close (the superblock clean
  *   flag), cleared and fsync'd before any work so a crash from here on
@@ -518,7 +518,16 @@ sx_storage_is_one_file_log(const char *walpath)
  *   recorded them complete (SX_SUP_IDX).  Otherwise the base may be
  *   torn by a partial mid-SMO eviction, so it is discarded and the tree
  *   is refilled with every current version from the row log, and the
- *   indexes are rebuilt from the rows.
+ *   indexes are rebuilt from the rows: O(table) in phase (b), until the
+ *   rows leave the tree (phase b's MVCC interim) and the indexes get
+ *   their own redo (phase f).
+ *
+ * Every check that can refuse the store runs before the page file is
+ * written, so a refusal changes nothing and the next open refuses it
+ * again.  A non-empty page file beside a WAL directory with no MANIFEST
+ * or no segment is refused (its rows are gone with the row log); an
+ * absent or empty page file is a new store, or a lost page file the row
+ * log refills.
  *
  * No loop is required; call sx_storage_run once the loop is up.
  */
@@ -574,14 +583,29 @@ sx_storage_set_io(int direct, int adaptive)
 	g_storage_adaptive = adaptive ? 1 : 0;
 }
 
+/* Undo a failed sx_storage_open: the log, the tree, the row log (rl,
+ * when not yet the tree's) and the buffer manager. */
+static void
+sx_storage_open_fail(struct rowlog *rl)
+{
+	if (g_xwal != NULL) { wal_close(g_xwal); g_xwal = NULL; }
+	if (g_xbt != NULL && bt_user(g_xbt) == rl)
+		rl = NULL;                    /* the tree owns it */
+	if (g_xbt != NULL) { bt_close(g_xbt); g_xbt = NULL; }
+	xstore_rowlog_free(rl);
+	if (g_xbm != NULL) { bm_destroy(g_xbm); g_xbm = NULL; }
+}
+
 int
 sx_storage_open(const char *path, unsigned int n_frames)
 {
 	bm_opts_t o = BM_OPTS_DEFAULT;
 	wal_opts_t wo;
 	const char *dpath = (path && path[0]) ? path : "sqlxtc.xdb";
+	xtc_fs_stat_t pst = XTC_FS_STAT_INIT;
+	struct rowlog *rl = NULL;
 	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0, rclock = 0;
-	int trusted = 0, i, rc;
+	int trusted = 0, used, i, rc;
 
 	if (g_xbt != NULL)
 		return SX_OK;                 /* already open */
@@ -629,22 +653,58 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		return SX_ERROR;
 	}
 
-	/* Try to trust a cleanly-shut-down base.  A superblock that fails
-	 * its checksum, or one of an older format (1.59 and before: no page
-	 * checksums, superblock "XBT1"), is refused by bt_reopen: the page
-	 * file is then rebuilt from the log, which after a clean close holds
-	 * the whole live tree (the compacted dump plus every commit since). */
+	/*
+	 * Nothing below writes the page file until the store is known to
+	 * open: a refusal leaves every file as it was, so the next open
+	 * decides the same way (B1).  Whether the page file has been used
+	 * comes from the file itself, never from its clean flag: any byte in
+	 * it means a store was here, and its rows are in the row log.  A
+	 * missing or empty page file is a new store (or one whose page file
+	 * was lost, which the row log refills).
+	 */
+	used = xtc_fs_stat(dpath, &pst) == XTC_OK && !pst.is_dir &&
+	    pst.bytes > 0;
+	/* Open the page file without truncating it, and try to trust a
+	 * cleanly shut-down base.  A superblock that fails its checksum, or
+	 * one of an older format (1.59 and before: no page checksums,
+	 * superblock "XBT1"), is refused by bt_reopen: the page file is then
+	 * refilled from the row log. */
 	o.reopen = 1;
-	if (bm_create(&o, &g_xbm) == XTC_OK) {
-		if (bt_reopen(g_xbm, &g_xbt) == XTC_OK) {
-			bt_get_meta(g_xbt, &clean, &clock);
-			if (clean == 1)
-				trusted = 1;
-			else { bt_close(g_xbt); g_xbt = NULL; }  /* torn base */
-		}
-		if (!trusted) { bm_destroy(g_xbm); g_xbm = NULL; }
+	if (bm_create(&o, &g_xbm) != XTC_OK)
+		return SX_ERROR;
+	if (used && bt_reopen(g_xbm, &g_xbt) == XTC_OK) {
+		bt_get_meta(g_xbt, &clean, &clock);
+		if (clean == 1)
+			trusted = 1;
+		else { bt_close(g_xbt); g_xbt = NULL; }  /* torn base */
 	}
-
+	/*
+	 * The row log (STORAGE_DESIGN 7.4): open the manifest and its runs,
+	 * then replay the nursery, every committed frame from the flush
+	 * boundary.  A used page file with no MANIFEST or no WAL segment is
+	 * refused here.  Replay only reads the log, so a crash here repeats
+	 * it.  A replay that cannot finish refuses the open with the log and
+	 * the runs untouched.
+	 */
+	if (xstore_rowlog_open(g_xbm, g_xwal_path, used, &rl, &rclock) !=
+	    XTC_OK) {
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	/* Open the log (append past whatever is there).  A new store gets
+	 * its first segment here, so by the time the page file takes its
+	 * first byte the MANIFEST and a segment both exist. */
+	memset(&wo, 0, sizeof wo);
+	wo.path = g_xwal_path;
+	wo.window_ns = 500LL * 1000;       /* 0.5ms group-commit window */
+	wo.max_batch = 256;
+	wo.append = 1;
+	wo.segment_bytes = g_seg_bytes;
+	if (wal_open(&wo, &g_xwal) != XTC_OK) {
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	/* The store opens: from here on the page file is written. */
 	if (trusted) {
 		idxtag = bt_get_ext(g_xbt, SX_SUP_IDX);
 		idxgarb = bt_get_ext(g_xbt, SX_SUP_IDX_GARB);
@@ -656,48 +716,22 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		/* The cleared flag MUST be durable before any change: otherwise
 		 * a crash leaves a "clean" base that misses later commits. */
 		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK) {
-			bt_close(g_xbt); g_xbt = NULL;
-			bm_destroy(g_xbm); g_xbm = NULL;
+			sx_storage_open_fail(rl);
 			return SX_ERROR;
 		}
-	} else {
+	} else if (bm_truncate(g_xbm) != XTC_OK ||
+	    bt_open(g_xbm, &g_xbt) != XTC_OK) {
 		/* A fresh page file: the tree is filled from the row log. */
-		o.reopen = 0;
-		if (bm_create(&o, &g_xbm) != XTC_OK)
-			return SX_ERROR;
-		if (bt_open(g_xbm, &g_xbt) != XTC_OK) {
-			bm_destroy(g_xbm); g_xbm = NULL;
-			return SX_ERROR;
-		}
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
 	}
-	/*
-	 * The row log (STORAGE_DESIGN 7.4): open the manifest and its runs,
-	 * then replay the nursery, every committed frame from the flush
-	 * boundary.  A fresh page file is filled with every current version
-	 * (phase b keeps them in the tree too).  Replay only reads the log,
-	 * so a crash here repeats it.  A replay that cannot finish refuses
-	 * the open with the log and the runs untouched.
-	 */
-	if (xstore_rowlog_open(g_xbt, g_xwal_path, !trusted, &rclock) !=
-	    XTC_OK) {
-		bt_close(g_xbt); g_xbt = NULL;
-		bm_destroy(g_xbm); g_xbm = NULL;
+	/* A fresh page file is filled with every current version (phase b
+	 * keeps them in the tree too). */
+	if (xstore_rowlog_attach(g_xbt, rl, !trusted) != XTC_OK) {
+		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}
 	xstore_set_clock((trusted && clock > rclock ? clock : rclock) + 1);
-
-	/* Open the log (append past whatever is there). */
-	memset(&wo, 0, sizeof wo);
-	wo.path = g_xwal_path;
-	wo.window_ns = 500LL * 1000;       /* 0.5ms group-commit window */
-	wo.max_batch = 256;
-	wo.append = 1;
-	wo.segment_bytes = g_seg_bytes;
-	if (wal_open(&wo, &g_xwal) != XTC_OK) {
-		bt_close(g_xbt); g_xbt = NULL;
-		bm_destroy(g_xbm); g_xbm = NULL;
-		return SX_ERROR;
-	}
 	xstore_set_wal(g_xwal);
 	/* Write-ahead enforcement: before the buffer manager writes a dirty
 	 * page it flushes the log through that page's LSN via this hook. */

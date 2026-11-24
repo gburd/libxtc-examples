@@ -16,13 +16,17 @@
  *	  - commit more and reopen normally: the trusted page file and the
  *	    row log serve all of them;
  *	  - DELETE the row log's directory and reopen over the trusted page
- *	    file: refused, since that page file is not the data;
+ *	    file: refused, since that page file is not the data, and refused
+ *	    again by a second open, with the page file unchanged (size and
+ *	    mtime) both times; the same after a crash (an untrusted page
+ *	    file), and for a 2.2 page file whose one-file log was deleted;
  *	  - a store from before the row log (a one-file log at <path>-wal,
  *	    sqlxtc 2.2 and earlier): refused with an error naming that
  *	    format, and nothing in the store changed.
  *	Plain asserts; off-loop (synchronous bufmgr I/O).
  */
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -100,6 +104,29 @@ old_format(const char *path)
 	printf("  old format: refused: %s", msg);
 }
 
+/* Open `path` twice with its row log gone: both opens must refuse, and
+ * neither may change the page file (size, mtime) or create the WAL
+ * directory.  `what` names the case. */
+static void
+refused_twice(const char *path, const char *what)
+{
+	char wal[300];
+	struct stat a, b;
+	int k;
+
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	CK(stat(path, &a) == 0 && a.st_size > 0);
+	for (k = 0; k < 2; k++) {
+		CK(sx_storage_open(path, 64) != SX_OK);
+		CK(stat(path, &b) == 0);
+		CK(b.st_size == a.st_size);
+		CK(b.st_mtim.tv_sec == a.st_mtim.tv_sec &&
+		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
+		CK(access(wal, F_OK) != 0);
+	}
+	printf("  %s: refused twice, page file unchanged\n", what);
+}
+
 int
 main(void)
 {
@@ -153,12 +180,73 @@ main(void)
 		char d[300];
 		snprintf(d, sizeof d, "%s.keep", path);
 		CK(rename(wal, d) == 0);
-		CK(sx_storage_open(path, 64) != SX_OK);
+		refused_twice(path, "clean close, row log gone");
+		CK(rename(d, wal) == 0);
+	}
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == 60);
+	/* ---- a crash, then the row log gone: refused the same way ---- */
+	{
+		char d[300];
+		sx_storage_abandon();
+		snprintf(d, sizeof d, "%s.keep", path);
+		CK(rename(wal, d) == 0);
+		refused_twice(path, "crash, row log gone");
 		CK(rename(d, wal) == 0);
 	}
 	CK(sx_storage_open(path, 64) == SX_OK);
 	CK(count_rows() == 60);
 	sx_storage_close();
+	/* ---- the MANIFEST kept, every WAL segment gone ---- */
+	{
+		char d[300], from[700], to[700];
+		DIR *dh;
+		struct dirent *e;
+		struct stat a, b;
+		snprintf(d, sizeof d, "%s.segs", path);
+		CK(mkdir(d, 0700) == 0);
+		if ((dh = opendir(wal)) != NULL) {
+			while ((e = readdir(dh)) != NULL) {
+				if (strncmp(e->d_name, "wal-", 4) != 0)
+					continue;
+				snprintf(from, sizeof from, "%s/%s", wal, e->d_name);
+				snprintf(to, sizeof to, "%s/%s", d, e->d_name);
+				CK(rename(from, to) == 0);
+			}
+			closedir(dh);
+		}
+		CK(stat(path, &a) == 0);
+		CK(sx_storage_open(path, 64) != SX_OK);
+		CK(sx_storage_open(path, 64) != SX_OK);
+		CK(stat(path, &b) == 0 && b.st_size == a.st_size &&
+		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
+		printf("  MANIFEST kept, segments gone: refused twice\n");
+		if ((dh = opendir(d)) != NULL) {
+			while ((e = readdir(dh)) != NULL) {
+				if (e->d_name[0] == '.')
+					continue;
+				snprintf(from, sizeof from, "%s/%s", d, e->d_name);
+				snprintf(to, sizeof to, "%s/%s", wal, e->d_name);
+				CK(rename(from, to) == 0);
+			}
+			closedir(dh);
+		}
+		(void)rmdir(d);
+	}
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == 60);
+	sx_storage_close();
+	/* ---- a 2.2 page file whose one-file log was deleted ---- */
+	{
+		int fd;
+		t_store_rm(path);
+		CK((fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600)) >= 0);
+		if (fd >= 0) {
+			CK(write(fd, "XBT2page", 8) == 8);
+			close(fd);
+		}
+		refused_twice(path, "2.2 page file, its log deleted");
+	}
 
 	old_format(path);
 	(void)sx_shutdown();

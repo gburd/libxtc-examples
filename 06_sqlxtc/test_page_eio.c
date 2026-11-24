@@ -135,6 +135,10 @@ slurp_log(size_t *len)
 
 	snprintf(p, sizeof p, "%s/wal-00000001.log", g_wal);
 	a = slurp(p, &la);
+	/* Not the zero-filled preallocation past the last frame: any open
+	 * of the log trims it, a refused one too. */
+	while (a != NULL && la > 0 && a[la - 1] == 0)
+		la--;
 	snprintf(p, sizeof p, "%s/MANIFEST", g_wal);
 	b = slurp(p, &lb);
 	c = a != NULL && b != NULL ? malloc(la + lb + 1) : NULL;

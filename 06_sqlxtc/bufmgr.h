@@ -180,6 +180,15 @@ typedef struct bm_opts {
 /* Lifecycle. */
 int  bm_create(const bm_opts_t *opts, bm_t **out);
 void bm_destroy(bm_t *bm);
+/* Empty the page file (file 0) of a manager created with reopen != 0,
+ * as bm_create with reopen 0 would have: the file is truncated to zero
+ * bytes, page-id allocation starts again at 1 with no saved free ids,
+ * and the checksum-failure count (a refused superblock) is reset.  Attached files (bm_file_attach) are untouched.  It lets an
+ * owner read a store's other files through the manager before deciding
+ * the page file is to be discarded.  NB: no page of file 0 may be fixed
+ * or dirty (nothing has read the tree).  XTC_OK, or XTC_E_IO if the
+ * truncate fails. */
+int  bm_truncate(bm_t *bm);
 
 /* ARIES page-LSN support (active only when bm_opts.lsn_off >= 0).
  * bm_set_lsn records the LSN stamped onto pages dirtied from here on

@@ -82,14 +82,25 @@ void xstore_quiesce_end(void);
 /*
  * The row log's durable stage (STORAGE_DESIGN 7.4, 9.2).  The WAL is a
  * segmented log in directory `dir`, which also holds the MANIFEST and
- * the run files.  xstore_rowlog_open gives `bt` a row log over the
- * manifest's runs and replays its nursery: every committed frame of the
- * WAL from the manifest's flush boundary.  fill_tree 1 (a fresh page
- * file) also puts every current version into the tree, which still
- * holds them in phase (b) for the snapshot reads.  *clock (optional)
- * gets the highest commit stamp the replay saw.  Call before the log is
- * opened for append, with no connection on bt.  XTC_OK, or the
+ * the run files.  The open is in two steps, so the caller can decide
+ * whether the store opens before anything writes its page file:
+ *
+ * xstore_rowlog_open builds a row log over the manifest's runs (read
+ * through bm) and replays its nursery: every committed frame of the WAL
+ * from the manifest's flush boundary.  used 1 says the page file beside
+ * `dir` has been written before: a MANIFEST or a WAL segment missing
+ * then is damage, refused with XTC_E_IO and nothing created.  used 0 (no
+ * page file, or an empty one) creates `dir` and an empty MANIFEST when
+ * they are absent.  Writes nothing else; the page file is never touched.
+ * *out gets the row log, *clock (optional) the highest commit stamp the
+ * replay saw.  Call before the log is opened for append.  XTC_OK, or the
  * manifest's or the replay's error (the store is not usable).
+ *
+ * xstore_rowlog_attach gives `bt` that row log (it owns it from then on;
+ * the bt close hook frees it).  fill_tree 1 (a fresh page file) first
+ * puts every current version into the tree, which still holds them in
+ * phase (b) for the snapshot reads.  On an error the caller still owns
+ * rl and frees it with xstore_rowlog_free.
  *
  * xstore_rowlog_flush moves the nursery into a run at level n0, with
  * the flush boundary computed under the commit lock from the commits in
@@ -100,8 +111,11 @@ void xstore_quiesce_end(void);
  * the nursery kept (frozen) for a later retry.  One flusher at a time;
  * commits run meanwhile.
  */
-int  xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
-         uint64_t *clock);
+struct rowlog;
+int  xstore_rowlog_open(bm_t *bm, const char *dir, int used,
+         struct rowlog **out, uint64_t *clock);
+int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fill_tree);
+void xstore_rowlog_free(struct rowlog *rl);
 int  xstore_rowlog_flush(bt_t *bt);
 /* xstore_rowlog_flush unless a flush is running already: then
  * XTC_E_AGAIN at once. */

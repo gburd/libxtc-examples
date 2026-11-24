@@ -11676,7 +11676,7 @@ xs_rl_fill_tree(bt_t *bt, rowlog_t *rl)
  * without the mark) keeps its rows, as GC keeps them.
  */
 static int
-xs_rl_apply_drops(bt_t *bt, rowlog_t *rl)
+xs_rl_apply_drops(rowlog_t *rl)
 {
 	uint8_t val[1 + XS_VMAX];
 	uint32_t mark = 0;
@@ -11688,7 +11688,6 @@ xs_rl_apply_drops(bt_t *bt, rowlog_t *rl)
 		return rc;
 	if (rc == 1 && !(v.flags & RL_F_DELETED))
 		mark = xs_hw_parse(val, (int)(v.len > XS_VMAX ? XS_VMAX : v.len));
-	(void)bt;
 	while ((rc = rl_next(rl, XS_CAT_TABLEID, from, &v, NULL, 0)) == 1) {
 		if ((v.flags & RL_F_DELETED) && v.rid > 0 &&
 		    (uint64_t)v.rid <= mark)
@@ -11701,28 +11700,35 @@ xs_rl_apply_drops(bt_t *bt, rowlog_t *rl)
 }
 
 int
-xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
+xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
     uint64_t *clock)
 {
 	struct xs_nreplay r;
 	manifest_t *mf = NULL;
 	rowlog_t *rl = NULL;
+	uint32_t lo = 0, hi = 0;
 	char mfp[1100];
 	int rc;
 
-	if (bt == NULL || dir == NULL)
+	if (bm == NULL || dir == NULL || out == NULL)
 		return XTC_E_INVAL;
-	xs_rl_drop(bt);
+	*out = NULL;
 	memset(&r, 0, sizeof r);
-	/* A page file that closed cleanly (fill_tree 0) over a store with no
-	 * MANIFEST (the WAL directory removed) has lost its rows: the row
-	 * log holds them, not the page file.  Refused before anything is
-	 * created there. */
+	/* A page file that has been used beside a store with no MANIFEST or
+	 * no WAL segment (the WAL directory removed, or emptied) has lost
+	 * its rows: the row log holds them, not the page file.  A new store
+	 * writes its MANIFEST and its first segment before the page file's
+	 * first byte (sx_storage_open), so this is never a store that
+	 * crashed while being created.  Refused before anything is created,
+	 * and every time: nothing here changes what the next open sees. */
 	snprintf(mfp, sizeof mfp, "%s/MANIFEST", dir);
-	if (!fill_tree && !xtc_fs_exists(mfp)) {
-		fprintf(stderr, "sqlxtc row log: %s holds no MANIFEST beside a "
-		    "page file that has been used: the store is damaged and is "
-		    "not opened\n", dir);
+	if (used && xtc_fs_exists(mfp))
+		wal_seg_list_dir(dir, &lo, &hi);
+	if (used && hi == 0) {
+		fprintf(stderr, "sqlxtc row log: %s holds no %s beside a page "
+		    "file that has been used: the store is damaged and is not "
+		    "opened\n", dir, xtc_fs_exists(mfp) ? "WAL segment" :
+		    "MANIFEST");
 		return XTC_E_IO;
 	}
 	/* The store's directory: created by the first open. */
@@ -11730,7 +11736,7 @@ xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
 		return XTC_E_IO;
 	if ((rc = rl_create(&rl)) != XTC_OK)
 		return rc;
-	if ((rc = mf_open(dir, bt_bm(bt), rl_keydir(rl), &mf)) != XTC_OK) {
+	if ((rc = mf_open(dir, bm, rl_keydir(rl), &mf)) != XTC_OK) {
 		rl_destroy(rl);
 		return rc;
 	}
@@ -11750,20 +11756,39 @@ xstore_rowlog_open(bt_t *bt, const char *dir, int fill_tree,
 		rc = XTC_E_IO;
 	}
 	if (rc == XTC_OK)
-		rc = xs_rl_apply_drops(bt, rl);
-	if (rc == XTC_OK && fill_tree) {
-		xs_rl_step(XS_RLREPLAY_FILL);
-		rc = xs_rl_fill_tree(bt, rl);
-	}
+		rc = xs_rl_apply_drops(rl);
 	if (rc != XTC_OK) {
 		rl_destroy(rl);
 		return rc;
 	}
-	bt_set_close_hook(xstore_cat_forget);
-	bt_set_user(bt, rl);
 	if (clock != NULL)
 		*clock = r.max_ts;
+	*out = rl;
 	return XTC_OK;
+}
+
+int
+xstore_rowlog_attach(bt_t *bt, rowlog_t *rl, int fill_tree)
+{
+	int rc;
+
+	if (bt == NULL || rl == NULL)
+		return XTC_E_INVAL;
+	xs_rl_drop(bt);
+	if (fill_tree) {
+		xs_rl_step(XS_RLREPLAY_FILL);
+		if ((rc = xs_rl_fill_tree(bt, rl)) != XTC_OK)
+			return rc;
+	}
+	bt_set_close_hook(xstore_cat_forget);
+	bt_set_user(bt, rl);
+	return XTC_OK;
+}
+
+void
+xstore_rowlog_free(rowlog_t *rl)
+{
+	rl_destroy(rl);
 }
 
 /*
