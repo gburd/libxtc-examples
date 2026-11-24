@@ -47,17 +47,26 @@ extern "C" {
 typedef struct manifest manifest_t;
 
 /*
- * Open the manifest of directory `dir`, open every run it names through
- * bm into kd's run set, and delete the run files it does not name.  A
- * directory with no MANIFEST and no run file is a new store: an empty
- * manifest (next run 1, boundary 0, no run) is installed at once, so a
- * missing MANIFEST later is always damage.  XTC_E_IO, deleting nothing
+ * Open the manifest of directory `dir` and open every run it names
+ * through bm into kd's run set.  A directory with no MANIFEST and no run
+ * file is a new store: an empty manifest (next run 1, boundary 0, no
+ * run) is installed at once, so a missing MANIFEST later is always
+ * damage.  XTC_E_IO, deleting nothing
  * and naming the problem on stderr: a MANIFEST that cannot be read
  * (anything but "absent"), whose CRC fails, or that names a run that
  * fails run_open, and a missing MANIFEST beside run files.  File work
  * runs under xtc_blocking_run.
  */
 int  mf_open(const char *dir, bm_t *bm, keydir_t *kd, manifest_t **out);
+
+/* Delete the run files of m's directory that m does not name, and a
+ * stale MANIFEST.tmp: the leftovers of a flush that died before its
+ * rename.  Not part of mf_open, so an open that is refused later (a
+ * missing segment, a short log) changes nothing in the directory: an
+ * older MANIFEST restored by hand must not cost the newer runs.  NB:
+ * call it only once the store is known to open, and never while a
+ * flush is writing a run. */
+void mf_sweep(manifest_t *m);
 
 /* Close the runs and free.  NB: no keydir reader may be active. */
 void mf_close(manifest_t *m);

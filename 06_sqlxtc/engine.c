@@ -821,6 +821,10 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		sx_storage_abandon();
 		return SX_ERROR;
 	}
+	/* The store opens: only now delete what a flush that died before its
+	 * MANIFEST rename left in the WAL directory, so every refusal above
+	 * left the directory as it found it. */
+	xstore_rowlog_sweep(g_xbt);
 	return SX_OK;
 }
 

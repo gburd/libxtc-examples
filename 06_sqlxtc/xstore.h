@@ -118,6 +118,10 @@ int  xstore_rowlog_open(bm_t *bm, const char *dir, int used,
          struct rowlog **out, uint64_t *clock, uint64_t *end_wa);
 int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fill_tree);
 void xstore_rowlog_free(struct rowlog *rl);
+/* Delete the leftovers of a flush that died before its MANIFEST rename
+ * (mf_sweep).  sx_storage_open calls it last, once the store opens, so a
+ * refused open changes nothing in the WAL directory. */
+void xstore_rowlog_sweep(bt_t *bt);
 int  xstore_rowlog_flush(bt_t *bt);
 /* xstore_rowlog_flush unless a flush is running already: then
  * XTC_E_AGAIN at once. */

@@ -24,7 +24,8 @@
  *	    close the open finds the log ending short of where the close
  *	    left it, and after a crash whose flush boundary is in that
  *	    segment the replay finds the boundary past the newest segment
- *	    left; both are refused, twice, never opened short;
+ *	    left; both are refused, twice, never opened short, and
+ *	    neither refusal deletes a stray run file from the directory;
  *	  - a store from before the row log (a one-file log at <path>-wal,
  *	    sqlxtc 2.2 and earlier): refused with an error naming that
  *	    format, and nothing in the store changed.
@@ -159,7 +160,7 @@ rm_newest_segment(const char *wal)
 static void
 lost_tail(const char *path, int crash, int flush_last, const char *what)
 {
-	char wal[300], sql[300];
+	char wal[300], sql[300], stray[400];
 	sx_db *h = NULL;
 	int i, k;
 
@@ -185,12 +186,20 @@ lost_tail(const char *path, int crash, int flush_last, const char *what)
 	else
 		CK(sx_storage_close() == SX_OK);
 	rm_newest_segment(wal);
+	/* A stray run file, as a flush that died before its MANIFEST rename
+	 * leaves: a refused open must not delete it (the sweep runs only
+	 * once a store opens). */
+	snprintf(stray, sizeof stray, "%s/rl-999.run", wal);
+	CK((i = open(stray, O_WRONLY | O_CREAT | O_EXCL, 0600)) >= 0);
+	if (i >= 0)
+		close(i);
 	for (k = 0; k < 2; k++) {
 		int rc = sx_storage_open(path, 256);
 		CK(rc != SX_OK);
 		if (rc == SX_OK)
 			(void)sx_storage_close();
 	}
+	CK(access(stray, F_OK) == 0);
 	sx_storage_set_segment(0);
 	t_store_rm(path);
 	printf("  %s: refused twice\n", what);

@@ -11836,6 +11836,15 @@ xstore_rowlog_free(rowlog_t *rl)
 	rl_destroy(rl);
 }
 
+void
+xstore_rowlog_sweep(bt_t *bt)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+
+	if (rl != NULL)
+		rl_sweep(rl);
+}
+
 /*
  * Recovery driver.  One forward scan over the log redoes every update
  * (idempotent: version keys (rowid, ~commit_ts) are immutable) and, as

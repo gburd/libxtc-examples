@@ -420,7 +420,7 @@ mf_file_busy(const manifest_t *m, uint64_t id)
  * before its rename left them, and nothing durable refers to them (a
  * flush's boundary reaches the WAL only after mf_flush returns XTC_OK).
  * The directory walk and the unlinks run under xtc_blocking_run. */
-static void
+void
 mf_sweep(manifest_t *m)
 {
 	struct mf_job j, u;
@@ -550,7 +550,6 @@ mf_open(const char *dir, bm_t *bm, keydir_t *kd, manifest_t **out)
 		mf_close(m);
 		return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
 	}
-	mf_sweep(m);
 	*out = m;
 	return XTC_OK;
 }

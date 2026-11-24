@@ -718,6 +718,13 @@ rl_attached(const rowlog_t *rl)
 	return rl->mf != NULL;
 }
 
+void
+rl_sweep(rowlog_t *rl)
+{
+	if (rl->mf != NULL)
+		mf_sweep(rl->mf);
+}
+
 uint64_t
 rl_boundary(const rowlog_t *rl)
 {

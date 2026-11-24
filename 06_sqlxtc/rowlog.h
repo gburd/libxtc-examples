@@ -151,6 +151,8 @@ uint64_t rl_boundary(const rowlog_t *rl);
 int  rl_attached(const rowlog_t *rl);
 /* 1 once the attached manifest fail-stopped (mf_failed). */
 int  rl_manifest_failed(const rowlog_t *rl);
+/* mf_sweep of the attached manifest (none: a no-op). */
+void rl_sweep(rowlog_t *rl);
 uint64_t rl_nursery_rows(rowlog_t *rl);
 
 /* Versions held, and record bytes held (frame memory, approximately). */

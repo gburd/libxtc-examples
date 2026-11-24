@@ -13,7 +13,8 @@
  *	  reopen     the manifest restores the runs, the boundary and the
  *	             next run id; every row is found; a run file the
  *	             manifest does not name (a flush that died before its
- *	             install) and a MANIFEST.tmp are deleted;
+ *	             install) and a MANIFEST.tmp are kept by the open and
+ *	             deleted by mf_sweep;
  *	  refuse     a manifest with a bad CRC, or naming a run whose header
  *	             does not match, refuses the open and deletes nothing;
  *	  missing    a MANIFEST that is gone while run files remain, or that
@@ -222,6 +223,10 @@ t_flush_reopen(void)
 	if (m == NULL)
 		return;
 	CK(mf_nruns(m) == 2 && mf_boundary(m) == g_bnd * 1000u);
+	/* The open deletes nothing; the sweep, run once the store opens,
+	 * does. */
+	CK(exists("rl-77.run") && exists("MANIFEST.tmp"));
+	mf_sweep(m);
 	CK(!exists("rl-77.run") && !exists("MANIFEST.tmp"));
 	for (i = 0, bad = 0; i < 1000; i++)
 		bad += !found_as(kd, 1 + i % 3, (int64_t)i,
