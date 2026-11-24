@@ -15,7 +15,8 @@
  *	DROP TABLE / ALTER TABLE RENAME still resolve correctly afterwards,
  *	and the renamed table keeps exactly its columns (the rename once
  *	appended stale stack bytes to its schema: INSERT then declined).
- *	Off a loop.
+ *	A dropped and a renamed-away table stay gone across a reopen, and
+ *	the old name can be created again.  Off a loop.
  */
 
 #include <stdint.h>
@@ -136,6 +137,21 @@ main(void)
 	CK(one(h, "SELECT count(*) FROM c2") == 1);
 	CK(one(h, "SELECT count(*) FROM a") == 0);
 	CK(one(h, "SELECT count(*) FROM b") == 50);
+	/* A table dropped and one renamed away, seen first by a cold cache
+	 * after a reopen: the catalog's tombstones must read as gone (the
+	 * catalog walk keeps a row's deleted flag), and a dropped name is
+	 * free again. */
+	CK(sx_exec(h, "DROP TABLE a", NULL) == SX_OK);
+	CK(sx_exec(h, "ALTER TABLE b RENAME TO b2", NULL) == SX_OK);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM a") == -2);
+	CK(one(h, "SELECT count(*) FROM b") == -2);
+	CK(one(h, "SELECT count(*) FROM b2") == 50);
+	CK(sx_exec(h, "CREATE TABLE b(k INTEGER PRIMARY KEY)", NULL) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM b") == 0);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
 	unlink(path); unlink(wal); unlink(dwb);
