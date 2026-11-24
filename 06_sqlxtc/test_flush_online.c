@@ -31,7 +31,13 @@
  *	  (3) the WAL on disk stayed bounded (segments below each flush
  *	      boundary are deleted);
  *	  (4) shutdown during a flush does not hang, and the store still
- *	      recovers every acknowledged commit.
+ *	      recovers every acknowledged commit;
+ *	  (5) one flush at a time (XS_LK_FLUSH): a flush held at its run
+ *	      write (MF_STEP_RUN) while a second proc commits rows and asks
+ *	      for a flush of its own; the second waits for the first, and
+ *	      after a crash every acknowledged row is there and the store
+ *	      opens.  Without the lock the second works on the first's
+ *	      frozen delta at the same time.
  */
 
 #include <stdio.h>
@@ -259,6 +265,114 @@ stop_during_checkpoint(void)
 	(void)sx_storage_close();
 }
 
+/* (5): flush A holds once its delta is frozen, until flush B, asked for
+ * after A froze, has returned or ~200 ms passed since B asked (B waits
+ * behind A for the flush lock). */
+static int g_two_armed, g_two_held, g_two_bask, g_two_bdone, g_two_brc = 99;
+static long g_two_rows;
+
+static void
+two_hook(int step)
+{
+	int ms;
+
+	if (step != MF_STEP_FROZEN || !xtc_atomic_load_i32(&g_two_armed,
+	    xtc_mo_seq_cst))
+		return;
+	xtc_atomic_store_i32(&g_two_armed, 0, xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_two_held, 1, xtc_mo_seq_cst);
+	for (ms = 0; ms < 60000 && !xtc_atomic_load_i32(&g_two_bask,
+	    xtc_mo_seq_cst); ms++)
+		(void)xtc_proc_sleep(1000LL * 1000);
+	for (ms = 0; ms < 200 && !xtc_atomic_load_i32(&g_two_bdone,
+	    xtc_mo_seq_cst); ms++)
+		(void)xtc_proc_sleep(1000LL * 1000);
+}
+
+static int g_two_arc = 99, g_two_b_first;
+
+static void
+two_a(void *arg)
+{
+	(void)arg;
+	xtc_atomic_store_i32(&g_two_arc, sx_storage_checkpoint(),
+	    xtc_mo_seq_cst);
+	/* B asked while A was frozen: with one flush at a time it cannot
+	 * have finished before A did. */
+	xtc_atomic_store_i32(&g_two_b_first, xtc_atomic_load_i32(&g_two_bdone,
+	    xtc_mo_seq_cst), xtc_mo_seq_cst);
+}
+
+static void
+two_b(void *arg)
+{
+	char sql[200];
+	sx_db *h = NULL;
+	int i;
+
+	(void)arg;
+	while (!xtc_atomic_load_i32(&g_two_held, xtc_mo_seq_cst))
+		(void)xtc_proc_sleep(1000LL * 1000);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	for (i = 0; h != NULL && i < 500; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO two VALUES(%d, "
+		    "'%0120d')", 1000 + i, i);
+		if (sx_exec(h, sql, NULL) == SX_OK)
+			g_two_rows++;
+	}
+	sx_close(h);
+	xtc_atomic_store_i32(&g_two_bask, 1, xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_two_brc, sx_storage_checkpoint(),
+	    xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_two_bdone, 1, xtc_mo_seq_cst);
+	sx_storage_quiesce();
+}
+
+static void
+two_flushers(void)
+{
+	char sql[200];
+	xtc_loop_t *loop = NULL;
+	xtc_proc_opts_t po = { .size = sizeof(xtc_proc_opts_t), .name = "fa" };
+	xtc_pid_t pid;
+	sx_db *h = NULL;
+	int i;
+
+	CK(sx_storage_open(g_path, 2048) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE two(k INTEGER PRIMARY KEY, pad TEXT)",
+	    NULL) == SX_OK);
+	for (i = 0; i < 1000; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO two VALUES(%d, "
+		    "'%0120d')", i, i);
+		if (sx_exec(h, sql, NULL) == SX_OK)
+			g_two_rows++;
+	}
+	sx_close(h);
+	xtc_atomic_store_i32(&g_two_armed, 1, xtc_mo_seq_cst);
+	xstore_rowlog_flush_hook(two_hook);
+	if (xtc_loop_create(&loop) != XTC_OK) { g_fail = 1; return; }
+	CK(sx_storage_run(loop) == SX_OK);
+	(void)xtc_proc_spawn(loop, two_a, NULL, &po, &pid);
+	po.name = "fb";
+	(void)xtc_proc_spawn(loop, two_b, NULL, &po, &pid);
+	CK(xtc_loop_run(loop) == XTC_OK);
+	xtc_loop_destroy(loop);
+	xstore_rowlog_flush_hook(NULL);
+	CK(xtc_atomic_load_i32(&g_two_b_first, xtc_mo_seq_cst) == 0);
+	CK(xtc_atomic_load_i32(&g_two_arc, xtc_mo_seq_cst) == SX_OK);
+	CK(xtc_atomic_load_i32(&g_two_brc, xtc_mo_seq_cst) == SX_OK);
+	sx_storage_abandon();
+	CK(sx_storage_open(g_path, 2048) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM two") == g_two_rows);
+	printf("  two flushers: the second waited for the first; %lld of %ld "
+	    "rows after a crash\n",
+	    (long long)one(h, "SELECT count(*) FROM two"), g_two_rows);
+	sx_close(h);
+	(void)sx_storage_close();
+}
+
 static int64_t
 one(sx_db *h, const char *sql)
 {
@@ -358,6 +472,8 @@ main(void)
 
 	/* (4) stop the engine while a flush is running */
 	stop_during_checkpoint();
+	/* (5) a second flusher while one is held mid-flush */
+	two_flushers();
 
 	(void)sx_shutdown();
 	t_store_rm(g_path);

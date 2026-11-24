@@ -11495,7 +11495,13 @@ xs_rowlog_flush_locked(bt_t *bt)
 	xs_rl_step(XS_RLFLUSH_INSTALLED);
 	/* Segments below the boundary hold only flushed rows now: the next
 	 * roll deletes them. */
+#if XTC_DST_BUG(XTC_DST_BUG_RELEASEEND)
+	/* planted 112: release to the WAL end, past the commits made during
+	 * the flush */
+	wal_set_release(g_xwal, xs_release_boundary(wal_end_wa(g_xwal)));
+#else
 	wal_set_release(g_xwal, xs_release_boundary(rl_boundary(rl)));
+#endif
 	xs_rl_step(XS_RLFLUSH_RELEASED);
 	return XTC_OK;
 }
@@ -11509,9 +11515,16 @@ xstore_rowlog_flush(bt_t *bt)
 {
 	int rc;
 
+#if XTC_DST_BUG(XTC_DST_BUG_FLUSHLOCK)
+	/* planted 113: no flush lock */
+	(void)xtc_mask_enter();
+	rc = xs_rowlog_flush_locked(bt);
+	(void)xtc_mask_leave();
+#else
 	xs_lk(XS_LK_FLUSH);
 	rc = xs_rowlog_flush_locked(bt);
 	xs_unlk(XS_LK_FLUSH);
+#endif
 	return rc;
 }
 

@@ -13,7 +13,13 @@
  *	  steal    the WAL is kept from the first spill record of a STEAL
  *	           transaction still open: a flush while one is open deletes
  *	           no segment past that record, and once it ends the next
- *	           flush releases them.
+ *	           flush releases them;
+ *	  release  the WAL is released to the flush boundary, never to the
+ *	           WAL end: commits acknowledged while a flush runs (after
+ *	           its freeze) have their rows in the new nursery and their
+ *	           frames past the boundary, so a crash after later rolls
+ *	           must still find them (64 KiB segments, the commits made
+ *	           from the flush's step hook).
  *	fsync is interposed: once armed (by the flush's step hook, when
  *	MANIFEST.tmp is written), the next fsync of a directory, the one
  *	after the rename, fails with EIO.  The run is bounded by alarm(120).
@@ -63,6 +69,30 @@ step_hook(int step)
 	if (step == MF_STEP_TMP && g_arm_at_tmp) {
 		g_arm_at_tmp = 0;
 		g_dirsync_fail = 1;
+	}
+}
+
+static long one(sx_db *h, const char *sql);
+
+/* t_release's step hook: once the flush's run is written (the nursery
+ * frozen, the boundary set), commit g_rel_n rows into table b on
+ * g_rel_h, once. */
+static sx_db *g_rel_h;
+static int g_rel_n;
+
+static void
+release_hook(int step)
+{
+	char sql[400];
+	int i, n = g_rel_n;
+
+	if (step != MF_STEP_RUN || n == 0)
+		return;
+	g_rel_n = 0;
+	for (i = 0; i < n; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO b VALUES(%d, '%0200d')",
+		    i, i);
+		CK(sx_exec(g_rel_h, sql, NULL) == SX_OK);
 	}
 }
 
@@ -188,6 +218,58 @@ t_steal(const char *path)
 	    (unsigned)lo_open, (unsigned)lo_after);
 }
 
+static void
+t_release(const char *path)
+{
+	char sql[400];
+	sx_db *h = NULL;
+	int i;
+
+	t_store_rm(path);
+	sx_storage_set_segment(64u << 10);
+	/* No flush but the test's own. */
+	sx_storage_set_nursery(1u << 20, 1ull << 30);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE a(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	CK(sx_exec(h, "CREATE TABLE b(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	for (i = 0; i < 300; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO a VALUES(%d, '%0200d')",
+		    i, i);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+	}
+	/* 1200 commits during the flush: several segments past its
+	 * boundary. */
+	g_rel_h = h;
+	g_rel_n = 1200;
+	xstore_rowlog_flush_hook(release_hook);
+	CK(sx_storage_checkpoint() == SX_OK);
+	xstore_rowlog_flush_hook(NULL);
+	CK(g_rel_n == 0);
+	/* Later commits roll the log, which applies the release. */
+	for (i = 300; i < 900; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO a VALUES(%d, '%0200d')",
+		    i, i);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+	}
+	sx_close(h);
+	sx_storage_abandon();
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM a") == 900);
+	CK(one(h, "SELECT count(*) FROM b") == 1200);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	sx_storage_set_segment(0);
+	sx_storage_set_nursery(0, 0);
+	printf("  release: 1200 commits acknowledged during a flush survive a "
+	    "crash after the release took effect\n");
+}
+
 int
 main(void)
 {
@@ -202,6 +284,7 @@ main(void)
 	close(fd);
 	t_dirsync(path);
 	t_steal(path);
+	t_release(path);
 	t_store_rm(path);
 	if (!g_fail)
 		printf("ok test_flush_fail\n");

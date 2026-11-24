@@ -55,5 +55,10 @@
 /* xstore.c: ALTER TABLE RENAME commits the table's catalog row before its
  * indexes' rows, in two commits */
 #define XTC_DST_BUG_RENAME2    91
+/* xstore.c: the WAL release after a flush is the WAL end, not the flush
+ * boundary */
+#define XTC_DST_BUG_RELEASEEND 112
+/* xstore.c: two nursery flushes may run at once (no XS_LK_FLUSH) */
+#define XTC_DST_BUG_FLUSHLOCK  113
 
 #endif /* SQLXTC_SX_DST_H */
