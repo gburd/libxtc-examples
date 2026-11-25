@@ -34,7 +34,7 @@ PLANTS = (
      "\treturn r;",
      "\tr = xs_row_live(cx->bt, tableid, rowid);\n\treturn r > 0;"),
 )
-FILES = ("xstore.c", "vexec.c", "engine.c", "btree.h")
+FILES = ("xstore.c", "xstore_legacy.c", "vexec.c", "engine.c", "btree.h")
 
 
 def gate(gate_py, d):

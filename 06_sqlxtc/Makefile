@@ -87,6 +87,12 @@ ENGINE_NATIVE = engine.o db.o quack.o metrics.o \
     vexec.o vxfunc.o sql_parse.o sql_parse_drv.o sql_ast.o sql_parse_gen.o \
     xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
 
+# LEGACY: the one-file-WAL recovery (xstore_legacy.c, tests only until
+# phase (f)).  Neither the server nor ENGINE_NATIVE links it; only the
+# tests of that path add it, and test/test_legacy_reach.sh checks that
+# the server and the engine objects name none of it.
+LEGACY_OBJ = xstore_legacy.o
+
 TARGET = sqlxtc-server
 
 .PHONY: all clean distclean test lime sql_parse
@@ -313,21 +319,21 @@ test-wal: test_wal
 	./test_wal
 
 # ---- WAL durability + crash recovery for the xstore SQL engine ----
-test_wal_recover: test_wal_recover.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_wal_recover.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_wal_recover: test_wal_recover.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_wal_recover.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-wal-recover: test_wal_recover
 	./test_wal_recover
 
 # ---- WAL write/fsync failure: fail-stop, never ack a lost commit ----
-test_wal_fail: test_wal_fail.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_wal_fail.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_wal_fail: test_wal_fail.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_wal_fail.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-wal-fail: test_wal_fail
 	./test_wal_fail
 
-test_torn_smo: test_torn_smo.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_torn_smo.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_torn_smo: test_torn_smo.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_torn_smo.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-torn-smo: test_torn_smo
 	./test_torn_smo
@@ -338,11 +344,13 @@ test: test-rderr-sites
 test-rderr-sites:
 	python3 -B test/test_rderr_sites.py .
 	python3 -B test/test_rderr_selftest.py .
-# The engine cannot reach the legacy one-file-WAL recovery (xstore.h).
+# The engine cannot reach the legacy one-file-WAL recovery (xstore.h,
+# xstore_legacy.c): the server and the engine objects, linked without
+# xstore_legacy.o, name none of its symbols.
 test: test-legacy-reach
-test-legacy-reach:
-	python3 -B test/test_legacy_reach.py .
-	python3 -B test/test_legacy_selftest.py .
+test-legacy-reach: $(TARGET) $(ENGINE_NATIVE) $(OBJS) $(LEGACY_OBJ)
+	CC="$(CC)" bash test/test_legacy_reach.sh $(TARGET) \
+	    $(sort $(OBJS) $(ENGINE_NATIVE))
 
 # Elias-Fano chunks, the keydir's static stage (STORAGE_DESIGN 5.2).
 test: test-ef
@@ -413,8 +421,8 @@ test_wal_seg: test_wal_seg.c wal.o
 test-wal-seg: test_wal_seg
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_seg
 
-test_wal_compact: test_wal_compact.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_wal_compact.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_wal_compact: test_wal_compact.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_wal_compact.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-wal-compact: test_wal_compact
 	./test_wal_compact
@@ -465,8 +473,8 @@ test-xstore-scan: test_xstore_scan
 	./test_xstore_scan
 
 # ---- secondary indexes (CREATE INDEX): build, DML maintenance, seek ----
-test_index: test_index.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_index.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_index: test_index.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_index.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-index: test_index
 	./test_index
@@ -619,8 +627,8 @@ test-xlog: test_xlog
 	./test_xlog
 
 # ---- recovery undo pass + CLR writing (synthetic loser log) ----
-test_recover_undo: test_recover_undo.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
-	$(CC) $(CFLAGS) -o $@ test_recover_undo.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
+test_recover_undo: test_recover_undo.c xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
+	$(CC) $(CFLAGS) -o $@ test_recover_undo.c xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
 
 test-recover-undo: test_recover_undo
 	./test_recover_undo
@@ -629,8 +637,8 @@ test-recover-undo: test_recover_undo
 # Both recovery paths must survive a torn tail without ballooning memory
 # (caps its own RLIMIT_AS at 256 MB internally so a regression fails
 # cleanly instead of OOMing the box).  Increment 1 of the design notes.
-test_steal_torn: test_steal_torn.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
-	$(CC) $(CFLAGS) -o $@ test_steal_torn.c xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
+test_steal_torn: test_steal_torn.c xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o
+	$(CC) $(CFLAGS) -o $@ test_steal_torn.c xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LDFLAGS)
 
 test-steal-torn: test_steal_torn
 	./test_steal_torn
@@ -690,8 +698,8 @@ test-redo-page: test_redo_page
 	./test_redo_page
 
 # ---- end-to-end in-place physiological crash recovery (XL_PAGE images) ----
-test_inplace_redo: test_inplace_redo.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_inplace_redo.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_inplace_redo: test_inplace_redo.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_inplace_redo.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-inplace-redo: test_inplace_redo
 	./test_inplace_redo
@@ -699,8 +707,8 @@ test-inplace-redo: test_inplace_redo
 # ---- Increment 4: fuzzy (O(dirty)) checkpoint + recLSN-horizon log
 # truncation; in-place recovery from the horizon matches a full-scan
 # recovery exactly ----
-test_fuzzy_checkpoint: test_fuzzy_checkpoint.c $(ENGINE_NATIVE)
-	$(CC) $(CFLAGS) -o $@ test_fuzzy_checkpoint.c $(ENGINE_NATIVE) $(LDFLAGS)
+test_fuzzy_checkpoint: test_fuzzy_checkpoint.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_fuzzy_checkpoint.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)
 
 test-fuzzy-checkpoint: test_fuzzy_checkpoint
 	./test_fuzzy_checkpoint
@@ -978,29 +986,29 @@ test-cursor-resume: test_cursor_resume
 	./test_cursor_resume
 
 # ---- clean-restart fast path: trust a cleanly shut-down base ----
-test_clean_restart: test_clean_restart.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_clean_restart.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_clean_restart: test_clean_restart.c engine.o db.o quack.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_clean_restart.c engine.o db.o quack.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-clean-restart: test_clean_restart
 	./test_clean_restart
 
 # ---- STEAL: large transaction spills to disk; undo on crash with CLRs ----
-test_steal: test_steal.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal.c engine.o db.o quack.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal: test_steal.c engine.o db.o quack.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal.c engine.o db.o quack.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal: test_steal
 	./test_steal
 
-test_steal_page: test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal_page: test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal_page.c engine.o db.o quack.o metrics.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal-page: test_steal_page
 	./test_steal_page
 
 # ---- Increment 3: physiological non-split-leaf logging -> torn-leaf
 # in-place recovery is durable + atomic ----
-test_steal_leaf: test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
-	$(CC) $(CFLAGS) -o $@ test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+test_steal_leaf: test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_steal_leaf.c engine.o db.o quack.o metrics.o xstore.o $(LEGACY_OBJ) $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
 
 test-steal-leaf: test_steal_leaf
 	./test_steal_leaf
@@ -1412,7 +1420,8 @@ test-uniq-long: test_uniq_long
 # latched bt_seek_ge and cursor fallbacks.
 test: test-latched
 LATCHED_TESTS = test_point_read test_index_walk test_index test_uniq_long
-LATCHED_ENGINE = $(filter-out btree.o,$(ENGINE_NATIVE)) btree_latched.o
+LATCHED_ENGINE = $(filter-out btree.o,$(ENGINE_NATIVE)) btree_latched.o \
+    $(LEGACY_OBJ)
 $(LATCHED_TESTS:=_latched): %_latched: %.c $(LATCHED_ENGINE)
 	$(CC) $(CFLAGS) -DBT_OLC_ENABLED=0 -o $@ $< $(LATCHED_ENGINE) $(LDFLAGS)
 

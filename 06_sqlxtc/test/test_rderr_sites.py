@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Read-error gate: no B-tree read's error is taken for success.
 
-The readers are the closure: a non-void function of xstore.c that calls
+The readers are the closure: a non-void function of xstore.c (or of
+xstore_legacy.c, the legacy recovery moved out of it) that calls
 a reader at an unmarked site is a reader, to any depth (closure()), so a
 new helper between a caller and the read never hides the caller.
 test_rderr_selftest.py plants three dropped checks behind two levels of
@@ -12,7 +13,7 @@ bt_cursor_open / next / prev / resume / seek*, bt_get*, bt_first* /
 bt_last*, bt_lookup or bt_sample_keys that returns int: the others,
 bt_get_ext and bt_get_meta, read in-memory superblock words and cannot
 fail), of a row-log read (ROWLOG_READS: rowlog.h, keydir.h and run.h),
-and of every function in xstore.c, vexec.c and
+and of every function in xstore.c, xstore_legacy.c, vexec.c and
 engine.c that returns a value and calls one of those directly, and of
 the named read helpers built on them (READ_HELPERS), must either
 propagate a failure or carry a marker on its line:
@@ -57,7 +58,7 @@ import os
 import re
 import sys
 
-FILES = ("xstore.c", "vexec.c", "engine.c")
+FILES = ("xstore.c", "xstore_legacy.c", "vexec.c", "engine.c")
 WINDOW = 12
 MARKER = "RDERR_OK:"
 
@@ -544,7 +545,7 @@ def tested(text, after, fn_lo, fn_hi, vars_):
 # vexec.c and engine.c reach storage only through xstore.h's functions,
 # which READ_HELPERS names; a closure over them would make every executor
 # function that can fail a "reader".
-CLOSURE_FILES = ("xstore.c",)
+CLOSURE_FILES = ("xstore.c", "xstore_legacy.c")
 
 
 def closure(texts, raws, fns, seed):

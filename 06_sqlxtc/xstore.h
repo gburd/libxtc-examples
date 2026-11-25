@@ -166,9 +166,12 @@ void xstore_rowlog_flush_hook(void (*fn)(int step));
  * and two libxtc sim tiers (test_sim_crash_recover, and
  * test_sim_compose_crash, the home of plant 3) until phase (f) replaces
  * them with in-place recovery over the segmented WAL (STORAGE_DESIGN
- * 12, row (f)), and those tests with it.  test/test_legacy_reach.py
- * fails the build if anything outside this path can reach it, and the
- * two recoveries refuse an engine store (a tree whose row log has a
+ * 12, row (f)), and those tests with it.  They live in
+ * xstore_legacy.c, an object that sqlxtc-server and the engine object
+ * set do not link (a test that uses them links xstore_legacy.o itself),
+ * so nothing in the engine can reach them: test/test_legacy_reach.sh
+ * checks the server's link and the engine objects with nm.  The two
+ * recoveries refuse an engine store (a tree whose row log has a
  * manifest) with XTC_E_INVAL before they touch it.
  */
 

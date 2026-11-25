@@ -301,8 +301,11 @@ xstore_checkpoint_wal, xstore_fuzzy_checkpoint: a bare tree rebuilt
 from a one-file log, whose row log is then loaded from the tree), kept
 for the tests and two libxtc sim tiers until phase (f) replaces it with
 in-place recovery over the segmented WAL.  The engine cannot reach it:
-test/test_legacy_reach.py fails the build if it can, and both
-recoveries refuse an engine store.  Every check that
+it lives in its own object, xstore_legacy.o, which the server and the
+engine object set do not link (only its tests do), so any reference
+to it fails the server's link, and test/test_legacy_reach.sh checks
+with nm that no engine object names one of its symbols.  All four entry
+points refuse an engine store before they touch it.  Every check that
 can refuse a store runs before the page file is written, so a refused
 store is refused again by the next open, with nothing changed.  A
 non-empty page file beside a log directory with no MANIFEST or no
