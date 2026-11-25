@@ -50,6 +50,15 @@
  *	again, and keep the entry: the index then finds the row, before and
  *	after a clean reopen (REVIEW-step7 S3; plant 118 skips the check).
  *
+ *	retry: two applies of one row interleave.  A (stamp a) has copied
+ *	the current version C into the tree; before A installs, B (stamp
+ *	b < a, a blind write applied out of order) applies whole.  A's
+ *	install, which expects C, must fail, and A must copy B and install
+ *	again, so a snapshot in [b, a) reads B (REVIEW-step7 S4).  Only
+ *	blind writes (the C API's xstore_put_rec, the catalog rows) can
+ *	overlap like this: a SQL write of a row waits out any commit in
+ *	flight on it (the write-write check), so no sim tier reaches it.
+ *
  *	#includes xstore.c to call the GC and the apply directly and to
  *	interpose on bt_insert, bt_delete and bt_cursor_open.
  */
@@ -104,20 +113,33 @@ t_bt_delete(bt_t *bt, const void *k, uint16_t kl)
 }
 
 /* bt_insert: fail the next version-key insert of row (g_fail_tid,
- * g_fail_rid) with XTC_E_IO, once. */
+ * g_fail_rid) with XTC_E_IO, once; or, with g_race_arm, apply B whole
+ * (stamp g_race_b) right after the next insert succeeds. */
 static uint32_t g_fail_tid;
 static int64_t g_fail_rid = -1;
+static int g_race_arm;
+static uint64_t g_race_b;
 
 int
 t_bt_insert(bt_t *bt, const void *k, uint16_t kl, const void *v,
     uint16_t vl)
 {
+	int rc;
+
 	if (g_fail_rid >= 0 && kl == XS_VKLEN &&
 	    dec_tableid(k) == g_fail_tid && dec_rowid(k) == g_fail_rid) {
 		g_fail_rid = -1;
 		return XTC_E_IO;
 	}
-	return bt_insert(bt, k, kl, v, vl);
+	rc = bt_insert(bt, k, kl, v, vl);
+	if (g_race_arm) {
+		uint8_t b[2] = { 0, 'B' };
+
+		g_race_arm = 0;
+		CK(xs_apply_version(bt, g_fail_tid, 1, g_race_b, b, 2) ==
+		    XTC_OK);
+	}
+	return rc;
 }
 
 static long
@@ -362,6 +384,37 @@ reuse(void)
 	close_store(path, h, r);
 }
 
+/* The retry case (the file header). */
+static void
+retry(void)
+{
+	char path[256];
+	sx_db *h = NULL, *r = NULL;
+	bt_t *bt;
+	uint8_t a_rec[2] = { 0, 'A' }, out[1 + XS_VMAX];
+	uint64_t a;
+	rl_ver_t c;
+	int n;
+
+	open_store(path, sizeof path, "t-retry", &h, &r);
+	bt = sx_storage_bt();
+	CK(xstore_table_id(bt, "t", &g_fail_tid) == 1);
+	CK(sx_exec(h, "INSERT INTO t VALUES(1, 'C')", NULL) == SX_OK);
+	g_race_b = hlc_tick();
+	a = hlc_tick();
+	g_race_arm = 1;
+	CK(xs_apply_version(bt, g_fail_tid, 1, a, a_rec, 2) == XTC_OK);
+	CK(g_race_arm == 0);                /* B applied inside A */
+	CK(rl_get(bt_user(bt), g_fail_tid, 1, &c, NULL, 0) == 1 && c.ts == a);
+	n = xs_point_get(bt, g_fail_tid, 1, g_race_b, out, (int)sizeof out,
+	    NULL);
+	if (!(n > 0 && out[1] == 'B'))
+		fprintf(stderr, "retry: at snapshot b the row reads %c, want B\n",
+		    n > 0 ? out[1] : '-');
+	CK(n > 0 && out[1] == 'B');
+	close_store(path, h, r);
+}
+
 /* w of row k in table u, read by a fresh statement on h: the value, or
  * -1 if the read failed (*msg then holds the error). */
 static long
@@ -480,6 +533,7 @@ main(void)
 		tombcopy(modes[i]);
 	prunefail();
 	reuse();
+	retry();
 	copyfail(0, 0);
 	copyfail(0, 1);
 	copyfail(1, 0);
