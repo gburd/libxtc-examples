@@ -53,6 +53,16 @@ xstore_undo_clrs(void)
 	return xtc_atomic_load_u64(&g_undo_clrs, xtc_mo_relaxed);
 }
 
+/* 1 if bt is an engine store (its row log is attached to a manifest):
+ * this path must not touch it. */
+static int
+xs_legacy_refuses(bt_t *bt)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+
+	return rl != NULL && rl_attached(rl);
+}
+
 /* Load every row's newest version from `bt` into rl.  XTC_OK or the
  * read's error (counted).  The cursor is parked across each install:
  * an install may park, and no B-tree latch is held across one.
@@ -137,7 +147,7 @@ xs_legacy_reload(bt_t *bt, int load)
 	int rc;
 
 	if (!load) {
-		if (rl != NULL && rl_attached(rl))
+		if (xs_legacy_refuses(bt))
 			return XTC_E_INVAL;   /* an engine store: never this path */
 		xs_rl_drop(bt);       /* the replay rewrites the tree under it */
 		return XTC_OK;
@@ -696,6 +706,9 @@ int
 xstore_checkpoint_wal(bt_t *bt, struct wal *w, const char *wal_path)
 {
 	struct xs_dump_ctx dc;
+
+	if (xs_legacy_refuses(bt))
+		return XTC_E_INVAL;       /* an engine store: never this path */
 	memset(&dc, 0, sizeof dc);
 	dc.bt = bt;
 	dc.clock = xstore_clock();
@@ -753,8 +766,10 @@ xstore_fuzzy_checkpoint(bt_t *bt, bm_t *bm, struct wal *w,
 	uint64_t horizon;
 	int rc;
 
-	(void)bt;
-	if (bm == NULL || w == NULL || wal_path == NULL)
+	/* Before bm_checkpoint writes the page file: an engine store is
+	 * never this path's. */
+	if (xs_legacy_refuses(bt) || bm == NULL || w == NULL ||
+	    wal_path == NULL)
 		return XTC_E_INVAL;
 
 	/*

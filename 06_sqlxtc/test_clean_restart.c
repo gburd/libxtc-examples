@@ -26,8 +26,10 @@
  *	    segment the replay finds the boundary past the newest segment
  *	    left; both are refused, twice, never opened short, and
  *	    neither refusal deletes a stray run file from the directory;
- *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace)
- *	    refuses the engine's store, and the store still serves;
+ *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace,
+ *	    xstore_checkpoint_wal, xstore_fuzzy_checkpoint) refuses the
+ *	    engine's store without writing the page file, and the store
+ *	    still serves;
  *	  - a store from before the row log (a one-file log at <path>-wal,
  *	    sqlxtc 2.2 and earlier): refused with an error naming that
  *	    format, and nothing in the store changed.
@@ -42,6 +44,7 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "btree.h"        /* bt_bm */
 #include "xstore.h"
 #include "xtc.h"
 #include "t_tmp.h"
@@ -260,6 +263,28 @@ main(void)
 	CK(xstore_recover(sx_storage_bt(), wal) == XTC_E_INVAL);
 	CK(xstore_recover_inplace(sx_storage_bt(), NULL, wal, NULL) ==
 	    XTC_E_INVAL);
+	/* The two checkpoints too, before bm_checkpoint writes the page
+	 * file: with a page dirty (an UPDATE's superseded version), its
+	 * size and mtime do not move. */
+	{
+		struct stat a, b;
+		uint64_t hz = 0;
+		sx_db *u = NULL;
+
+		CK(sx_open(":memory:", &u) == SX_OK);
+		CK(sx_exec(u, "UPDATE t SET v = 'upd' WHERE k = 1", NULL) ==
+		    SX_OK);
+		sx_close(u);
+		CK(stat(path, &a) == 0);
+		CK(xstore_checkpoint_wal(sx_storage_bt(), sx_storage_wal(),
+		    wal) == XTC_E_INVAL);
+		CK(xstore_fuzzy_checkpoint(sx_storage_bt(),
+		    bt_bm(sx_storage_bt()), sx_storage_wal(), wal, &hz) ==
+		    XTC_E_INVAL);
+		CK(stat(path, &b) == 0 && b.st_size == a.st_size &&
+		    b.st_mtim.tv_sec == a.st_mtim.tv_sec &&
+		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec && hz == 0);
+	}
 	CK(count_rows() == 60);
 	sx_storage_close();
 	CK(sx_storage_open(path, 64) == SX_OK);
