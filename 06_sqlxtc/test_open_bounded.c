@@ -22,14 +22,26 @@
  *	  - replay a nursery of at most twice the bound;
  *	  - serve every row (count, and a point read).
  *	The open time is printed, not asserted (a loaded host varies it).
+ *
+ *	Then CYCLES clean restarts of a small store, one row committed in
+ *	each (STORAGE_DESIGN 7.4: a close flushes the nursery only when the
+ *	next replay would be long).  Between the 100th restart and the last
+ *	the run count, the WAL segment count and the WAL directory's size
+ *	must not grow (beyond the rows' own bytes), and the close must not
+ *	get slower: a close that flushed every time would add a run per
+ *	restart, and every lookup and the close's own GC probe each run.
+ *	"cycles N" as the arguments runs only this part, N restarts (the
+ *	valgrind run uses a smaller N).
  *	Each open runs in a freshly exec'd process (this program with
  *	"open <path> <what>"), so the load's memory, still mapped in the
  *	loader, cannot hide the open's.
  */
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -148,6 +160,88 @@ reopen_child(const char *path, const char *what, long rows)
 
 static const char *g_self;
 
+/* What a WAL directory holds: run files, segments, allocated bytes. */
+struct waldir {
+	int  runs, segs;
+	long kib;
+};
+
+static struct waldir
+waldir_of(const char *path)
+{
+	struct waldir w = { 0, 0, 0 };
+	char d[300], p[600];
+	struct dirent *e;
+	struct stat sb;
+	DIR *dh;
+
+	snprintf(d, sizeof d, "%s-wal", path);
+	if ((dh = opendir(d)) == NULL)
+		return w;
+	while ((e = readdir(dh)) != NULL) {
+		snprintf(p, sizeof p, "%s/%s", d, e->d_name);
+		if (e->d_name[0] == '.' || stat(p, &sb) != 0)
+			continue;
+		w.kib += (long)(sb.st_blocks / 2);
+		w.runs += strncmp(e->d_name, "rl-", 3) == 0;
+		w.segs += strncmp(e->d_name, "wal-", 4) == 0;
+	}
+	closedir(dh);
+	return w;
+}
+
+/*
+ * `cycles` clean restarts of a small store, one row each: the WAL
+ * directory and the close's time at the 100th restart and at the last
+ * must match (see the header).  The slack: a 1 MiB zero-fill chunk of
+ * the segment plus the rows' bytes, and twice the close time plus 2 ms.
+ */
+static void
+restart_cycles(const char *path, int cycles)
+{
+	struct waldir at100 = { 0, 0, 0 }, end;
+	char sql[300];
+	sx_db *h = NULL;
+	int64_t t0, first = 0, last = 0;
+	int c;
+
+	t_store_rm(path);
+	for (c = 0; c < cycles && !g_fail; c++) {
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		if (c == 0)
+			CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, "
+			    "v TEXT)", NULL) == SX_OK);
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%0100d')",
+		    c + 1, c);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		sx_close(h);
+		t0 = xtc_clock_mono();
+		CK(sx_storage_close() == SX_OK);
+		t0 = xtc_clock_mono() - t0;
+		if (c < 100)
+			first += t0;
+		if (c >= cycles - 100)
+			last += t0;
+		if (c == 99)
+			at100 = waldir_of(path);
+	}
+	end = waldir_of(path);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM t") == cycles);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	printf("  %d clean restarts: runs %d -> %d, segments %d -> %d, WAL "
+	    "directory %ld -> %ld KiB, close %.2f -> %.2f ms (100th, last)\n",
+	    cycles, at100.runs, end.runs, at100.segs, end.segs, at100.kib,
+	    end.kib, first / 1e8, last / 1e8);
+	CK(end.runs == at100.runs && end.segs == at100.segs);
+	CK(end.kib <= at100.kib + 1024 + (long)cycles * 300 / 1024);
+	CK(last <= 2 * first + 100 * 2000000LL);
+	t_store_rm(path);
+}
+
 static int
 reopen(const char *path, const char *what, const char *rows)
 {
@@ -180,6 +274,10 @@ main(int argc, char **argv)
 		return 1;
 	close(fd);
 	unlink(path);
+	if (argc == 3 && strcmp(argv[1], "cycles") == 0) {
+		restart_cycles(path, atoi(argv[2]) > 100 ? atoi(argv[2]) : 101);
+		return g_fail;
+	}
 	load(path, ROWS);
 	CK(sx_storage_close() == SX_OK);
 	CK(reopen(path, "clean close", "200000") == 0);
@@ -196,6 +294,7 @@ main(int argc, char **argv)
 	sx_storage_abandon();
 	CK(reopen(path, "a nearly full nursery, after a crash", "60000") == 0);
 	t_store_rm(path);
+	restart_cycles(path, 1000);
 	if (!g_fail)
 		printf("ok test_open_bounded\n");
 	return g_fail;

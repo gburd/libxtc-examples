@@ -1041,6 +1041,64 @@ sx_storage_quiesce(void)
 	g_xrunning = 0;
 }
 
+/*
+ * A clean close's nursery flush (STORAGE_DESIGN 7.4).  Every open
+ * replays the WAL from the manifest's flush boundary, and walks the
+ * boundary's segment from its header (a frame start is found only by
+ * walking the frames before it), so the replay costs the nursery's rows
+ * plus the WAL bytes from that header to the end.  A clean close keeps
+ * both small, but only when they are large: a flush writes a run, and
+ * until phase (d) merges runs every lookup and every scan probes each
+ * one, so a flush at every close would add a run per restart.  So the
+ * close flushes when the next open's replay would be long:
+ *   - the nursery holds a sixteenth of its bound (4096 rows or 2 MiB of
+ *     records by default): a replay of that is about 10 ms cold, and a
+ *     run of fewer rows than that is a run phase (d) would rather not
+ *     have, so a close adds at most one run per sixteenth of a nursery
+ *     written, never one per restart;
+ *   - or the replay would walk SX_CLOSE_WALK bytes of WAL or more.  Then
+ *     the close starts a new segment first, so the boundary is at its
+ *     start and the next walk reads one checkpoint frame.  4 MiB cold is
+ *     about 15 ms of reading and CRC checking, more than the roll costs
+ *     (about 10 ms: a segment created, its header and the directory
+ *     fsynced).
+ * Below both, the nursery stays in the WAL, the open replays it as
+ * before, and the replay stays under those bounds.
+ *
+ * A failed flush keeps the nursery in the WAL, where the open replays it
+ * as it does after a crash, so the close stays clean: nothing the open
+ * does trusts that the flush ran.  A roll or a flush that fail-stops the
+ * log (a segment that cannot be created, a manifest install whose
+ * durability is unknown) leaves wal_failed() set, and the caller then
+ * does not mark the store clean.
+ */
+#define SX_CLOSE_WALK (4ull << 20)
+
+static void
+sx_close_flush(void)
+{
+	uint64_t b = rl_boundary(bt_user(g_xbt)), end = wal_end_wa(g_xwal);
+	uint64_t walk;
+	uint32_t bseg = WAL_WA_SEG(b);
+	int due;
+
+	/* The bytes the replay walks: from the boundary segment's header to
+	 * the end.  Boundary 0 (no flush yet) replays from segment 1, which
+	 * no release has deleted.  A boundary in an older segment than the
+	 * end's means a segment that rolled when full: long. */
+	if (bseg == 0)
+		bseg = 1;
+	walk = WAL_WA_SEG(end) != bseg ? SX_CLOSE_WALK :
+	    WAL_WA_OFF(end) - WAL_SEG_HDR;
+	due = xstore_rowlog_flush_due(g_xbt, g_nursery_rows / 16,
+	    g_nursery_bytes / 16) != 0;
+	if (!due && walk < SX_CLOSE_WALK)
+		return;
+	if (walk >= SX_CLOSE_WALK && wal_roll(g_xwal) != XTC_OK)
+		return;
+	(void)xstore_rowlog_flush(g_xbt);
+}
+
 int
 sx_storage_close(void)
 {
@@ -1062,8 +1120,9 @@ sx_storage_close(void)
 	 * marker is written ONLY if every step succeeded: a page that did not
 	 * reach the file, a failed sync, or a log that fail-stopped earlier
 	 * all leave the flag unset, so the next open discards the page file
-	 * and rebuilds its indexes from the row log -- always safe.  The row log needs nothing at
-	 * close: its runs are durable and the WAL holds its nursery.
+	 * and rebuilds its indexes from the row log -- always safe.  The row
+	 * log's nursery is flushed into a run first (sx_close_flush), so the
+	 * next open's replay is short; the open does not depend on it.
 	 */
 	if (g_xbt != NULL && g_xbm != NULL) {
 		uint64_t rderr = xstore_read_errors();
@@ -1079,6 +1138,11 @@ sx_storage_close(void)
 		 * in the row log). */
 		if (ok)
 			(void)xstore_gc_close(g_xbt);
+		if (ok && g_xwal != NULL) {
+			sx_close_flush();
+			if (wal_failed(g_xwal))
+				ok = 0;            /* the roll or the flush fail-stopped */
+		}
 		if (ok && bm_checkpoint(g_xbm) != XTC_OK)   /* flush all dirty pages + fsync */
 			ok = 0;
 		/* A page the close could not read (GC's walk, the reap) may be

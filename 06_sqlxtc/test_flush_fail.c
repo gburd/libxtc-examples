@@ -30,7 +30,13 @@
  *	  reopen   the segments below the flush boundary are released at
  *	           open (no snapshot or STEAL transaction survives a
  *	           restart): a flush, a crash before any roll, then an open
- *	           and a roll, and the oldest segment left is the boundary's.
+ *	           and a roll, and the oldest segment left is the boundary's;
+ *	  close    a clean close flushes a nursery past a sixteenth of its
+ *	           bound, so the next open replays nothing; a close whose
+ *	           flush fails (rl_flush_fail_at) is still clean: the next
+ *	           open replays the nursery from the WAL, trusts the page
+ *	           file and keeps its indexes (no rebuild), and has every
+ *	           row.
  *	The first open of t_dirsync's new store also checks that the WAL
  *	directory's name is durable when the open returns: its parent was
  *	fsynced after the mkdir (mkdir and fsync are interposed).
@@ -397,6 +403,53 @@ t_reopen(const char *path)
 	    "below the boundary's (%u)\n", (unsigned)bseg);
 }
 
+static void
+t_close(const char *path)
+{
+	char sql[400];
+	sx_db *h = NULL;
+	uint64_t r0;
+
+	t_store_rm(path);
+	/* A bound of 1600 rows: the close flushes from 100 (a sixteenth). */
+	sx_storage_set_nursery(1600, 1ull << 30);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	CK(sx_exec(h, "CREATE INDEX tv ON t(v)", NULL) == SX_OK);
+	fill(h, 0, 300);
+	sx_close(h);
+	/* The close's flush fails at its first row: the close is clean. */
+	(void)rl_flush_fail_at(1);
+	CK(sx_storage_close() == SX_OK);
+	CK(rl_flush_fail_at(0) == 0);              /* the fault fired */
+	r0 = xstore_index_rebuild_count();
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(xstore_rowlog_nursery_rows(sx_storage_bt()) >= 300);   /* replayed */
+	CK(xstore_index_rebuild_count() == r0);   /* trusted, indexes kept */
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM t") == 300);
+	snprintf(sql, sizeof sql, "SELECT k FROM t WHERE v = '%0300d'", 17);
+	CK(one(h, sql) == 17);              /* through the index */
+	sx_close(h);
+	/* A close whose flush works: the next open replays no row. */
+	CK(sx_storage_close() == SX_OK);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(xstore_rowlog_nursery_rows(sx_storage_bt()) == 0);
+	CK(xstore_index_rebuild_count() == r0);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM t") == 300);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	sx_storage_set_nursery(0, 0);
+	printf("  close: a clean close whose nursery flush failed reopened "
+	    "trusted with its indexes, the nursery replayed; one whose flush "
+	    "worked replayed nothing\n");
+}
+
 int
 main(void)
 {
@@ -414,6 +467,7 @@ main(void)
 	t_release(path);
 	t_enospc(path);
 	t_reopen(path);
+	t_close(path);
 	t_store_rm(path);
 	if (!g_fail)
 		printf("ok test_flush_fail\n");

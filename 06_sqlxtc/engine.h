@@ -117,8 +117,11 @@ void sx_storage_on_failure(void (*fn)(const char *what, void *arg),
     void *arg);
 void sx_storage_quiesce(void);
 /* Clean shutdown: write the page file's dirty pages, sync it, record
- * the log's end and mark the page file clean.  The row log needs
- * nothing (its runs are durable and the log holds its nursery).
+ * the log's end and mark the page file clean.  The row log's runs are
+ * durable and the log holds its nursery; the close flushes the nursery
+ * into a run when the next open's replay would be long (a sixteenth of
+ * the nursery's bound, or 4 MiB of log to walk), so a clean restart
+ * replays little.  A failed flush leaves the nursery to that replay.
  * Returns SX_OK, or SX_ERROR if any write or sync failed, or the log
  * had fail-stopped -- the page file is then NOT marked clean and the
  * next open discards it and rebuilds the indexes from the row log. */

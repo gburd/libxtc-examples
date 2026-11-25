@@ -291,7 +291,18 @@ the WAL is replayed from the flush boundary, each committed frame's rows
 installed into the nursery (xstore_rowlog_open), so recovery reads
 O(nursery) of log.  A clean shutdown marks the page file trusted (the
 marker is written only if every shutdown flush and sync succeeded); a
-trusted open keeps the page file and its indexes.  After a crash the
+trusted open keeps the page file and its indexes.  The clean shutdown
+also keeps the next replay short: when the nursery holds a sixteenth of
+its bound, or the replay would walk 4 MiB of log or more, it flushes
+the nursery (after starting a new segment, in the second case), so the
+next open replays a checkpoint frame and no row.  Below both it leaves
+the nursery in the log, where the replay stays under those bounds; a
+flush at every shutdown would add a run per restart, and until runs
+are merged (phase d) every lookup probes each run.  The open never
+depends on the flush: it replays from the boundary whatever the close
+did, so a shutdown whose flush failed is still clean.  The open also
+releases the segments below the boundary (no snapshot survives a
+restart), and the next roll deletes them.  After a crash the
 page file is discarded and starts empty, and the indexes are rebuilt
 from the row log;
 the in-place path (double-write buffer + page-LSN-gated redo,
