@@ -5896,17 +5896,27 @@ xs_gc_interim_drops(rowlog_t *rl, uint64_t horizon, struct xs_dropset *d)
  * and its tree versions are gone (the tree walk ran first and
  * finished).  A catalog tombstone the catalog's mark does not cover
  * stays: it alone keeps its id from being handed out again.  Adds the
- * RIDs forgotten to *n.  XTC_OK or the read's error.
+ * RIDs forgotten to *n.  XTC_OK, XTC_E_NOMEM or the read's error.
+ *
+ * The walk uses the row log's iterator.  The horizon is at or below
+ * xs_visible(), so every tombstone it can forget was installed before
+ * the iterator was opened, and the iterator returns it (rl_iter_next's
+ * NB).  A version the iterator returns that a newer one has replaced
+ * since is harmless: rl_forget forgets only the current version of
+ * that exact ts, under the row's stripe.
  */
 static int
 xs_gc_interim_forget(rowlog_t *rl, uint32_t tid, uint64_t horizon,
     uint32_t mark, int *n)
 {
 	int64_t from = INT64_MIN;
+	rl_iter_t *it;
 	rl_ver_t v;
 	int rc;
 
-	while ((rc = rl_next(rl, tid, from, &v, NULL, 0)) == 1) {
+	if ((rc = rl_iter_open(rl, tid, &it)) != XTC_OK)
+		return rc;
+	while ((rc = rl_iter_next(it, from, &v, NULL, 0)) == 1) {
 		if ((v.flags & RL_F_DELETED) && v.ts <= horizon &&
 		    !((tid == XS_CAT_TABLEID || tid == XS_IDXCAT_TABLEID) &&
 		    v.rid > 0 && (uint64_t)v.rid > mark))
@@ -5915,6 +5925,7 @@ xs_gc_interim_forget(rowlog_t *rl, uint32_t tid, uint64_t horizon,
 			break;
 		from = v.rid + 1;
 	}
+	rl_iter_close(it);
 	return rc < 0 ? rc : XTC_OK;
 }
 
