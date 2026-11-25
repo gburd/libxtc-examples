@@ -752,6 +752,11 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}
+	/* No snapshot and no STEAL transaction survives a restart, so the
+	 * segments below the durable flush boundary are free from here: the
+	 * first roll unlinks them (STORAGE_DESIGN 7.4).  Without this they
+	 * waited for the session's first flush. */
+	wal_set_release(g_xwal, rl_boundary(rl));
 	/* The store opens: from here on the page file is written. */
 	if (trusted) {
 		idxtag = bt_get_ext(g_xbt, SX_SUP_IDX);

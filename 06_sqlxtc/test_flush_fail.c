@@ -26,7 +26,11 @@
  *	           every statement retry it forever: once the nursery is at
  *	           twice its bound the log fail-stops, every later write is
  *	           refused with the read-only I/O error, and after a crash
- *	           every acknowledged row is there.
+ *	           every acknowledged row is there;
+ *	  reopen   the segments below the flush boundary are released at
+ *	           open (no snapshot or STEAL transaction survives a
+ *	           restart): a flush, a crash before any roll, then an open
+ *	           and a roll, and the oldest segment left is the boundary's.
  *	The first open of t_dirsync's new store also checks that the WAL
  *	directory's name is durable when the open returns: its parent was
  *	fsynced after the mkdir (mkdir and fsync are interposed).
@@ -46,6 +50,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "btree.h"        /* bt_user */
 #include "engine.h"
 #include "manifest.h"
 #include "rowlog.h"
@@ -358,6 +363,40 @@ t_enospc(const char *path)
 	    "crash\n", ok, ok);
 }
 
+static void
+t_reopen(const char *path)
+{
+	sx_db *h = NULL;
+	uint32_t bseg;
+
+	t_store_rm(path);
+	sx_storage_set_segment(64u << 10);
+	sx_storage_set_nursery(1u << 20, 1ull << 30);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	fill(h, 0, 600);
+	CK(sx_storage_checkpoint() == SX_OK);
+	bseg = WAL_WA_SEG(rl_boundary(bt_user(sx_storage_bt())));
+	CK(bseg > 2 && seg_lo() < bseg);     /* no roll since the flush */
+	sx_close(h);
+	sx_storage_abandon();
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(wal_roll(sx_storage_wal()) == XTC_OK);
+	CK(seg_lo() == bseg);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM t") == 600);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	sx_storage_set_segment(0);
+	sx_storage_set_nursery(0, 0);
+	printf("  reopen: the first roll after an open released the segments "
+	    "below the boundary's (%u)\n", (unsigned)bseg);
+}
+
 int
 main(void)
 {
@@ -374,6 +413,7 @@ main(void)
 	t_steal(path);
 	t_release(path);
 	t_enospc(path);
+	t_reopen(path);
 	t_store_rm(path);
 	if (!g_fail)
 		printf("ok test_flush_fail\n");
