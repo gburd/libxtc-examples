@@ -61,6 +61,7 @@
 #include "xstore.h"
 
 #include <pthread.h>
+#include <stddef.h>      /* offsetof */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3118,13 +3119,15 @@ typedef struct xstore_cursor {
 	int          have_last;      /* last_rowid is valid */
 	int64_t      last_rowid;     /* the last rowid the walk resolved */
 	int64_t      rowid;          /* current visible row */
-	uint8_t      val[XS_VMAX];
 	uint16_t     vlen;
-	uint8_t      stage[1 + XS_VMAX]; /* xs_cur_step's value (flag byte first) */
 	uint64_t     visited;        /* rows examined (metric, flushed at close) */
 	int          err;            /* XTC_E_* that ended the walk, or 0 */
 	int          iter_ok;        /* the walk may use the row log's iterator */
 	rl_iter_t   *iter;           /* its iterator (xs_cur_step), or NULL */
+	/* The payload buffers last: xs_scan_new does not clear them (each is
+	 * written before it is read), and every point read opens a scan. */
+	uint8_t      val[XS_VMAX];   /* the current row's payload, vlen bytes */
+	uint8_t      stage[1 + XS_VMAX]; /* xs_cur_step's value (flag byte first) */
 } xstore_cursor_t;
 
 /*
@@ -3512,7 +3515,6 @@ struct xstore_scan {
 	int64_t        *ryw_ins;
 	int             ryw_nins, ryw_ii;
 	int             ryw_held;        /* s->c holds a committed row not yet returned */
-	uint8_t         ryw_val[XS_VMAX]; /* staging for a wbuf payload */
 	/* Read-ahead (plain committed scans): visible rows copied out of the
 	 * row log's walk in batches.  The first row is read alone (a point
 	 * or LIMIT 1 read never fills a batch); then batches grow 16, 32,
@@ -3521,6 +3523,8 @@ struct xstore_scan {
 	int             ra_n, ra_i, ra_want;
 	xstore_ctx_t   *err_cx;    /* connection a read error is reported to */
 	char            name[64];  /* the table, for that report */
+	uint8_t         ryw_val[XS_VMAX]; /* staging for a wbuf payload (last:
+	                                   * see xstore_cursor_t's buffers) */
 };
 
 /* A read-ahead batch: up to XS_RA_MAX rows, their payloads packed in
@@ -3557,8 +3561,14 @@ xs_scan_new(bt_t *bt, const char *table, uint64_t snap, int64_t lo,
 		return NULL;
 	}
 	*err = XTC_E_NOMEM;
-	s = (xstore_scan_t *)calloc(1, sizeof *s);
+	s = (xstore_scan_t *)malloc(sizeof *s);
 	if (s == NULL) return NULL;
+	/* Every field but the three payload buffers (12 KiB; each is written
+	 * before it is read) starts zero: clearing them cost a point read
+	 * about 4% of its time. */
+	memset(s, 0, offsetof(xstore_scan_t, c.val));
+	memset(&s->done, 0, offsetof(xstore_scan_t, ryw_val) -
+	    offsetof(xstore_scan_t, done));
 	*err = XTC_OK;
 	s->c.bt = bt;
 	s->c.tableid = tid;

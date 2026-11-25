@@ -29,6 +29,7 @@
  *	coalesce, ifnull.  Everything else falls back.
  */
 
+#include <stddef.h>      /* offsetof */
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -8753,12 +8754,14 @@ collect_plan(vx_stmt_t *plan, vx_result_t **res)
 
 	ncol = vx_column_count(plan);
 	if (ncol > (int)(sizeof rowbuf / sizeof rowbuf[0])) return 0;
-	out = (struct vx_result *)calloc(1, sizeof *out);
+	out = (struct vx_result *)malloc(sizeof *out);
 	if (out == NULL) return -1;
+	/* Only the result's own columns: the whole 64 x 64 name table is
+	 * 4 KiB, copied and cleared for every point read (readers check
+	 * col < ncol), so only the fields before it are cleared. */
+	memset(out, 0, offsetof(struct vx_result, name));
 	out->ncol = ncol;
 	out->nworkers = 1;
-	/* Only the result's own columns: the whole 64 x 64 name table is
-	 * 4 KiB, copied for every point read (readers check col < ncol). */
 	memcpy(out->name, plan->outname, sizeof out->name[0] * (size_t)ncol);
 	memcpy(out->aff, plan->outaff, sizeof out->aff[0] * (size_t)ncol);
 	memcpy(out->noaff, plan->outnoaff, sizeof out->noaff[0] * (size_t)ncol);
