@@ -238,7 +238,13 @@ restart_cycles(const char *path, int cycles)
 	    end.kib, first / 1e8, last / 1e8);
 	CK(end.runs == at100.runs && end.segs == at100.segs);
 	CK(end.kib <= at100.kib + 1024 + (long)cycles * 300 / 1024);
-	CK(last <= 2 * first + 100 * 2000000LL);
+	/* The close walks the nursery (the GC's tombstone pass), which here
+	 * grows to `cycles` rows, under the close's flush threshold: about
+	 * 0.3 ms natively by the last restart, but ten times that under
+	 * valgrind, so there the time is printed, not checked (a timing
+	 * bound, never a correctness one: XTC_UNDER_VALGRIND). */
+	if (getenv("XTC_UNDER_VALGRIND") == NULL)
+		CK(last <= 2 * first + 100 * 2000000LL);
 	t_store_rm(path);
 }
 
