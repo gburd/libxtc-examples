@@ -32,7 +32,7 @@
 
 #include "engine.h"
 #include "xstore.h"
-#include "xstore_int.h"
+#include "xstore_share.h"
 #include "bufmgr.h"
 #include "btree.h"
 #include "rowlog.h"

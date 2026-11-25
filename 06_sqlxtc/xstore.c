@@ -82,7 +82,7 @@
 #include "xtc_sync.h"
 #include "sx_dst.h"       /* DST planted bugs (no-op in prod) */
 #include "sx_siphash.h"   /* the hash of a truncated index key */
-#include "xstore_int.h"   /* shared with xstore_legacy.c */
+#include "xstore_share.h"   /* shared with xstore_legacy.c */
 #include "xtc_sim.h"      /* XTC_SIM_BUGGIFY: DST pessimal points (no-op in prod) */
 
 /*
@@ -5657,7 +5657,7 @@ xs_newer_than(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t base)
 	return rc == 1 && v.ts > base;
 }
 
-/* The dropped-table set (struct xs_dropset, xstore_int.h). */
+/* The dropped-table set (struct xs_dropset, xstore_share.h). */
 static uint32_t xs_hw_parse(const uint8_t *p, int n);   /* defined below */
 
 /*

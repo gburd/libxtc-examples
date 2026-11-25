@@ -2,7 +2,7 @@
  * Copyright (c) 2026, The XTC Project -- All rights reserved.
  * SPDX-License-Identifier: ISC
  *
- * examples/06_sqlxtc/xstore_int.h
+ * examples/06_sqlxtc/xstore_share.h
  *	What xstore.c shares with xstore_legacy.c, the one-file-WAL
  *	recovery that phase (b) keeps for tests only: the version-key
  *	layout, the reserved table ids, and the few xstore.c helpers the
@@ -12,8 +12,8 @@
  *	engine cannot reach the legacy path (test/test_legacy_reach.sh).
  */
 
-#ifndef SQLXTC_XSTORE_INT_H
-#define SQLXTC_XSTORE_INT_H
+#ifndef SQLXTC_XSTORE_SHARE_H
+#define SQLXTC_XSTORE_SHARE_H
 
 #include <stdint.h>
 
@@ -69,4 +69,4 @@ void xs_rl_drop(bt_t *bt);
 /* The bt close hook that forgets bt's caches and its row log. */
 void xstore_cat_forget(bt_t *bt);
 
-#endif /* SQLXTC_XSTORE_INT_H */
+#endif /* SQLXTC_XSTORE_SHARE_H */
