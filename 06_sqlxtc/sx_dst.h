@@ -69,5 +69,8 @@
 /* xstore.c: the interim GC deletes the tree copy of a current tombstone
  * (a racing re-INSERT's), so the live version under it shows through */
 #define XTC_DST_BUG_TOMBCOPY   117
+/* xstore.c: the index reap's reuse check ignores the row's current version
+ * (in the row log), so the entry of a value the row went back to is reaped */
+#define XTC_DST_BUG_REUSECUR   118
 
 #endif /* SQLXTC_SX_DST_H */

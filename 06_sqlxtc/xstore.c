@@ -2766,7 +2766,10 @@ xs_idx_key_reused(bt_t *bt, const struct xs_idx_rt *rt, int64_t rowid,
 		(void)xs_rd_count(rc);
 		return !XTC_DST_BUG(XTC_DST_BUG_REAPREAD); /* planted 86 */
 	}
-	if (rc == 1 && c.ts >= ts && !(c.flags & RL_F_DELETED)) {
+	/* planted 118: the current version is not checked, so a value the
+	 * row went back to loses its entry */
+	if (!XTC_DST_BUG(XTC_DST_BUG_REUSECUR) &&
+	    rc == 1 && c.ts >= ts && !(c.flags & RL_F_DELETED)) {
 		kl = xs_idx_rowkey(rt, rec, (int)(c.len > XS_VMAX ? XS_VMAX :
 		    c.len), rowid, 1, kk, (int)sizeof kk, NULL);
 		used = kl == klen && memcmp(kk, key, (size_t)kl) == 0;

@@ -43,6 +43,13 @@
  *	prune must keep T: forgotten, the next INSERT of the rowid has no
  *	current version to copy, and S reads L (REVIEW-step7 S2).
  *
+ *	reuse: a row's indexed value goes 10 -> 20 -> 10 while a snapshot
+ *	is held, so the 10 entry is queued for the reap at the first UPDATE
+ *	and reaped only after the second.  The reap's reuse check must see
+ *	that the current version, which is in the row log only, carries 10
+ *	again, and keep the entry: the index then finds the row, before and
+ *	after a clean reopen (REVIEW-step7 S3; plant 118 skips the check).
+ *
  *	#includes xstore.c to call the GC and the apply directly and to
  *	interpose on bt_insert, bt_delete and bt_cursor_open.
  */
@@ -299,6 +306,62 @@ prunefail(void)
 	close_store(path, h, r);
 }
 
+/* The first column of the first row of `sql` on h, or -1. */
+static long
+one(sx_db *h, const char *sql)
+{
+	sx_stmt *st = NULL;
+	long v = -1;
+
+	if (sx_prepare(h, sql, -1, &st, NULL) == SX_OK && sx_step(st) == SX_ROW)
+		v = (long)sx_column_int64(st, 0);
+	sx_finalize(st);
+	return v;
+}
+
+/* The reuse case (the file header). */
+static void
+reuse(void)
+{
+	char path[256], q[80];
+	sx_db *h = NULL, *r = NULL;
+	long n;
+	int i;
+
+	open_store(path, sizeof path, "t-reuse", &h, &r);
+	(void)xstore_autovacuum_set(h, 1);
+	CK(sx_exec(h, "CREATE TABLE u(k INTEGER PRIMARY KEY, v INT)", NULL) ==
+	    SX_OK);
+	CK(sx_exec(h, "CREATE INDEX u_v ON u(v)", NULL) == SX_OK);
+	CK(sx_exec(h, "INSERT INTO u VALUES(1, 10)", NULL) == SX_OK);
+	/* The held snapshot keeps the horizon below the 10 -> 20 commit, so
+	 * its queued 10 entry is reaped only after 20 -> 10. */
+	CK(sx_exec(r, "BEGIN", NULL) == SX_OK);
+	CK(one(r, "SELECT count(*) FROM u") == 1);
+	CK(sx_exec(h, "UPDATE u SET v = 20 WHERE k = 1", NULL) == SX_OK);
+	CK(sx_exec(h, "UPDATE u SET v = 10 WHERE k = 1", NULL) == SX_OK);
+	CK(sx_exec(r, "COMMIT", NULL) == SX_OK);
+	/* More commits: each reaps what is below the horizon. */
+	for (i = 2; i < 40; i++) {
+		snprintf(q, sizeof q, "INSERT INTO u VALUES(%d, %d)", i, 1000 + i);
+		CK(sx_exec(h, q, NULL) == SX_OK);
+	}
+	n = one(h, "SELECT count(*) FROM u WHERE v = 10");
+	if (n != 1)
+		fprintf(stderr, "reuse: %ld rows with v = 10 through the index, "
+		    "want 1\n", n);
+	CK(n == 1);
+	CK(one(h, "SELECT count(*) FROM u WHERE v = 20") == 0);
+	sx_close(r);
+	sx_close(h);
+	(void)sx_storage_close();
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_open(":memory:", &r) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM u WHERE v = 10") == 1);
+	close_store(path, h, r);
+}
+
 /* w of row k in table u, read by a fresh statement on h: the value, or
  * -1 if the read failed (*msg then holds the error). */
 static long
@@ -416,6 +479,7 @@ main(void)
 	for (i = 0; i < sizeof modes / sizeof modes[0]; i++)
 		tombcopy(modes[i]);
 	prunefail();
+	reuse();
 	copyfail(0, 0);
 	copyfail(0, 1);
 	copyfail(1, 0);
