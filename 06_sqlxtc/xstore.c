@@ -3419,12 +3419,17 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 	from = c->have_last ? c->last_rowid + 1 :
 	    c->has_lo ? c->lo : INT64_MIN;
 	/* The iterator, when the snapshot allows it (xs_scan_new), else a
-	 * fresh lookup per row.  No memory for it: the fresh lookups. */
-	if (c->iter_ok && c->iter == NULL &&
+	 * fresh lookup per row.  The first row is a fresh lookup either way:
+	 * positioning the iterator costs a cursor, a seek and a page copy
+	 * per run, which a one-row scan (every UPDATE or DELETE by key, and
+	 * every point read) would pay for one row.  No memory for it: the
+	 * fresh lookups. */
+	if (c->iter_ok && c->iter == NULL && c->have_last &&
 	    rl_iter_open(rl, c->tableid, &c->iter) != XTC_OK)
 		c->iter_ok = 0;
 	for (;;) {
-		rc = c->iter_ok ? rl_iter_next(c->iter, from, &v, vb + 1, XS_VMAX) :
+		rc = c->iter != NULL ?
+		    rl_iter_next(c->iter, from, &v, vb + 1, XS_VMAX) :
 		    rl_next(rl, c->tableid, from, &v, vb + 1, XS_VMAX);
 		/* The hook counts every read, the one that finds the end too
 		 * (a read error there would be taken for the table's end). */
