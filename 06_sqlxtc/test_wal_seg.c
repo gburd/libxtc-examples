@@ -31,6 +31,17 @@
  *	             check_from is not read;
  *	  refuse     wal_checkpoint and wal_truncate
  *	             refuse a segmented log; a one-file log reports wa 0.
+ *
+ *	Under valgrind it needs --fair-sched=yes, as test/test_valgrind.sh
+ *	runs it (with XTC_UNDER_VALGRIND=1).  While a roll writes the new
+ *	segment on a blocking-pool thread, every committer on the loop naps
+ *	in 20 us steps (wal_nap), so the loop thread never blocks in a
+ *	system call; valgrind's default scheduler lock is not fair and the
+ *	loop thread keeps taking it, so the pool thread whose pwrite has
+ *	returned never runs again and the test hangs.  The kernel's
+ *	scheduler has no such starvation (400 native runs pass).  So a
+ *	valgrind run without the harness's marker is refused with that
+ *	reason, rather than left to hang.
  */
 
 #include <assert.h>
@@ -560,9 +571,27 @@ cleanup(void)
 	(void)rmdir(g_dir);
 }
 
+/* 1 when valgrind runs this process: it preloads its vgpreload_*.so. */
+static int
+under_valgrind(void)
+{
+	const char *p = getenv("LD_PRELOAD");
+
+	return p != NULL && strstr(p, "vgpreload") != NULL;
+}
+
 int
 main(void)
 {
+	if (under_valgrind() && getenv("XTC_UNDER_VALGRIND") == NULL) {
+		fprintf(stderr, "test_wal_seg: under valgrind this test needs "
+		    "--fair-sched=yes (the default scheduler starves the "
+		    "blocking-pool thread writing a new segment while the "
+		    "committers nap on the loop); run it as test/test_valgrind.sh "
+		    "does: XTC_UNDER_VALGRIND=1 valgrind --fair-sched=yes "
+		    "./test_wal_seg\n");
+		return 2;
+	}
 	t_tmpl(g_dir, sizeof g_dir, "walseg");
 	if (mkdtemp(g_dir) == NULL) {
 		perror("mkdtemp");
