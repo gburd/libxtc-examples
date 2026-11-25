@@ -60,5 +60,11 @@
 #define XTC_DST_BUG_RELEASEEND 112
 /* xstore.c: two nursery flushes may run at once (no XS_LK_FLUSH) */
 #define XTC_DST_BUG_FLUSHLOCK  113
+/* xstore.c: the MVCC interim's apply does not move the superseded
+ * version into the tree */
+#define XTC_DST_BUG_SUPERSEDE  114
+/* xstore.c: the interim GC keeps the row log's current version as the
+ * survivor even above the horizon */
+#define XTC_DST_BUG_GCCUR      115
 
 #endif /* SQLXTC_SX_DST_H */

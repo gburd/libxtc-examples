@@ -7,7 +7,7 @@
  * examples/06_sqlxtc/test_clean_restart.c
  *	The two halves of a store and what each one restarts from.  The rows
  *	live in the row log (the run files and the WAL in <path>-wal); the
- *	page file holds the indexes and catalogs and a copy of the rows.  We
+ *	page file holds the indexes and the superseded row versions.  We
  *	populate a store and shut it down cleanly (which flushes the page
  *	file and marks its superblock clean), flush part of the rows into a
  *	run first, then:

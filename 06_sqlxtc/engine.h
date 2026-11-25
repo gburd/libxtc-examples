@@ -121,16 +121,17 @@ void sx_storage_quiesce(void);
  * nothing (its runs are durable and the log holds its nursery).
  * Returns SX_OK, or SX_ERROR if any write or sync failed, or the log
  * had fail-stopped -- the page file is then NOT marked clean and the
- * next open refills it from the row log. */
+ * next open discards it and rebuilds the indexes from the row log. */
 int  sx_storage_close(void);
 /* Drop all in-memory engine state WITHOUT a flush or clean marker,
  * simulating a crash (dirty pages lost, the log and the runs left as
  * they are on disk).  The next sx_storage_open replays the nursery from
- * the log and refills the page file from the row log.  Intended for
+ * the log, discards the page file and rebuilds the indexes from the row
+ * log.  Intended for
  * crash-recovery tests. */
 void sx_storage_abandon(void);
 /* Opens that found the cleanly closed base failing a page checksum (the
- * open's one descent to the first index leaf reads it) and refilled it
+ * open's one descent to the first index leaf reads it) and rebuilt it
  * from the row log instead. */
 uint64_t sx_storage_cksum_rebuilds(void);
 /* Buffer-pool statistics of the open store (zeroed when closed). */

@@ -99,10 +99,11 @@ void xstore_quiesce_end(void);
  * manifest's or the replay's error (the store is not usable).
  *
  * xstore_rowlog_attach gives `bt` that row log (it owns it from then on;
- * the bt close hook frees it).  fill_tree 1 (a fresh page file) first
- * puts every current version into the tree, which still holds them in
- * phase (b) for the snapshot reads.  On an error the caller still owns
- * rl and frees it with xstore_rowlog_free.
+ * the bt close hook frees it), making bt an engine store: from then on
+ * the tree holds only superseded versions (the MVCC interim of phase
+ * (b)), and its row log the current ones.  `fresh` 1 says the page file
+ * was just created (a crash open): nothing is copied into it.  On an
+ * error the caller still owns rl and frees it with xstore_rowlog_free.
  *
  * xstore_rowlog_flush moves the nursery into a run at level n0, with
  * the flush boundary computed under the commit lock from the commits in
@@ -116,7 +117,7 @@ void xstore_quiesce_end(void);
 struct rowlog;
 int  xstore_rowlog_open(bm_t *bm, const char *dir, int used,
          struct rowlog **out, uint64_t *clock, uint64_t *end_wa);
-int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fill_tree);
+int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fresh);
 void xstore_rowlog_free(struct rowlog *rl);
 /* Delete the leftovers of a flush that died before its MANIFEST rename
  * (mf_sweep).  sx_storage_open calls it last, once the store opens, so a
@@ -139,13 +140,13 @@ uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
  * manifest.h: frozen, run written, MANIFEST.tmp written, renamed,
  * frozen delta dropped), then XS_RLFLUSH_INSTALLED and
  * XS_RLFLUSH_RELEASED; the replay XS_RLREPLAY_FRAME per WAL frame and
- * XS_RLREPLAY_FILL before it refills a fresh page file. */
+ * XS_RLREPLAY_FILL once a crash open has made a fresh page file. */
 #define XS_RLFLUSH_BEGIN     11  /* before the boundary and the freeze */
 #define XS_RLFLUSH_BOUNDARY  14  /* the boundary read, the lock released */
 #define XS_RLFLUSH_INSTALLED 12  /* the run is installed, before release */
 #define XS_RLFLUSH_RELEASED  13  /* the WAL release boundary raised */
 #define XS_RLREPLAY_FRAME    21  /* a WAL frame replayed */
-#define XS_RLREPLAY_FILL     22  /* before the page file is refilled */
+#define XS_RLREPLAY_FILL     22  /* a crash open's fresh page file */
 void xstore_rowlog_flush_hook(void (*fn)(int step));
 
 /*

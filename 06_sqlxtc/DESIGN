@@ -292,8 +292,8 @@ installed into the nursery (xstore_rowlog_open), so recovery reads
 O(nursery) of log.  A clean shutdown marks the page file trusted (the
 marker is written only if every shutdown flush and sync succeeded); a
 trusted open keeps the page file and its indexes.  After a crash the
-page file is discarded, refilled with every current version from the row
-log (phase (b) keeps them in the tree too), and the indexes are rebuilt;
+page file is discarded and starts empty, and the indexes are rebuilt
+from the row log;
 the in-place path (double-write buffer + page-LSN-gated redo,
 xstore_recover_inplace) is exercised by tests only.  It is part of the
 LEGACY one-file-WAL recovery (xstore_recover, xstore_recover_inplace,
@@ -321,7 +321,7 @@ absent page file starts a new, empty store, since the rows were in the
 directory.  A clean-closed store whose log ends short of the tail its
 close recorded: restore the missing segments, or, to accept losing the
 commits in them, truncate the page file to 0 bytes; the open then
-refills it from the row log that is left and runs with what that log
+rebuilds it from the row log that is left and runs with what that log
 holds.  A missing segment that holds the flush boundary (after a
 crash, or with the MANIFEST kept and the segments gone): only
 restoring the segment opens the store.  The runs alone cannot be
@@ -342,16 +342,28 @@ survives a crash through the WAL.  Each table's rows are versioned;
 storage column 0 is the integer rowid (a table with no explicit primary
 key gets a hidden synthetic rowid column).
 
-Every version of a row is a tree key (table, rowid, commit stamp).  Each
-row's current version is also held in the row log (rowlog.c, over the
+Each row's current version is held in the row log (rowlog.c, over the
 keydir: keydir.c, with runs on disk, run.c, and their Elias-Fano index,
 ef.c), and every current-version read goes there: point reads, scans,
-the write-write and SSI checks, pre-images and the catalog.  A read at
-an older snapshot than a row's current version reads the tree.  The row
+the write-write and SSI checks, pre-images and the catalog.  The row
 log keeps in memory only its nursery (the rows committed since its last
 flush, replayed from the WAL at open, 6.3); flushed rows are in its
-runs, read through the buffer pool.  This is the half-converted state of
-the storage redesign: the tree still holds every version too.
+runs, read through the buffer pool.
+
+The tree holds only superseded versions, each under a key (table,
+rowid, commit stamp): the MVCC interim of phase (b).  A commit that
+replaces a row's current version first moves that version into the
+tree, then installs the new one in the row log (xs_apply_version); a
+read at a snapshot older than the current version reads the tree.  The
+version GC keeps, per row, what a live snapshot can still read: every
+tree version newer than the horizon and the first one at or below it
+while the current version is newer than the horizon, else nothing (the
+copy a racing commit made of a still-current version excepted); then it
+forgets current tombstones below the horizon in the row log.  No
+snapshot survives a crash, so a crash open's page file starts empty.
+Phase (c) replaces the tree versions with before-images in the WAL.  A
+bare tree (one a test drives directly, and the legacy recovery's, 6.3)
+keeps every version in the tree, as before the redesign.
 
 The engine provides:
 

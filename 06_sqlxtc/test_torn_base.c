@@ -123,6 +123,9 @@ main(void)
 	CK(sx_storage_open(path, FRAMES) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER, pad TEXT)", NULL) == SX_OK);
+	/* The rows live in the row log; the index on pad keeps the page
+	 * file big enough that the small pool evicts. */
+	CK(sx_exec(h, "CREATE INDEX t_pad ON t(pad, k)", NULL) == SX_OK);
 	sx_close(h);
 	insert_range(0, NROW / 2);
 	sx_storage_bm_stats(&bs);

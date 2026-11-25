@@ -9,11 +9,6 @@
  *	reports a latent sector error) must never cost a committed row.
  *	pread is interposed: once armed, every 4 KiB read of ONE data page
  *	of the page file fails with the chosen errno.
- *	  replay  a crash, then a rebuild open that reads the bad page while
- *	          it refills the page file from the row log: the open must be
- *	          refused with the row log byte-identical (or keep every row);
- *	          1.60-2.1.1 skipped the failed insert, compacted the log over
- *	          the short tree and returned SX_OK.
  *	  read    a trusted reopen, then indexed SELECTs until one reads
  *	          the bad page (an index leaf: the open reads none): that
  *	          SELECT returns an error, never a wrong count, the read
@@ -26,8 +21,10 @@
  *	          row (the rows come from the row log), a query reads every
  *	          row or fails, never a short count, and the restart serves
  *	          every row.
- *	  close   a trusted reopen, one more commit, a clean close whose GC
- *	          reads the bad page: the close does not mark the base clean,
+ *	  close   a trusted reopen, an UPDATE of every row (so the tree
+ *	          holds a superseded version of each), one more commit, a
+ *	          clean close whose GC reads the bad page (the first page it
+ *	          loads): the close does not mark the base clean,
  *	          the row log (WAL and MANIFEST) is byte-identical, and the
  *	          restart serves every row.  2.1.1 marked the base clean over
  *	          a log that held 288 of 2001.
@@ -251,43 +248,6 @@ teardown(void)
 	unlink(c);
 }
 
-/* A crash, then a rebuild open whose replay cannot read a page. */
-static void
-t_replay(void)
-{
-	char *w0, *w1;
-	size_t l0 = 0, l1 = 0;
-	long n;
-	int rc;
-
-	setup("eioreplay");
-	sx_storage_abandon(); /* crash: the log holds every row */
-	w0 = slurp_log(&l0);
-	CK(w0 != NULL);
-	arm(-1, EIO);
-	rc = sx_storage_open(g_path, 64);
-	g_armed = 0;
-	CK(g_hits > 0);
-	if (rc == SX_OK) {
-		/* Allowed only if nothing was lost, in this open and after. */
-		CK((n = count_rows()) == ROWS);
-		sx_storage_abandon();
-		printf("  replay: open rc=%d rows=%ld\n", rc, n);
-	} else {
-		w1 = slurp_log(&l1);
-		CK(w1 != NULL && l1 == l0 && memcmp(w0, w1, l0) == 0);
-		printf("  replay: open refused (rc=%d, %ld failed reads), log "
-		       "byte-identical (%zu bytes)\n",
-		    rc, g_hits, l0);
-		free(w1);
-	}
-	free(w0);
-	CK(sx_storage_open(g_path, 64) == SX_OK);
-	CK((n = count_rows()) == ROWS);
-	printf("  replay: reopen without the fault: %ld of %d rows\n", n, ROWS);
-	teardown();
-}
-
 /* The clean flag in the page file's superblock (struct bt_super:
  * magic:4 page_size:4 root_pid:8 height:8 clean:8). */
 static long
@@ -424,6 +384,26 @@ t_read_open(void)
 	teardown();
 }
 
+/* UPDATE every row of t, each in its own commit, so the tree holds a
+ * superseded version of each (the close's GC must then read them). */
+static void
+upd_all(void)
+{
+	sx_db *h = NULL;
+	char sql[400];
+	int k;
+
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	for (k = 0; k < ROWS; k++) {
+		snprintf(sql, sizeof sql, "UPDATE t SET v = 'ROW%05d-%0180d' "
+		    "WHERE k = %d", k, 1, k);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+	}
+	sx_close(h);
+}
+
 /* A clean close whose GC cannot read a page of the cold base: it must
  * not mark the base clean, the row log is untouched, and the restart
  * serves every row. */
@@ -438,16 +418,20 @@ t_close(void)
 	setup("eioclose");
 	CK(sx_storage_close() == SX_OK);
 	CK(sx_storage_open(g_path, 64) == SX_OK); /* trusted */
-	fill(ROWS, ROWS + 1);                     /* the close must GC */
+	/* Superseded versions for the close's GC to walk: the tree holds
+	 * no other row data (the rows are in the row log), so an UPDATE of
+	 * every row puts one per row in the tree, on pages a 64-frame pool
+	 * mostly evicts before the close. */
+	upd_all();
+	fill(ROWS, ROWS + 1);
 	w0 = slurp_log(&l0);
 	CK(w0 != NULL);
 	arm(-1, EIO);
 	rc = sx_storage_close();
 	g_armed = 0;
-	if (g_hits > 0) {
-		CK(rc != SX_OK);
-		CK(super_clean() == 0);
-	}
+	CK(g_hits > 0);
+	CK(rc != SX_OK);
+	CK(super_clean() == 0);
 	CK(log_same(w0, l0));
 	printf("  close: rc=%d (%ld failed reads), clean=%ld, row log "
 	       "byte-identical: %d\n",
@@ -464,7 +448,6 @@ main(void)
 {
 	alarm(120);
 	CK(sx_init() == SX_OK);
-	t_replay();
 	t_read();
 	t_read_open();
 	t_close();

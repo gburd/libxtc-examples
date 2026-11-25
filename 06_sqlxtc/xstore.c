@@ -24,10 +24,12 @@
  *	snapshot S returns, per rowid, the newest version with
  *	commit_ts <= S that is not a tombstone; newer
  *	versions stand in for xmax.
- *	Each row's CURRENT version is also held in the row log
- *	(rowlog.c), and every current-version read (point reads, scans,
- *	conflict checks, the catalog) goes there; the tree still holds
- *	every version, and a read at an older snapshot falls back to it.
+ *	Each row's CURRENT version is held in the row log (rowlog.c), and
+ *	every current-version read (point reads, scans, conflict checks,
+ *	the catalog) goes there.  In an engine store the tree holds only
+ *	the superseded versions (the MVCC interim of phase (b),
+ *	xs_apply_version), which a read at an older snapshot falls back
+ *	to; a bare tree (tests, the legacy recovery) holds every version.
  *	The row log holds in memory only its nursery, the rows committed
  *	since its last flush to a run file (xstore_rowlog_flush), which an
  *	open replays from the WAL; flushed rows are read from the runs
@@ -2300,9 +2302,10 @@ xs_idx_tuple_eq(const struct xs_idx_rt *e, const uint8_t *ra, int la,
 /*
  * The tree's row log (rowlog.h): the newest committed version of every
  * row, which the point reads use instead of a walk over the row's
- * version keys.  Every apply installs into it (xs_put_ts, xs_commit_ctx)
- * as well as into the tree; the tree still holds every version, so a
- * snapshot older than a row's current version reads the tree.
+ * version keys.  Every apply installs into it (xs_apply_version); a
+ * snapshot older than a row's current version reads the tree, which in
+ * an engine store holds the superseded versions only, and in a bare
+ * tree every version.
  *
  * The engine's tree gets its row log at open, from the manifest's runs
  * and the WAL (xstore_rowlog_open).  A tree with no log (one a test
@@ -2490,6 +2493,92 @@ xs_rl_put_committed(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 	wal_fail_stop(g_xwal);
 }
 
+/* 1 if bt is an engine store: its row log is attached to a manifest,
+ * so the row log holds every current version and the tree holds only
+ * superseded ones (the MVCC interim of phase (b)).  A bare tree (one a
+ * test drives, or the legacy recovery's) holds every version itself. */
+static int
+xs_interim(bt_t *bt)
+{
+	rowlog_t *rl = bt_user(bt);
+
+	return rl != NULL && rl_attached(rl);
+}
+
+/*
+ * Apply a committed version (tid, rid) @ ts, flag byte first in buf
+ * (blen bytes; the record follows it), after its log record is durable.
+ * The commit has happened whatever the tree does: a failed install
+ * fail-stops the store (xs_rl_put_committed).
+ *
+ * A bare tree gets the version itself, then the row log.  An engine
+ * store (xs_interim) keeps only superseded versions in the tree: the
+ * current version C moves into the tree under its own version key
+ * before the new one replaces it in the row log, so a snapshot older
+ * than ts still finds C (STORAGE_DESIGN 12 row (b), the MVCC interim).
+ * The install expects C, so a concurrent apply of the same row that got
+ * in between is seen and the step retried.  A version older than the
+ * current one (blind writes of one row may apply out of order) is
+ * already superseded: it goes to the tree only.  No row-log lock is
+ * held across a tree call.  Returns XTC_OK, or the tree write's error
+ * (nothing installed).
+ */
+static int
+xs_apply_version(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
+    const uint8_t *buf, uint16_t blen)
+{
+	uint8_t key[XS_VKLEN], cbuf[1 + XS_VMAX];
+	int deleted = blen >= 1 && (buf[0] & XS_F_DELETED);
+	int len = blen > 1 ? (int)blen - 1 : 0;
+	rowlog_t *rl = bt_user(bt);
+	rl_ver_t c;
+	int have, rc;
+
+	if (!xs_interim(bt)) {
+		enc_vkey(tid, rid, ts, key);
+		if ((rc = bt_insert(bt, key, XS_VKLEN, buf, blen)) != XTC_OK)
+			return rc;
+		xs_rl_put_committed(bt, tid, rid, ts, deleted, buf + 1, len);
+		return XTC_OK;
+	}
+	for (;;) {
+		have = rl_get(rl, tid, rid, &c, cbuf + 1, XS_VMAX);
+		if (have < 0) {
+			rc = have;
+			break;                    /* the row log is broken */
+		}
+		if (have == 1 && c.ts == ts)
+			return XTC_OK;            /* this version is current */
+		if (have == 1 && c.ts > ts) {
+			/* Superseded already: the tree keeps it for snapshots. */
+			enc_vkey(tid, rid, ts, key);
+			return bt_insert(bt, key, XS_VKLEN, buf, blen);
+		}
+		if (have == 1) {
+#if !XTC_DST_BUG(XTC_DST_BUG_SUPERSEDE)
+			/* planted 114 skips this: the superseded version is
+			 * lost to every snapshot older than ts */
+			cbuf[0] = (c.flags & RL_F_DELETED) ? XS_F_DELETED : 0;
+			enc_vkey(tid, rid, c.ts, key);
+			if ((rc = bt_insert(bt, key, XS_VKLEN, cbuf, (uint16_t)(1 +
+			    (c.len > XS_VMAX ? XS_VMAX : c.len)))) != XTC_OK)
+				return rc;
+#endif
+		}
+		rc = rl_install(rl, tid, rid, ts, deleted ? RL_F_DELETED : 0,
+		    deleted ? NULL : buf + 1, deleted ? 0u : (uint32_t)len,
+		    have == 1 ? c.ts : 0);
+		if (rc != 0)
+			break;                    /* installed, or out of memory */
+		/* Another apply of the row got in between: look again. */
+	}
+	if (rc < 0) {
+		xtc_atomic_store_i32(&g_idx_taint, 1, xtc_mo_release);
+		wal_fail_stop(g_xwal);
+	}
+	return XTC_OK;
+}
+
 /* The newest committed version of (tableid, rowid): 1 with *v and up
  * to cap record bytes in rec, 0 if the row has none, or the XTC_E_*
  * code of a row log that cannot answer (not counted: the caller does,
@@ -2616,8 +2705,31 @@ xs_idx_key_reused(bt_t *bt, const struct xs_idx_rt *rt, int64_t rowid,
     uint64_t ts, const uint8_t *key, int klen)
 {
 	bt_cursor_t *cur = NULL;
-	uint8_t startk[XS_VKLEN], kk[XS_IDX_KMAX];
+	uint8_t startk[XS_VKLEN], kk[XS_IDX_KMAX], *rec;
 	int used = 0, kl, rc;
+	rl_ver_t c;
+	/* The current version first: in an engine store it is only in the
+	 * row log (the tree holds the superseded ones).  An error answers
+	 * "used" (counted), as below. */
+	if ((rec = malloc(XS_VMAX)) == NULL)
+		return 1;
+	rc = xs_rl_get(bt, rt->tableid, rowid, &c, rec, /* RDERR_OK: "used" */
+	    XS_VMAX);
+	if (rc >= 0 && (xs_row_fault() || xs_reap_fault()))
+		rc = XTC_E_IO;
+	if (rc < 0) {
+		free(rec);
+		(void)xs_rd_count(rc);
+		return !XTC_DST_BUG(XTC_DST_BUG_REAPREAD); /* planted 86 */
+	}
+	if (rc == 1 && c.ts >= ts && !(c.flags & RL_F_DELETED)) {
+		kl = xs_idx_rowkey(rt, rec, (int)(c.len > XS_VMAX ? XS_VMAX :
+		    c.len), rowid, 1, kk, (int)sizeof kk, NULL);
+		used = kl == klen && memcmp(kk, key, (size_t)kl) == 0;
+	}
+	free(rec);
+	if (used)
+		return 1;
 	enc_vkey(rt->tableid, rowid, ~(uint64_t)0, startk);
 	rc = bt_cursor_open(bt, startk, XS_VKLEN, &cur);   /* RDERR_OK: "used" */
 	if (rc != XTC_OK) {
@@ -5492,7 +5604,6 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
     int deleted, uint64_t base, int insert, uint64_t *out_ts, uint32_t *ubad,
     int vis)
 {
-	uint8_t key[XS_VKLEN];
 	uint8_t buf[1 + XS_VMAX];
 	struct xs_inflight fl;
 	struct xs_idx_rt uq[16];
@@ -5572,13 +5683,10 @@ xs_put_ts(bt_t *bt, uint32_t tableid, int64_t rowid, const void *blob, int n,
 		/* An unread pre-image taints the indexes (a rebuild follows). */
 		prelen = xs_idx_preimage(bt, tableid, rowid, pre, /* RDERR_OK: taints */
 		    XS_VMAX);
-	enc_vkey(tableid, rowid, ts, key);
 	buf[0] = deleted ? XS_F_DELETED : 0;
 	if (!deleted && n > 0) memcpy(buf + 1, blob, (size_t)n);
-	rc = bt_insert(bt, key, XS_VKLEN, buf, (uint16_t)(1 + (deleted ? 0 : n)))
-	    == XTC_OK ? SX_OK : SX_ERROR;
-	if (rc == SX_OK)
-		xs_rl_put_committed(bt, tableid, rowid, ts, deleted, blob, n);
+	rc = xs_apply_version(bt, tableid, rowid, ts, /* RDERR_OK: SX_ERROR */
+	    buf, (uint16_t)(1 + (deleted ? 0 : n))) == XTC_OK ? SX_OK : SX_ERROR;
 	/* Index entries go in BEFORE the commit leaves the in-flight set: a
 	 * concurrent UNIQUE check always sees one or the other. */
 	if (rc == SX_OK && idx)
@@ -5765,6 +5873,250 @@ xs_rl_drop_tables(bt_t *bt, const struct xs_dropset *d, int *reclaimed)
 		*reclaimed += (int)rl_drop_table(rl, d->id[i]);
 }
 
+/*
+ * The interim's keep rule for one tree version of a row whose row-log
+ * current version is c (have 0: the row log holds none).  The tree
+ * holds only superseded versions (xs_apply_version), and a snapshot
+ * reads one of them only when the current version is newer than the
+ * snapshot.  So, with every snapshot at or above `horizon`:
+ *   - no current version: no reader goes to the tree, every version
+ *     dies;
+ *   - c.ts <= horizon: every snapshot reads c, so every tree version
+ *     dies, except one at c.ts itself while c is live (the copy a
+ *     racing apply made just before its install: a snapshot between
+ *     the two commits reads it);
+ *   - c.ts > horizon: keep the versions above the horizon and the
+ *     first at or below it (`*survivor`, set once it is taken), as the
+ *     bare GC does; older ones die.
+ * Returns 1 if the version (ts) dies.  `prune` 1 for the prune on
+ * write (xs_prune_interim), 0 for the GC.
+ */
+static int
+xs_gc_dies(const rl_ver_t *c, int have, uint64_t ts, uint64_t horizon,
+    int *survivor, int prune)
+{
+	(void)prune;
+	if (!have)
+		return 1;
+#if !XTC_DST_BUG(XTC_DST_BUG_GCCUR)
+	if (c->ts <= horizon)
+#endif
+		/* planted 115: the current version is taken for the
+		 * survivor even above the horizon */
+		return !(ts == c->ts && !(c->flags & RL_F_DELETED));
+	if (ts > horizon)
+		return 0;
+	if (!*survivor) {
+		*survivor = 1;
+		/* planted 21: the prune deletes the horizon's own version, not
+		 * only the ones below it */
+		return XTC_DST_BUG(XTC_DST_BUG_PRUNEHZN) && prune;
+	}
+	return 1;
+}
+
+/*
+ * The catalogs' high-water marks and the tables dropped below the
+ * horizon, read from an engine store's row log (its catalog rows are
+ * current versions, so the tree may hold none of them).  A table is
+ * dropped when its catalog row's current version is a tombstone at or
+ * below the horizon that the table mark covers (xs_gc's rule).
+ * XTC_OK or the read's error.
+ */
+static int
+xs_gc_interim_drops(rowlog_t *rl, uint64_t horizon, struct xs_dropset *d)
+{
+	uint8_t val[1 + XS_VMAX];
+	uint32_t mark = 0;
+	int64_t from = 1;
+	rl_ver_t v;
+	int rc;
+
+	if ((rc = rl_get(rl, XS_CAT_TABLEID, 0, &v, val, XS_VMAX)) < 0)
+		return rc;
+	if (rc == 1 && !(v.flags & RL_F_DELETED))
+		mark = xs_hw_parse(val, (int)(v.len > XS_VMAX ? XS_VMAX : v.len));
+	while ((rc = rl_next(rl, XS_CAT_TABLEID, from, &v, NULL, 0)) == 1) {
+		if ((v.flags & RL_F_DELETED) && v.ts <= horizon && v.rid > 0 &&
+		    (uint64_t)v.rid <= mark)
+			xs_dropset_add(d, (uint32_t)v.rid);
+		if (v.rid == INT64_MAX)
+			break;
+		from = v.rid + 1;
+	}
+	return rc < 0 ? rc : XTC_OK;
+}
+
+/*
+ * Forget, in an engine store's row log, every current tombstone at or
+ * below the horizon in table tid: no snapshot can tell it from no row,
+ * and its tree versions are gone (the tree walk ran first and
+ * finished).  A catalog tombstone the catalog's mark does not cover
+ * stays: it alone keeps its id from being handed out again.  Adds the
+ * RIDs forgotten to *n.  XTC_OK or the read's error.
+ */
+static int
+xs_gc_interim_forget(rowlog_t *rl, uint32_t tid, uint64_t horizon,
+    uint32_t mark, int *n)
+{
+	int64_t from = INT64_MIN;
+	rl_ver_t v;
+	int rc;
+
+	while ((rc = rl_next(rl, tid, from, &v, NULL, 0)) == 1) {
+		if ((v.flags & RL_F_DELETED) && v.ts <= horizon &&
+		    !((tid == XS_CAT_TABLEID || tid == XS_IDXCAT_TABLEID) &&
+		    v.rid > 0 && (uint64_t)v.rid > mark))
+			*n += rl_forget(rl, tid, v.rid, v.ts);
+		if (v.rid == INT64_MAX)
+			break;
+		from = v.rid + 1;
+	}
+	return rc < 0 ? rc : XTC_OK;
+}
+
+/*
+ * The version GC of an engine store (xs_interim): the tree holds only
+ * superseded versions, and each row's current version is in the row
+ * log.  Step 1 reads the marks and the dropped tables from the row log.
+ * Step 2 walks the tree in batches and deletes every version
+ * xs_gc_dies() condemns, and every version of a dropped table.  A
+ * deletion never leaves an older version exposed: each removed version
+ * has a newer one kept (the current one, or a kept tree version), or
+ * all of the row's tree versions go.  Step 3, only once the walk has
+ * reached the end without an error, forgets the current tombstones at
+ * or below the horizon and drops the dropped tables from the row log.
+ * Returns XTC_OK or the first error (the GC stops there: a leak only).
+ */
+static int
+xs_gc_interim(bt_t *bt, uint64_t horizon, int *out_reclaimed)
+{
+	rowlog_t *rl = bt_user(bt);
+	struct xs_dropset dropped = { NULL, 0, 0 };
+	uint8_t resume[XS_VKLEN], val[1 + XS_VMAX];
+	uint32_t mark[2] = { 0, 0 }, tid = 0, below = UINT32_MAX;
+	uint32_t ctid = UINT32_MAX;
+	int64_t crid = 0;
+	int have_resume = 0, reclaimed = 0, have = 0, survivor = 0, i, rc;
+	const uint8_t past = XS_IDX_LEAD + 1;
+	rl_ver_t c, v;
+
+	/* Step 1: the marks and the dropped tables. */
+	for (i = 0; i < 2; i++) {
+		rc = rl_get(rl, i ? XS_IDXCAT_TABLEID : XS_CAT_TABLEID, 0, &v,
+		    val, XS_VMAX);
+		if (rc < 0)
+			goto out;
+		if (rc == 1 && !(v.flags & RL_F_DELETED))
+			mark[i] = xs_hw_parse(val, (int)(v.len > XS_VMAX ?
+			    XS_VMAX : v.len));
+	}
+	if ((rc = xs_gc_interim_drops(rl, horizon, &dropped)) != XTC_OK)
+		goto out;
+	/* Step 2: the tree's versions, in batches. */
+	memset(&c, 0, sizeof c);
+	for (;;) {
+		bt_cursor_t *cur = NULL;
+		uint8_t dead[XS_GC_BATCH][XS_VKLEN];
+		int ndead = 0, full = 0, zero = 0;
+
+		rc = bt_cursor_open(bt, have_resume ? resume : NULL,
+		    have_resume ? XS_VKLEN : 0, &cur);
+		if (rc == XTC_OK && xs_row_fault()) {
+			bt_cursor_close(cur);
+			rc = XTC_E_IO;
+		}
+		if ((rc = xs_rd_count(rc)) != XTC_OK)
+			goto out;
+		for (;;) {
+			const void *k = NULL, *vv = NULL;
+			uint16_t klen = 0, vl = 0;
+			const uint8_t *kb;
+			uint32_t t;
+			int64_t rid;
+			uint64_t ts;
+
+			rc = xs_rd_count(bt_cursor_next(cur, &k, &klen, &vv, &vl));
+			if (rc != XTC_OK)
+				break;
+			if (klen >= 1 && ((const uint8_t *)k)[0] == XS_IDX_LEAD) {
+				bt_cursor_close(cur);
+				cur = NULL;
+				if ((rc = xs_rd_count(bt_cursor_open(bt, &past, 1,
+				    &cur))) != XTC_OK)
+					break;
+				continue;
+			}
+			if (klen != XS_VKLEN)
+				break;
+			if (have_resume && memcmp(k, resume, XS_VKLEN) == 0)
+				continue;
+			kb = (const uint8_t *)k;
+			t = dec_tableid(kb);
+			rid = dec_rowid(kb);
+			ts = dec_ts(kb);
+			if (t == XS_STAGE_TID)
+				continue;          /* STEAL staging: not GC's */
+			if (t != ctid || rid != crid) {
+				/* A new row: its current version, read with the
+				 * cursor parked (a row-log read may park). */
+				ctid = t;
+				crid = rid;
+				survivor = 0;
+				if ((rc = bt_cursor_park(cur)) != XTC_OK)
+					break;
+				have = rl_get(rl, t, rid, &c, NULL, 0);
+				if (have < 0) {
+					rc = have;
+					break;
+				}
+				if ((rc = bt_cursor_resume(cur)) != XTC_OK)
+					break;
+			}
+			if ((t != XS_CAT_TABLEID && xs_dropset_has(&dropped, t)) ||
+			    xs_gc_dies(&c, have, ts, horizon, &survivor, 0))
+				memcpy(dead[ndead++], k, XS_VKLEN);
+			if (ndead == g_gc_batch) {
+				memcpy(resume, k, XS_VKLEN);
+				have_resume = 1;
+				full = 1;
+				break;
+			}
+		}
+		if (cur != NULL)
+			bt_cursor_close(cur);
+		/* The batch so far is dead even if a read stopped the walk:
+		 * each condemned version has a newer one kept. */
+		if (xs_gc_delete(bt, dead, ndead, &zero, 0, &reclaimed) != XTC_OK) {
+			rc = XTC_E_IO;
+			goto out;
+		}
+		if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
+			goto out;
+		if (!full)
+			break;
+	}
+	/* Step 3: the row log's tombstones and dropped tables. */
+	for (;;) {
+		if ((rc = rl_max_tid(rl, below, &tid)) <= 0)
+			break;
+		if (tid != XS_STAGE_TID && !xs_dropset_has(&dropped, tid) &&
+		    (rc = xs_gc_interim_forget(rl, tid, horizon,
+		    mark[tid == XS_IDXCAT_TABLEID], &reclaimed)) != XTC_OK)
+			goto out;
+		if (tid == 0)
+			break;
+		below = tid;
+	}
+	if (rc >= 0)
+		rc = XTC_OK;
+	xs_rl_drop_tables(bt, &dropped, &reclaimed);
+out:
+	free(dropped.id);
+	if (out_reclaimed != NULL) *out_reclaimed = reclaimed;
+	return rc;
+}
+
 static int
 xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 {
@@ -5787,6 +6139,8 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
 	uint32_t mark[2] = { 0, 0 };
 	const uint8_t past = XS_IDX_LEAD + 1;
 
+	if (xs_interim(bt))
+		return xs_gc_interim(bt, horizon, out_reclaimed);
 	for (;;) {
 		bt_cursor_t *cur = NULL;
 		/* One slot over the batch: a held tombstone joins it */
@@ -5942,6 +6296,56 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
  * vacuum.  Same keep rule as xs_gc, restricted to one rowid; same
  * collect-then-delete discipline (no latch across the cursor).
  */
+/*
+ * xs_prune_rowid for an engine store (xs_interim): the keep rule of
+ * xs_gc_dies() over one row's tree versions.  A current tombstone at or
+ * below the horizon is forgotten once its tree versions are gone (the
+ * walk reached the row's end without an error).  Returns the versions
+ * reclaimed.
+ */
+static int
+xs_prune_interim(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
+{
+	rowlog_t *rl = bt_user(bt);
+	bt_cursor_t *cur = NULL;
+	uint8_t startk[XS_VKLEN], dead[16][XS_VKLEN];
+	int ndead = 0, survivor = 0, reclaimed = 0, zero = 0, ended = 0;
+	int have, r;
+	rl_ver_t c;
+
+	have = rl_get(rl, tableid, rowid, &c, NULL, 0); /* RDERR_OK: a leak */
+	if (have < 0)
+		return 0;                 /* unread: a leak only */
+	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);
+	if (xs_rd_count(bt_cursor_open( /* RDERR_OK: a leak */
+	    bt, startk, XS_VKLEN, &cur)) != XTC_OK)
+		return 0;
+	for (;;) {
+		const void *k = NULL, *vv = NULL;
+		uint16_t klen = 0, vl = 0;
+
+		r = xs_rd_count(bt_cursor_next( /* RDERR_OK: a leak */
+		    cur, &k, &klen, &vv, &vl));
+		if (r != XTC_OK || klen != XS_VKLEN ||
+		    dec_tableid((const uint8_t *)k) != tableid ||
+		    dec_rowid((const uint8_t *)k) != rowid) {
+			ended = r == XTC_OK || r == XTC_E_NOTFOUND;
+			break;
+		}
+		if (xs_gc_dies(&c, have, dec_ts((const uint8_t *)k), horizon,
+		    &survivor, 1))
+			memcpy(dead[ndead++], k, XS_VKLEN);
+		if (ndead == (int)(sizeof dead / sizeof dead[0]))
+			break;
+	}
+	bt_cursor_close(cur);
+	(void)xs_gc_delete(bt, dead, ndead, &zero, 0, &reclaimed);
+	if (ended && have == 1 && (c.flags & RL_F_DELETED) && c.ts <= horizon &&
+	    tableid != XS_CAT_TABLEID && tableid != XS_IDXCAT_TABLEID)
+		reclaimed += rl_forget(rl, tableid, rowid, c.ts);
+	return reclaimed;
+}
+
 static int
 xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 {
@@ -5952,6 +6356,8 @@ xs_prune_rowid(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 	int tomb = 0, zero = 0;       /* dead[0] is the row's tombstone */
 	int ended = 0, r;             /* saw the row's end, not an error */
 
+	if (xs_interim(bt))
+		return xs_prune_interim(bt, tableid, rowid, horizon);
 	enc_vkey(tableid, rowid, ~(uint64_t)0, startk);    /* newest version first */
 	/* A read error stops the prune (counted): versions leak, no more. */
 	if (xs_rd_count(bt_cursor_open( /* RDERR_OK: a leak */
@@ -7374,7 +7780,6 @@ xs_commit_ctx(xstore_ctx_t *cx)
 		if (cx->implicit && g_icommit_hook != NULL)
 			g_icommit_hook(XS_ICOMMIT_LOGGED);
 		for (i = 0; i < cx->wn; i++) {
-			uint8_t key[XS_VKLEN];
 			uint8_t buf[1 + XS_VMAX];
 			uint8_t pre[XS_VMAX]; int prelen;
 			xs_wrec_t *w = &cx->wbuf[i];
@@ -7386,15 +7791,12 @@ xs_commit_ctx(xstore_ctx_t *cx)
 			/* An unread pre-image taints the indexes. */
 			prelen = xs_idx_preimage(cx->bt, /* RDERR_OK: taints */
 			    w->tableid, w->rowid, pre, (int)sizeof pre);
-			enc_vkey(w->tableid, w->rowid, ts, key);
 			buf[0] = w->deleted ? XS_F_DELETED : 0;
 			if (!w->deleted && w->len) memcpy(buf + 1, w->data, w->len);
-			if (bt_insert(cx->bt, key, XS_VKLEN, buf,
+			if (xs_apply_version(cx->bt, w->tableid, w->rowid, ts, buf,
 			    (uint16_t)(1 + (w->deleted ? 0 : w->len))) != XTC_OK)
 				rc = SX_ERROR;
 			else {
-				xs_rl_put_committed(cx->bt, w->tableid, w->rowid,
-				    ts, w->deleted, w->data, (int)w->len);
 				xs_idx_maintain_ts(cx->bt, w->tableid, w->rowid,
 				    w->data, w->deleted ? 0 : (int)w->len, w->deleted,
 				    prelen > 0 ? pre : NULL, prelen, ts);
@@ -11698,44 +12100,6 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 	return 0;
 }
 
-/* Load every current version of the row log into a fresh tree (the
- * interim dual write: the tree still holds the current versions, and a
- * crash discards the page file).  Tables are visited downward from the
- * largest id. */
-static int
-xs_rl_fill_tree(bt_t *bt, rowlog_t *rl)
-{
-	uint8_t key[XS_VKLEN], buf[1 + XS_VMAX];
-	uint32_t tid, below = UINT32_MAX;
-	int64_t from;
-	rl_ver_t v;
-	int rc, ic;
-
-	for (;;) {
-		if ((rc = rl_max_tid(rl, below, &tid)) <= 0)
-			return rc;
-		if (tid != XS_STAGE_TID) {
-			for (from = INT64_MIN;
-			    (rc = rl_next(rl, tid, from, &v, buf + 1, XS_VMAX)) == 1;
-			    from = v.rid + 1) {
-				enc_vkey(tid, v.rid, v.ts, key);
-				buf[0] = v.flags & RL_F_DELETED ? XS_F_DELETED : 0;
-				if ((ic = bt_insert(bt, key, XS_VKLEN, buf,
-				    (uint16_t)(1 + (v.len > XS_VMAX ? XS_VMAX :
-				    v.len)))) != XTC_OK)
-					return ic;
-				if (v.rid == INT64_MAX)
-					break;
-			}
-			if (rc < 0)
-				return rc;
-		}
-		if (tid == 0)
-			return XTC_OK;
-		below = tid;
-	}
-}
-
 /*
  * Mark dropped every table whose table-catalog row is a tombstone the
  * catalog's high-water row covers, as GC would (xs_gc, xs_dropset).  GC
@@ -11843,18 +12207,16 @@ xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
 }
 
 int
-xstore_rowlog_attach(bt_t *bt, rowlog_t *rl, int fill_tree)
+xstore_rowlog_attach(bt_t *bt, rowlog_t *rl, int fresh)
 {
-	int rc;
-
 	if (bt == NULL || rl == NULL)
 		return XTC_E_INVAL;
 	xs_rl_drop(bt);
-	if (fill_tree) {
+	/* A fresh page file needs nothing from the row log: the tree holds
+	 * superseded versions only, and no snapshot survives a crash.  The
+	 * step stays a kill point of the crash open. */
+	if (fresh)
 		xs_rl_step(XS_RLREPLAY_FILL);
-		if ((rc = xs_rl_fill_tree(bt, rl)) != XTC_OK)
-			return rc;
-	}
 	bt_set_close_hook(xstore_cat_forget);
 	bt_set_user(bt, rl);
 	return XTC_OK;

@@ -103,33 +103,6 @@ fill(void)
 	CK(sx_storage_close() == SX_OK);
 }
 
-/* The page holding the victim row's value in the page file (-1 if none). */
-static off_t
-victim_page(const char *tagfmt, int k)
-{
-	char tag[32], *buf;
-	struct stat sb;
-	off_t o, at = -1;
-	int fd;
-
-	snprintf(tag, sizeof tag, tagfmt, k);
-	if ((fd = open(g_path, O_RDONLY)) < 0)
-		return -1;
-	if (fstat(fd, &sb) != 0 || (buf = malloc((size_t)sb.st_size)) == NULL) {
-		close(fd);
-		return -1;
-	}
-	if (pread(fd, buf, (size_t)sb.st_size, 0) == sb.st_size)
-		for (o = 0; o + (off_t)strlen(tag) < sb.st_size; o++)
-			if (memcmp(buf + o, tag, strlen(tag)) == 0) {
-				at = o / PS;
-				break;
-			}
-	free(buf);
-	close(fd);
-	return at;
-}
-
 static int
 rw_page(off_t pg, void *buf, int wr)
 {
@@ -540,7 +513,7 @@ t_filenum(void)
 	int fd;
 
 	setup("ckfile");
-	CK((pg = victim_page("ROW%05d-", VICTIM)) > 0);
+	CK((pg = idx_leaf(VICTIM)) > 0);
 	if (pg <= 0) { teardown(); return; }
 	CK(rw_page(pg, p, 0) == 0);
 	snprintf(cpy, sizeof cpy, "%s.run", g_path);

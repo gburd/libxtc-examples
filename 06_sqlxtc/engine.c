@@ -504,9 +504,9 @@ sx_wal_flush_cb(void *ctx, uint64_t lsn)
  * before it is applied, so a commit whose apply hit the bad page is in
  * the log but not in the base, and the base must never be trusted again:
  * with the log failed, every later commit is refused, no flush runs,
- * and sx_storage_close sets no clean flag.  The next open refills the
- * page file from the row log (its runs and the nursery the log holds),
- * which repairs the damage.
+ * and sx_storage_close sets no clean flag.  The next open discards the
+ * page file and rebuilds the indexes from the row log (its runs and the
+ * nursery the log holds), which repairs the damage.
  */
 static void
 sx_cksum_cb(void *ctx, bm_pid_t pid)
@@ -527,9 +527,10 @@ sx_storage_is_one_file_log(const char *walpath)
 
 /*
  * Open (or reopen) the libxtc-native storage engine.  The store is the
- * page file `path` (the B-tree: indexes, catalogs, and in phase (b) a
- * copy of the rows) and the directory `path`-wal, which holds the
- * segmented WAL, the row log's MANIFEST and its run files.
+ * page file `path` (the B-tree: the secondary indexes, and in phase (b)
+ * the superseded row versions that snapshots read) and the directory
+ * `path`-wal, which holds the segmented WAL, the row log's MANIFEST and
+ * its run files.  The row log holds every current version.
  *
  *   The row log (always): the manifest's runs are opened and the
  *   nursery -- every committed frame of the WAL from the manifest's
@@ -538,20 +539,20 @@ sx_storage_is_one_file_log(const char *walpath)
  *
  *   The page file: trusted after a clean close (the superblock clean
  *   flag), cleared and fsync'd before any work so a crash from here on
- *   refills it.  The secondary indexes are trusted too when the close
+ *   discards it.  The secondary indexes are trusted too when the close
  *   recorded them complete (SX_SUP_IDX).  Otherwise the base may be
- *   torn by a partial mid-SMO eviction, so it is discarded and the tree
- *   is refilled with every current version from the row log, and the
- *   indexes are rebuilt from the rows: O(table) in phase (b), until the
- *   rows leave the tree (phase b's MVCC interim) and the indexes get
- *   their own redo (phase f).
+ *   torn by a partial mid-SMO eviction, so it is discarded: the new one
+ *   starts empty (the superseded versions it held served only snapshots,
+ *   and no snapshot survives a crash), and the indexes are rebuilt from
+ *   the row log: O(table) until the indexes get their own redo (phase
+ *   f).
  *
  * Every check that can refuse the store runs before the page file is
  * written, so a refusal changes nothing and the next open refuses it
  * again.  A non-empty page file beside a WAL directory with no MANIFEST
  * or no segment is refused (its rows are gone with the row log); an
- * absent or empty page file is a new store, or a lost page file the row
- * log refills.
+ * absent or empty page file is a new store, or a lost page file whose
+ * indexes the row log rebuilds.
  *
  * No loop is required; call sx_storage_run once the loop is up.
  */
@@ -689,7 +690,7 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * comes from the file itself, never from its clean flag: any byte in
 	 * it means a store was here, and its rows are in the row log.  A
 	 * missing or empty page file is a new store (or one whose page file
-	 * was lost, which the row log refills).
+	 * was lost: the indexes are rebuilt from the row log).
 	 */
 	used = xtc_fs_stat(dpath, &pst) == XTC_OK && !pst.is_dir &&
 	    pst.bytes > 0;
@@ -697,7 +698,7 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * cleanly shut-down base.  A superblock that fails its checksum, or
 	 * one of an older format (1.59 and before: no page checksums,
 	 * superblock "XBT1"), is refused by bt_reopen: the page file is then
-	 * refilled from the row log. */
+	 * discarded and its indexes rebuilt from the row log. */
 	o.reopen = 1;
 	if (bm_create(&o, &g_xbm) != XTC_OK)
 		return SX_ERROR;
@@ -763,12 +764,12 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		}
 	} else if (bm_truncate(g_xbm) != XTC_OK ||
 	    bt_open(g_xbm, &g_xbt) != XTC_OK) {
-		/* A fresh page file: the tree is filled from the row log. */
+		/* A fresh page file: it starts empty. */
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}
-	/* A fresh page file is filled with every current version (phase b
-	 * keeps them in the tree too). */
+	/* The tree becomes an engine store: from here on it holds only the
+	 * superseded versions (xstore_rowlog_attach). */
 	if (xstore_rowlog_attach(g_xbt, rl, !trusted) != XTC_OK) {
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
@@ -803,7 +804,7 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		    k, (uint16_t)sizeof k, &kl, NULL, 0, NULL);
 	}
 	/* A trusted base that failed a page checksum while the open read it
-	 * (that descent): drop it and refill it from the row log now, rather
+	 * (that descent): drop it and rebuild it from the row log now, rather
 	 * than run fail-stopped until the next restart.  The row log is
 	 * untouched by a page-file failure. */
 	if (trusted && bm_cksum_failures(g_xbm, NULL) > 0) {
@@ -1050,8 +1051,8 @@ sx_storage_close(void)
 	 * fsync the marker so the next open can trust the page file.  The
 	 * marker is written ONLY if every step succeeded: a page that did not
 	 * reach the file, a failed sync, or a log that fail-stopped earlier
-	 * all leave the flag unset, so the next open refills the page file
-	 * from the row log -- always safe.  The row log needs nothing at
+	 * all leave the flag unset, so the next open discards the page file
+	 * and rebuilds its indexes from the row log -- always safe.  The row log needs nothing at
 	 * close: its runs are durable and the WAL holds its nursery.
 	 */
 	if (g_xbt != NULL && g_xbm != NULL) {
@@ -1070,7 +1071,7 @@ sx_storage_close(void)
 		if (ok && bm_checkpoint(g_xbm) != XTC_OK)   /* flush all dirty pages + fsync */
 			ok = 0;
 		/* A page the close could not read (GC's walk, the reap) may be
-		 * one the next open would trust: refill the page file instead. */
+		 * one the next open would trust: rebuild the page file instead. */
 		if (xstore_read_errors() != rderr)
 			ok = 0;
 		bm_set_wal_flush(g_xbm, NULL, NULL);   /* drop the hook before closing the log */
@@ -1102,8 +1103,8 @@ sx_storage_abandon(void)
 	/* Crash simulation: stop the background procs, then drop all state
 	 * WITHOUT a flush or a clean marker.  Dirty pages are lost
 	 * (bm_destroy does not flush); the log and the runs stay as they
-	 * are on disk.  The next open finds no marker, replays the nursery
-	 * and refills the page file from the row log. */
+	 * are on disk.  The next open finds no marker, replays the nursery,
+	 * discards the page file and rebuilds the indexes. */
 	if (g_xrunning) {
 		sx_sw_stop();
 		sx_ckpt_stop();
