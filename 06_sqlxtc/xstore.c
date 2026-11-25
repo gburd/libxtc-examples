@@ -6361,8 +6361,8 @@ xs_gc(bt_t *bt, uint64_t horizon, int *out_reclaimed)
  * xs_prune_rowid for an engine store (xs_interim): the keep rule of
  * xs_gc_dies() over one row's tree versions.  A current tombstone at or
  * below the horizon is forgotten once its tree versions are gone (the
- * walk reached the row's end without an error).  Returns the versions
- * reclaimed.
+ * walk reached the row's end without an error, and every delete
+ * succeeded).  Returns the versions reclaimed.
  */
 static int
 xs_prune_interim(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
@@ -6400,7 +6400,10 @@ xs_prune_interim(bt_t *bt, uint32_t tableid, int64_t rowid, uint64_t horizon)
 			break;
 	}
 	bt_cursor_close(cur);
-	(void)xs_gc_delete(bt, dead, ndead, &zero, 0, &reclaimed);
+	/* A failed delete leaves an older version in the tree: the row's
+	 * tombstone must then stay over it. */
+	if (xs_gc_delete(bt, dead, ndead, &zero, 0, &reclaimed) != XTC_OK)
+		ended = 0;
 	if (ended && have == 1 && (c.flags & RL_F_DELETED) && c.ts <= horizon &&
 	    tableid != XS_CAT_TABLEID && tableid != XS_IDXCAT_TABLEID)
 		reclaimed += rl_forget(rl, tableid, rowid, c.ts);

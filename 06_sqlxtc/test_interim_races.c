@@ -38,6 +38,11 @@
  *	clean or a crash restart the commit is there and the store takes
  *	writes again (REVIEW-step7 B2).
  *
+ *	prunefail: a deleted row (T current, L in the tree) is pruned while
+ *	a snapshot S >= T is held, and the prune's delete of L fails.  The
+ *	prune must keep T: forgotten, the next INSERT of the rowid has no
+ *	current version to copy, and S reads L (REVIEW-step7 S2).
+ *
  *	#includes xstore.c to call the GC and the apply directly and to
  *	interpose on bt_insert, bt_delete and bt_cursor_open.
  */
@@ -60,6 +65,9 @@ int bt_delete(bt_t *, const void *, uint16_t);
 int bt_insert(bt_t *, const void *, uint16_t, const void *, uint16_t);
 int bt_cursor_open(bt_t *, const void *, uint16_t, bt_cursor_t **);
 
+/* bt_delete: fail the next one with XTC_E_IO, once. */
+static int g_fail_del;
+
 /* The hooks: each runs its action once its countdown reaches 0. */
 static int g_open_left = -1, g_del_left = -1;
 static void (*g_at_open)(void), (*g_at_del)(void);
@@ -75,7 +83,13 @@ t_bt_cursor_open(bt_t *bt, const void *k, uint16_t kl, bt_cursor_t **c)
 int
 t_bt_delete(bt_t *bt, const void *k, uint16_t kl)
 {
-	int rc = bt_delete(bt, k, kl);
+	int rc;
+
+	if (g_fail_del) {
+		g_fail_del = 0;
+		return XTC_E_IO;
+	}
+	rc = bt_delete(bt, k, kl);
 
 	if (g_del_left > 0 && --g_del_left == 0 && g_at_del != NULL)
 		g_at_del();
@@ -251,6 +265,40 @@ tombcopy(const char *mode)
 	close_store(path, h, r);
 }
 
+/* The prunefail case (the file header). */
+static void
+prunefail(void)
+{
+	char path[256];
+	sx_db *h = NULL, *r = NULL;
+	bt_t *bt;
+	rl_ver_t c;
+	uint32_t tid = 0;
+	long n;
+
+	open_store(path, sizeof path, "t-prunefail", &h, &r);
+	bt = sx_storage_bt();
+	CK(xstore_table_id(bt, "t", &tid) == 1);
+	CK(sx_exec(h, "INSERT INTO t VALUES(1, 'L')", NULL) == SX_OK);
+	CK(sx_exec(h, "DELETE FROM t WHERE k = 1", NULL) == SX_OK);
+	CK(sx_exec(r, "BEGIN", NULL) == SX_OK);
+	CK(count_rows(r) == 0);
+	g_fail_del = 1;
+	(void)xs_prune_rowid(bt, tid, 1, snap_horizon(xs_visible()));
+	CK(g_fail_del == 0);                /* the failure was injected */
+	g_fail_del = 0;
+	CK(rl_get(bt_user(bt), tid, 1, &c, NULL, 0) == 1 &&
+	    (c.flags & RL_F_DELETED));
+	CK(sx_exec(h, "INSERT INTO t VALUES(1, 'N')", NULL) == SX_OK);
+	n = count_rows(r);
+	if (n != 0)
+		fprintf(stderr, "prunefail: the held snapshot reads %ld rows of "
+		    "a deleted row\n", n);
+	CK(n == 0);
+	CK(sx_exec(r, "COMMIT", NULL) == SX_OK);
+	close_store(path, h, r);
+}
+
 /* w of row k in table u, read by a fresh statement on h: the value, or
  * -1 if the read failed (*msg then holds the error). */
 static long
@@ -367,6 +415,7 @@ main(void)
 	CK(sx_init() == SX_OK);
 	for (i = 0; i < sizeof modes / sizeof modes[0]; i++)
 		tombcopy(modes[i]);
+	prunefail();
 	copyfail(0, 0);
 	copyfail(0, 1);
 	copyfail(1, 0);
