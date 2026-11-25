@@ -1103,10 +1103,11 @@ wal_seg_walk(struct wal_walk *k, uint32_t first, uint32_t hi)
  * Open the segment log for wal_open: create the directory, then either
  * start segment 1 (no segment, or not append: an existing log is
  * removed) or append to the newest segment after its last complete
- * frame.  The whole chain is checked first, the way wal_scan_segs reads
- * it (wal_seg_walk): appending past a point recovery stops at would make
- * every later commit invisible to it, so a lost or damaged older
- * segment refuses the open (XTC_E_IO).  Sets w->fd, seg, seg_lo and
+ * frame.  The chain from opts->check_from's segment (the oldest when it
+ * is 0, or below the oldest) is checked first, the way wal_scan_segs
+ * reads it (wal_seg_walk): appending past a point recovery stops at
+ * would make every later commit invisible to it, so a lost or damaged
+ * segment there refuses the open (XTC_E_IO).  Sets w->fd, seg, seg_lo and
  * seg_base; *o is the log position of the append point and *maxlsn the
  * last LSN issued: the highest one on disk, or the newest header's first
  * LSN - 1 when no frame is left (retention deleted every segment that
@@ -1121,7 +1122,7 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	struct wal_seg_hdr h;
 	struct stat sb;
 	char p[1200];
-	uint32_t lo, hi;
+	uint32_t lo, hi, first;
 	uint64_t s;
 	int rc;
 
@@ -1149,7 +1150,14 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	}
 	memset(&k, 0, sizeof k);
 	k.dir = w->dir;
-	if (hi != 0 && (rc = wal_seg_walk(&k, lo, hi)) != XTC_OK)
+	/* A check_from past the newest segment is left to the replay, which
+	 * refuses it (wal_scan_segs_end): here the newest is walked. */
+	first = WAL_WA_SEG(opts->check_from);
+	if (first < lo)
+		first = lo;
+	if (first > hi)
+		first = hi;
+	if (hi != 0 && (rc = wal_seg_walk(&k, first, hi)) != XTC_OK)
 		return rc;
 	if (hi != 0 && k.nohdr) {
 		/* The roll's create that crashed: drop it, and append to the

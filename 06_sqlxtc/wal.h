@@ -81,6 +81,14 @@ typedef struct wal_opts {
 	                            * An append open checks the segment
 	                            * chain and refuses a damaged one
 	                            * (XTC_E_IO, as wal_scan_segs). */
+	uint64_t    check_from;    /* segmented append only: a WAL address;
+	                            * the chain is checked from the segment
+	                            * holding it, as wal_scan_segs(dir,
+	                            * check_from) reads it.  The segments below
+	                            * are kept (retention deletes them) but
+	                            * not read: no replay from check_from
+	                            * reads them, so their damage can hide no
+	                            * commit.  0: from the oldest. */
 } wal_opts_t;
 
 typedef struct wal_stats {

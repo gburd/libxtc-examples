@@ -27,7 +27,8 @@
  *	  chain      a damaged frame in an older segment, or a missing
  *	             middle segment, refuses both the append open and the
  *	             scan (XTC_E_IO): no commit is acknowledged past a point
- *	             recovery cannot read;
+ *	             recovery cannot read; a segment below the open's
+ *	             check_from is not read;
  *	  refuse     wal_checkpoint and wal_truncate
  *	             refuse a segmented log; a one-file log reports wa 0.
  */
@@ -494,8 +495,20 @@ t_chain(void)
 	close(fd);
 	CK(wal_open(&wo, &w) == XTC_E_IO);
 	CK(wal_scan_segs(g_dir, 0, count_cb, &n) == XTC_E_IO);
+	/* check_from in segment 3: the damage in segment 2 is below what
+	 * a replay from there reads, so the open does not read it either;
+	 * damage at or past check_from still refuses it. */
+	wo.check_from = WAL_WA(3, 0);
+	w = NULL;
+	CK(wal_open(&wo, &w) == XTC_OK);
+	if (w != NULL)
+		wal_close(w);
+	wo.check_from = mid;                 /* in segment 2 */
+	CK(wal_open(&wo, &w) == XTC_E_IO);
+	wo.check_from = 0;
 	printf("  chain: a damaged, short or dirty older segment, or a missing "
-	    "middle one, refuses the open and the scan\n");
+	    "middle one, refuses the open and the scan; one below check_from "
+	    "is not read\n");
 }
 
 static int

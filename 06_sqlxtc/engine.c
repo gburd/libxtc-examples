@@ -18,6 +18,7 @@
 #include "bufmgr.h"
 #include "btnode.h"     /* BTNODE_CKSUM_OFF */
 #include "wal.h"
+#include "rowlog.h"     /* rl_boundary -- the open's chain check */
 
 #ifdef SQLXTC_HAVE_LIME
 #include "vexec.h"        /* vx_run -- the vectorized-executor fast path */
@@ -743,6 +744,10 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	wo.max_batch = 256;
 	wo.append = 1;
 	wo.segment_bytes = g_seg_bytes;
+	/* The replay above read the log from the flush boundary and checked
+	 * it to the end: below it the segments wait for retention, and no
+	 * recovery reads them, so the chain check starts there too. */
+	wo.check_from = rl_boundary(rl);
 	if (wal_open(&wo, &g_xwal) != XTC_OK) {
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
