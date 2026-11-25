@@ -98,7 +98,10 @@ typedef int (*mf_row_fn)(void *ctx, uint32_t frame, run_row_t *row);
  * it, install a manifest that adds the run and sets the boundary,
  * publish the new run set in kd, and drop the frozen delta.
  * XTC_E_AGAIN, before boundary_fn is called, if a frozen delta exists
- * already; XTC_E_NOTFOUND (nothing installed) when the delta was empty.
+ * already.  An empty delta writes no run: if the boundary rose, a
+ * manifest with the same runs and the new boundary is installed (XTC_OK,
+ * or a failure as below, with no run file); if it did not,
+ * XTC_E_NOTFOUND and nothing is written.
  * On a failed write or a failed install before the manifest's rename,
  * the run file is removed, the manifest and the run set are untouched
  * and the delta stays frozen: a later flush retries it

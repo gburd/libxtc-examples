@@ -110,6 +110,13 @@ pre_boundary(void *ctx)
 	return boundary(NULL);
 }
 
+/* A boundary source that does not move: the installed one. */
+static uint64_t
+same_boundary(void *ctx)
+{
+	return mf_boundary((manifest_t *)ctx);
+}
+
 /* A broken boundary source: below every installed boundary. */
 static uint64_t
 low_boundary(void *ctx)
@@ -175,6 +182,20 @@ exists(const char *name)
 	return stat(p, &sb) == 0;
 }
 
+/* The inode of a file in g_dir: 0 with *ino, -1 if it is not there. */
+static int
+stat_ino(const char *name, ino_t *ino)
+{
+	char p[300];
+	struct stat sb;
+
+	snprintf(p, sizeof p, "%s/%s", g_dir, name);
+	if (stat(p, &sb) != 0)
+		return -1;
+	*ino = sb.st_ino;
+	return 0;
+}
+
 static void
 t_flush_reopen(void)
 {
@@ -184,6 +205,7 @@ t_flush_reopen(void)
 	FILE *fp;
 	char p[300];
 	uint32_t i, bad = 0;
+	ino_t ino = 0, ino2 = 0;
 
 	bm = open_bm();
 	CK(kd_create(4096, &kd) == XTC_OK);
@@ -192,7 +214,22 @@ t_flush_reopen(void)
 		return;
 	/* A new store installs its empty manifest at once (review S4). */
 	CK(mf_nruns(m) == 0 && mf_boundary(m) == 0 && exists("MANIFEST"));
-	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_NOTFOUND);
+	/* An empty nursery writes no run, but a boundary that rose is
+	 * installed, durably, so the next open's replay starts there.  One
+	 * that did not rise writes nothing (the MANIFEST keeps its inode). */
+	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
+	CK(mf_nruns(m) == 0 && mf_boundary(m) == g_bnd * 1000u);
+	CK(stat_ino("MANIFEST", &ino) == 0);
+	CK(mf_flush(m, row_of, NULL, same_boundary, m) == XTC_E_NOTFOUND);
+	CK(stat_ino("MANIFEST", &ino2) == 0 && ino2 == ino);
+	mf_close(m);
+	kd_destroy(kd);
+	CK(kd_create(4096, &kd) == XTC_OK);
+	CK(kd != NULL && mf_open(g_dir, bm, kd, &m) == XTC_OK);
+	if (m == NULL)
+		return;
+	CK(mf_nruns(m) == 0 && mf_boundary(m) == g_bnd * 1000u);
+	CK(!exists("rl-1.run"));
 	/* Two flushes of 1000 rows over three tables; the second updates
 	 * half of the first's rows. */
 	for (i = 0; i < 1000; i++)
@@ -248,7 +285,8 @@ t_flush_reopen(void)
 	kd_destroy(kd);
 	bm_destroy(bm);
 	printf("  flush/reopen: runs, boundary and next id survive; newest run "
-	    "wins; strays and MANIFEST.tmp deleted\n");
+	    "wins; strays and MANIFEST.tmp deleted; an empty flush installs a "
+	    "risen boundary\n");
 }
 
 static void

@@ -641,6 +641,48 @@ mf_write_run(manifest_t *m, uint64_t id, mf_row_fn rowfn, void *ctx,
 	return run_writer_finish(w, meta);
 }
 
+/*
+ * An empty frozen delta: no run to write, but the freeze's boundary may
+ * still be above the installed one (every commit between them left
+ * nothing in the delta: a GC forgot its tombstones, or its frames held
+ * only spill records and checkpoints).  Install a manifest that names
+ * the same runs with the new boundary, so the next open's replay starts
+ * there and does not read that WAL again.  XTC_E_NOTFOUND when the
+ * boundary did not move (nothing written); else the install's code, as
+ * mf_flush_frozen's (a failure past the rename fail-stops the
+ * manifest).
+ */
+static int
+mf_install_boundary(manifest_t *m)
+{
+	struct mf_job j;
+	char *text;
+	size_t len;
+	int rc;
+
+	if (m->frz_boundary <= m->boundary)
+		return XTC_E_NOTFOUND;
+	if ((rc = mf_text(m, NULL, m->next, m->frz_boundary, &text, &len)) !=
+	    XTC_OK)
+		return rc;
+	memset(&j, 0, sizeof j);
+	j.dir = m->dir;
+	j.text = text;
+	j.len = len;
+	j.op = 1;
+	j.flush = 1;
+	rc = mf_job(&j);
+	free(text);
+	if (rc != XTC_OK && !j.renamed)
+		return rc;
+	if (rc == XTC_OK)
+		mf_step(MF_STEP_RENAMED);
+	else
+		m->failed = 1;               /* see mf_flush_frozen */
+	m->boundary = m->frz_boundary;
+	return rc;
+}
+
 int
 mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 {
@@ -669,7 +711,7 @@ mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 	if (empty) {
 		kd_drop_frozen(m->kd);       /* nothing to write */
 		xtc_rcu_synchronize();
-		return XTC_E_NOTFOUND;
+		return mf_install_boundary(m);
 	}
 	/* A fresh id, never one sharing a live run's file number; ids of
 	 * failed flushes are skipped (a crash may reissue an id whose run
