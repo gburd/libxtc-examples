@@ -277,6 +277,19 @@ t_order(void)
 	CK(rl_forget(rl, 5, 2, 10) == 0);              /* live: kept */
 	CK(rl_forget(rl, 5, 1, 10) == 1 && rl_get(rl, 5, 1, &v, NULL, 0) == 0);
 	CK(rl_drop_table(rl, 5) == 1);
+	/* The table pass: tombstones at or below the horizon and the rowid
+	 * bound go, a live row, a newer tombstone and one above the bound
+	 * stay. */
+	CK(rl_install(rl, 6, 1, 10, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_install(rl, 6, 2, 10, 0, "y", 1, RL_NEWER) == 1);
+	CK(rl_install(rl, 6, 3, 30, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_install(rl, 6, 4, 10, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_install(rl, 6, 9, 10, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	CK(rl_forget_table(rl, 6, 20, 8) == 2);
+	CK(rl_get(rl, 6, 1, &v, NULL, 0) == 0 && rl_get(rl, 6, 4, &v, NULL, 0) == 0);
+	CK(rl_get(rl, 6, 2, &v, NULL, 0) == 1 && rl_get(rl, 6, 3, &v, NULL, 0) == 1);
+	CK(rl_get(rl, 6, 9, &v, NULL, 0) == 1);
+	CK(rl_drop_table(rl, 6) == 3);
 	/* The largest table id below a bound. */
 	CK(rl_install(rl, 0, 7, 9, 0, NULL, 0, RL_NEWER) == 1);
 	CK(rl_install(rl, 900, 7, 9, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
@@ -527,6 +540,8 @@ t_flush(uint64_t seed)
 			r->len = 0;
 			CK(rl_forget(rl, g_tid[t], rid_of(i), ts) == 0);
 		}
+	for (t = 0; t < NT; t++)
+		CK(rl_forget_table(rl, g_tid[t], UINT64_MAX, INT64_MAX) == 0);
 	check_rows(rl);
 	/* The tombstones frozen (a flush that fails at its first row keeps
 	 * the delta frozen), and a newer tombstone over each: still kept. */
@@ -575,6 +590,9 @@ t_flush(uint64_t seed)
 			r->len = 0;
 			CK(rl_forget(rl, g_tid[t], rid_of(i), ts) == 0);
 		}
+	for (t = 0; t < NT; t++)
+		CK(rl_forget_table(rl, g_tid[t], UINT64_MAX, INT64_MAX) == 0);
+	CK(rl_forget_table(rl, 50, UINT64_MAX, INT64_MAX) == 0);
 	check_rows(rl);
 	CK(rl_flush(rl, fl_boundary, NULL) == XTC_OK);   /* the frozen retry */
 	check_rows(rl);

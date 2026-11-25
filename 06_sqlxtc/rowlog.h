@@ -77,6 +77,16 @@ int  rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 int  rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts);
 
 /*
+ * rl_forget every tombstone of table tid with commit_ts <= horizon and a
+ * rowid <= keep_above: the GC's pass over the row log.  It walks the
+ * active delta only, the one place rl_forget can drop a tombstone, so it
+ * costs the nursery's rows of the table, not the table's.  Returns the
+ * RIDs forgotten.
+ */
+uint64_t rl_forget_table(rowlog_t *rl, uint32_t tid, uint64_t horizon,
+         int64_t keep_above);
+
+/*
  * Forget every version of table tid (its rows were dropped and its id is
  * never handed out again).  Returns the versions freed.
  */

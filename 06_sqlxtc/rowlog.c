@@ -490,6 +490,44 @@ rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts)
 }
 
 uint64_t
+rl_forget_table(rowlog_t *rl, uint32_t tid, uint64_t horizon,
+    int64_t keep_above)
+{
+	xtc_amutex_t *m;
+	rl_frame_t *f;
+	uint64_t n = 0, ts;
+	uint32_t fr;
+	int64_t r, from = INT64_MIN;
+	int dead;
+
+	/* Only the active delta can hold a tombstone rl_forget would drop
+	 * (one over a frozen or run copy stays), so walk it alone: the walk
+	 * is O(nursery), not O(table).  Each candidate is read under its
+	 * stripe and handed to rl_forget, which checks it again. */
+	while (rl_succ(rl, tid, from, &r)) {
+		dead = 0;
+		ts = 0;
+		if (r <= keep_above) {
+			m = rl_stripe(rl, tid, r);
+			rl_lock(m);
+			if ((fr = rl_cur2(rl, tid, r, 0)) != 0 &&
+			    (f = rl_frame(rl, fr)) != NULL &&
+			    (f->flags & RL_F_DELETED) && f->ts <= horizon) {
+				dead = 1;
+				ts = f->ts;
+			}
+			rl_unlock(m);
+		}
+		if (dead)
+			n += (uint64_t)rl_forget(rl, tid, r, ts);
+		if (r == INT64_MAX)
+			break;
+		from = r + 1;
+	}
+	return n;
+}
+
+uint64_t
 rl_drop_table(rowlog_t *rl, uint32_t tid)
 {
 	xtc_amutex_t *m;
