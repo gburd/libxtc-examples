@@ -1065,7 +1065,8 @@ sx_storage_close(void)
 			garb = xstore_index_close(g_xbt);
 		/* Drop the versions no snapshot can reach (autovacuum backs off
 		 * when prunes stop paying, so a load leaves several per row):
-		 * the closed store keeps one per live row. */
+		 * the closed store's tree keeps none (the current versions are
+		 * in the row log). */
 		if (ok)
 			(void)xstore_gc_close(g_xbt);
 		if (ok && bm_checkpoint(g_xbm) != XTC_OK)   /* flush all dirty pages + fsync */

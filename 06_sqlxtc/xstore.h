@@ -562,12 +562,17 @@ int  xstore_last_conflict(struct xsql *db);
 int  xstore_stmt_restart(struct xsql *db);
 /* Native C-API equivalents of the MVCC SQL functions. */
 int64_t xstore_clock_now(void);              /* xstore_now() */
+/* Pin db's reads at snapshot ts (0: latest).  NB: only a snapshot some
+ * connection pins keeps its versions.  At an unpinned ts below the
+ * reclaimed horizon, and at any ts from before a restart (a clean close
+ * or a crash: no snapshot survives either), a row superseded or deleted
+ * since reads as it is now, or as absent, without an error. */
 int xstore_as_of(struct xsql *db, int64_t ts);   /* xstore_as_of(ts) */
 int xstore_gc_run(struct xsql *db);          /* xstore_gc() -> reclaimed */
 /* xstore_gc_run for the engine's clean close (no connection needed):
  * reclaims every version behind the live-snapshot horizon, so a closed
- * store keeps one version per live row and none of a deleted one.
- * Returns the number reclaimed. */
+ * engine store keeps no tree version at all (each row's current version
+ * is in the row log).  Returns the number reclaimed. */
 uint64_t xstore_gc_close(bt_t *bt);
 /* Tests: cap a version-GC batch at n keys (0 = the default, 512). */
 void xstore_gc_set_batch(int n);

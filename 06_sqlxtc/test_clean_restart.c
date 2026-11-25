@@ -11,8 +11,9 @@
  *	populate a store and shut it down cleanly (which flushes the page
  *	file and marks its superblock clean), flush part of the rows into a
  *	run first, then:
- *	  - DELETE the page file and reopen: every row is still there, the
- *	    page file refilled from the row log (its run and its WAL);
+ *	  - DELETE the page file and reopen: every row is still there (the
+ *	    row log holds them, in its run and its WAL), the crash open
+ *	    starting a fresh page file and rebuilding the indexes;
  *	  - commit more and reopen normally: the trusted page file and the
  *	    row log serve all of them;
  *	  - DELETE the row log's directory and reopen over the trusted page

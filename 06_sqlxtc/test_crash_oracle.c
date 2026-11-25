@@ -881,17 +881,17 @@ main(int argc, char **argv)
 			if (r % 2 == 0 && r > 0) {
 				/* Even rounds kill at a flush / replay step: the
 				 * next one not landed yet, in turn (a step that did
-				 * not fire stays next).  The refill step fires only in
-				 * an open after a crash, and every odd round's kill
-				 * gives this round one. */
+				 * not fire stays next).  The fresh-page-file step
+				 * fires only in an open after a crash, and every odd
+				 * round's kill gives this round one. */
 				while (g_steps_done != (1 << NSTEP) - 1 &&
 				    (g_steps_done & (1 << (g_step_next % NSTEP))))
 					g_step_next++;
 				g_step_plan = g_step_next % NSTEP;
 				if (g_steps_done == (1 << NSTEP) - 1)
 					g_step_next++;
-				/* The refill runs once per open: its first reach is
-				 * the only one. */
+				/* The fresh page file is made once per open: its first
+				 * reach is the only one. */
 				g_step_nth = k_steps[g_step_plan] == XS_RLREPLAY_FILL ?
 				    1 : 1 + (int)(rnd() % 3);
 			} else if (r == 0 && seed == first) {

@@ -184,8 +184,8 @@ main(int argc, char **argv)
 	CK(sx_storage_close() == SX_OK);
 	CK(reopen(path, "clean close", "200000") == 0);
 	CK(reopen(path, "clean close, again", "200000") == 0);
-	/* A crash: the page file is refilled and every index rebuilt, from
-	 * the runs, through the pool. */
+	/* A crash: a fresh page file, and every index rebuilt from the
+	 * runs, through the pool. */
 	CK(sx_storage_open(path, 256) == SX_OK);
 	sx_storage_abandon();
 	CK(reopen(path, "after a crash", "200000") == 0);

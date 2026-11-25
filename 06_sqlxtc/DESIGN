@@ -377,6 +377,9 @@ copy too: a snapshot between that commit and the one it races reads
 it); then it forgets current tombstones below the horizon in the row
 log.  No
 snapshot survives a crash, so a crash open's page file starts empty.
+None survives a clean close either: the close's GC leaves no tree
+version, so an AS OF read at a time from before any restart reads the
+current rows (a deleted one as absent), with no error.
 Phase (c) replaces the tree versions with before-images in the WAL.  A
 bare tree (one a test drives directly, and the legacy recovery's, 6.3)
 keeps every version in the tree, as before the redesign.
