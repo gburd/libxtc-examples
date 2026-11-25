@@ -15,9 +15,10 @@
  *	Each reopen, with a 256-frame (1 MiB) pool, must:
  *	  - grow the process's resident set by less than RSS_BASE plus
  *	    RSS_PER_ROW per nursery row: the nursery is what an open holds,
- *	    beside the pool and the run headers.  The first store's opens
- *	    replay a few thousand rows, far less than its rows' 50 MiB
- *	    (before the row log was durable every open loaded every row:
+ *	    beside the pool and the run headers.  The first store's clean
+ *	    opens replay no row (the close flushed the nursery) and its
+ *	    crash open a few thousand at most, far less than its rows' 50
+ *	    MiB (before the row log was durable every open loaded every row:
  *	    +69 MiB here); the second's replay a nearly full nursery;
  *	  - replay a nursery of at most twice the bound;
  *	  - serve every row (count, and a point read).
@@ -30,9 +31,8 @@
  *	must not grow (beyond the rows' own bytes), and the close must not
  *	get slower: a close that flushed every time would add a run per
  *	restart, and every lookup and the close's own GC probe each run.
- *	"cycles N" as the arguments runs only this part, N restarts (the
- *	valgrind run uses a smaller N).
- *	Each open runs in a freshly exec'd process (this program with
+ *	"cycles N" as the arguments runs only this part, N restarts.
+ *	Each reopen of the first part runs in a freshly exec'd process (this program with
  *	"open <path> <what>"), so the load's memory, still mapped in the
  *	loader, cannot hide the open's.
  */
