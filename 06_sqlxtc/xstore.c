@@ -2306,16 +2306,21 @@ xs_idx_tuple_eq(const struct xs_idx_rt *e, const uint8_t *ra, int la,
  *
  * The engine's tree gets its row log at open, from the manifest's runs
  * and the WAL (xstore_rowlog_open).  A tree with no log (one a test
- * drives directly) gets one on first use, loaded from the tree (the
- * newest version of each row, a tombstone included).  Every writer asks
- * for it before it changes the tree, and creation holds XS_LK_RL, so no
- * write bypasses a published row log.  Recovery writes the tree
- * directly, so it drops the row log (xs_rl_drop) and the next use loads
- * the recovered tree.  The bt close hook frees it.
+ * drives directly) gets an empty one on first use: its rows are the ones
+ * written through it.  Every writer asks for it before it changes the
+ * tree, and creation holds XS_LK_RL, so no write bypasses a published
+ * row log.  The bt close hook frees it.
+ *
+ * LEGACY (one-file WAL, tests only until phase (f)): xstore_recover and
+ * xstore_recover_inplace rebuild a bare tree from a one-file log, and
+ * then load its row log from that tree (xs_rl_load), the one place the
+ * tree holds exactly the current versions.  Both refuse an engine store
+ * (a tree whose row log is attached to a manifest).
  */
 /* Load every row's newest version from `bt` into rl.  XTC_OK or the
  * read's error (counted).  The cursor is parked across each install:
- * an install may park, and no B-tree latch is held across one. */
+ * an install may park, and no B-tree latch is held across one.
+ * LEGACY: only xs_legacy_reload calls it. */
 static int
 xs_rl_load(bt_t *bt, rowlog_t *rl)
 {
@@ -2382,8 +2387,8 @@ xs_rl_load(bt_t *bt, rowlog_t *rl)
 	return xs_rd_count(rc);
 }
 
-/* bt's row log, created and loaded on first use: NULL if it cannot be
- * (*err gets XTC_E_NOMEM or the load's read error). */
+/* bt's row log, created empty on first use: NULL if it cannot be
+ * (*err gets XTC_E_NOMEM). */
 static rowlog_t *
 xs_rl(bt_t *bt, int *err)
 {
@@ -2395,12 +2400,7 @@ xs_rl(bt_t *bt, int *err)
 	xs_lk(XS_LK_RL);
 	if ((rl = bt_user(bt)) == NULL) {
 		bt_set_close_hook(xstore_cat_forget);
-		rc = rl_create(&rl);
-		if (rc == XTC_OK)
-			rc = xs_rl_load(bt, rl);
-		if (rc != XTC_OK) {
-			/* An unread tree gives no row log: the caller fails. */
-			rl_destroy(rl);
+		if ((rc = rl_create(&rl)) != XTC_OK) {
 			rl = NULL;
 			if (err != NULL)
 				*err = rc;
@@ -2410,6 +2410,36 @@ xs_rl(bt_t *bt, int *err)
 	}
 	xs_unlk(XS_LK_RL);
 	return rl;
+}
+
+/*
+ * LEGACY recovery's row log (tests only until phase (f)).  Called by
+ * xstore_recover and xstore_recover_inplace: refuse an engine store
+ * before the replay (`load` 0: XTC_E_INVAL if bt's row log is attached
+ * to a manifest, else drop it), and after it give the tree a row log
+ * loaded from the replayed tree (`load` 1).
+ */
+static int
+xs_legacy_reload(bt_t *bt, int load)
+{
+	rowlog_t *rl = bt_user(bt);
+	int rc;
+
+	if (!load) {
+		if (rl != NULL && rl_attached(rl))
+			return XTC_E_INVAL;   /* an engine store: never this path */
+		xs_rl_drop(bt);       /* the replay rewrites the tree under it */
+		return XTC_OK;
+	}
+	if ((rc = rl_create(&rl)) != XTC_OK)
+		return rc;
+	if ((rc = xs_rl_load(bt, rl)) != XTC_OK) {
+		rl_destroy(rl);
+		return rc;
+	}
+	bt_set_close_hook(xstore_cat_forget);
+	bt_set_user(bt, rl);
+	return XTC_OK;
 }
 
 /* Forget bt's row log (recovery rewrote the tree under it, or the tree
@@ -12130,7 +12160,8 @@ xstore_recover_ex(bt_t *bt, const char *wal_path, struct wal_tail *tail)
 	wal_tail_t t;
 	int rc, i;
 
-	xs_rl_drop(bt);   /* the replay rewrites the tree under it */
+	if ((rc = xs_legacy_reload(bt, 0)) != XTC_OK)
+		return rc;
 	xs_commit_state_reset();
 	memset(&r, 0, sizeof r);
 	r.bt = bt;
@@ -12157,6 +12188,8 @@ xstore_recover_ex(bt_t *bt, const char *wal_path, struct wal_tail *tail)
 			wal_close(w);
 		}
 	}
+	if (rc == XTC_OK)
+		rc = xs_legacy_reload(bt, 1);
 	if (rc != XTC_OK)
 		t.valid = 0;
 	if (tail != NULL)
@@ -12205,7 +12238,8 @@ xstore_recover_inplace(bt_t *bt, bm_t *bm, const char *wal_path,
 	struct xs_recover r;
 	int rc, i;
 
-	xs_rl_drop(bt);   /* the replay rewrites the tree under it */
+	if ((rc = xs_legacy_reload(bt, 0)) != XTC_OK)
+		return rc;
 	xs_commit_state_reset();
 	memset(&r, 0, sizeof r);
 	r.bt = bt;
@@ -12239,6 +12273,8 @@ xstore_recover_inplace(bt_t *bt, bm_t *bm, const char *wal_path,
 			wal_close(w);
 		}
 	}
+	if (rc == XTC_OK)
+		rc = xs_legacy_reload(bt, 1);
 	for (i = 0; i < r.n_txn; i++)
 		free(r.txn[i].upd);
 	free(r.txn);

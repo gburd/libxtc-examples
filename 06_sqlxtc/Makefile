@@ -338,6 +338,11 @@ test: test-rderr-sites
 test-rderr-sites:
 	python3 -B test/test_rderr_sites.py .
 	python3 -B test/test_rderr_selftest.py .
+# The engine cannot reach the legacy one-file-WAL recovery (xstore.h).
+test: test-legacy-reach
+test-legacy-reach:
+	python3 -B test/test_legacy_reach.py .
+	python3 -B test/test_legacy_selftest.py .
 
 # Elias-Fano chunks, the keydir's static stage (STORAGE_DESIGN 5.2).
 test: test-ef
@@ -1236,7 +1241,7 @@ test/test_sql_parse: test/test_sql_parse.c \
         sql_parse.o $(LIME_OBJ)
 	$(CC) $(CFLAGS) -o $@ $< sql_parse.o $(LIME_OBJ)
 
-.PHONY: test-rderr-sites
+.PHONY: test-rderr-sites test-legacy-reach
 .PHONY: test-quack test-quack-range test-sql-parse-par-ord-join-run test-oracle test-compat
 
 # ---- NUMA buffer-pool sharing-degree PREMISE PROBE (research spike) ----

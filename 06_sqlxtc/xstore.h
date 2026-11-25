@@ -148,11 +148,29 @@ uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
 #define XS_RLREPLAY_FILL     22  /* before the page file is refilled */
 void xstore_rowlog_flush_hook(void (*fn)(int step));
 
+/*
+ * ---- LEGACY: the one-file-WAL recovery (tests only, until phase (f)) ----
+ *
+ * xstore_recover, xstore_recover_ex, xstore_recover_inplace,
+ * xstore_checkpoint_wal and xstore_fuzzy_checkpoint are the recovery of
+ * sqlxtc 2.2: a bare tree rebuilt (or repaired in place) from a one-file
+ * write-ahead log, after which the tree's row log is loaded from the
+ * replayed tree.  The engine does not use them: its store is the row log
+ * over a segmented WAL (sx_storage_open).  They are kept for the tests
+ * and two libxtc sim tiers (test_sim_crash_recover, and
+ * test_sim_compose_crash, the home of plant 3) until phase (f) replaces
+ * them with in-place recovery over the segmented WAL (STORAGE_DESIGN
+ * 12, row (f)), and those tests with it.  test/test_legacy_reach.py
+ * fails the build if anything outside this path can reach it, and the
+ * two recoveries refuse an engine store (a tree whose row log has a
+ * manifest) with XTC_E_INVAL before they touch it.
+ */
+
 /* Recover the B-tree from the log at `wal_path`: replay every committed
  * transaction's versions (idempotent -- version keys are immutable),
  * and advance the commit clock past the highest recovered timestamp.
- * Call once at open, before serving, after bt_open and before
- * xstore_set_wal's writer is needed.  Returns XTC_OK. */
+ * Call once, after bt_open of an empty tree, before serving.  Returns
+ * XTC_OK; XTC_E_INVAL for an engine store. */
 int xstore_recover(bt_t *bt, const char *wal_path);
 
 /*
@@ -760,9 +778,9 @@ int xstore_index_read_fail_at(int n);
  * so a test can tell its injected fault from any other read error. */
 int xstore_index_read_faults(void);
 
-/* xstore_recover that also reports where the log ends after recovery
- * (wal_scan_ex form; tail->valid = 0 if unknown), so the engine's
- * wal_open need not scan the log a second time. */
+/* LEGACY (see xstore_recover): xstore_recover that also reports where
+ * the log ends after recovery (wal_scan_ex form; tail->valid = 0 if
+ * unknown), so a caller's wal_open need not scan the log again. */
 struct wal_tail;
 int xstore_recover_ex(bt_t *bt, const char *wal_path, struct wal_tail *tail);
 

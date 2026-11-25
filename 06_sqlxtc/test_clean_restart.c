@@ -26,6 +26,8 @@
  *	    segment the replay finds the boundary past the newest segment
  *	    left; both are refused, twice, never opened short, and
  *	    neither refusal deletes a stray run file from the directory;
+ *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace)
+ *	    refuses the engine's store, and the store still serves;
  *	  - a store from before the row log (a one-file log at <path>-wal,
  *	    sqlxtc 2.2 and earlier): refused with an error naming that
  *	    format, and nothing in the store changed.
@@ -40,6 +42,8 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "xstore.h"
+#include "xtc.h"
 #include "t_tmp.h"
 
 
@@ -249,6 +253,15 @@ main(void)
 	sx_storage_close();
 
 	/* ---- ordinary clean reopen serves all 60 ---- */
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == 60);
+	/* ---- the legacy one-file-WAL recovery refuses an engine store,
+	 * before it changes anything (xstore.h LEGACY) ---- */
+	CK(xstore_recover(sx_storage_bt(), wal) == XTC_E_INVAL);
+	CK(xstore_recover_inplace(sx_storage_bt(), NULL, wal, NULL) ==
+	    XTC_E_INVAL);
+	CK(count_rows() == 60);
+	sx_storage_close();
 	CK(sx_storage_open(path, 64) == SX_OK);
 	CK(count_rows() == 60);
 	sx_storage_close();

@@ -295,7 +295,14 @@ trusted open keeps the page file and its indexes.  After a crash the
 page file is discarded, refilled with every current version from the row
 log (phase (b) keeps them in the tree too), and the indexes are rebuilt;
 the in-place path (double-write buffer + page-LSN-gated redo,
-xstore_recover_inplace) is exercised by tests only.  Every check that
+xstore_recover_inplace) is exercised by tests only.  It is part of the
+LEGACY one-file-WAL recovery (xstore_recover, xstore_recover_inplace,
+xstore_checkpoint_wal, xstore_fuzzy_checkpoint: a bare tree rebuilt
+from a one-file log, whose row log is then loaded from the tree), kept
+for the tests and two libxtc sim tiers until phase (f) replaces it with
+in-place recovery over the segmented WAL.  The engine cannot reach it:
+test/test_legacy_reach.py fails the build if it can, and both
+recoveries refuse an engine store.  Every check that
 can refuse a store runs before the page file is written, so a refused
 store is refused again by the next open, with nothing changed.  A
 non-empty page file beside a log directory with no MANIFEST or no
