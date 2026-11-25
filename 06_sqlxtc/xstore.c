@@ -2516,7 +2516,7 @@ xs_tree_lost(void)
 }
 
 /* DST pessimal point at a race window of the MVCC interim: under the
- * simulator with buggify on, park the fiber 1 to 4 ms (virtual) on the
+ * simulator with buggify on, park the fiber 2 to 10 ms (virtual) on the
  * site's seeded coin, so other commits, the version GC and snapshot
  * readers run inside the window.  The sites: xstore.apply.copied (an
  * apply has copied the current version into the tree and not yet
@@ -2528,8 +2528,8 @@ xs_interim_yield(const char *site)
 {
 	if (XTC_SIM_BUGGIFY(site) && xtc_sim_buggify_fault(300) &&
 	    !xtc_pid_is_none(xtc_self()))
-		(void)xtc_proc_sleep((int64_t)(1000 +
-		    (int64_t)xtc_sim_rand(3000)) * 1000);
+		(void)xtc_proc_sleep((int64_t)(2000 +
+		    (int64_t)xtc_sim_rand(8000)) * 1000);
 }
 
 /* 1 if bt is an engine store: its row log is attached to a manifest,
