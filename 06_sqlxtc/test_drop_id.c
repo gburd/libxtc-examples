@@ -35,6 +35,7 @@
 
 #include "btree.h"
 #include "engine.h"
+#include "rowlog.h"
 #include "xstore.h"
 #include "xtc.h"
 #include "t_tmp.h"
@@ -88,27 +89,20 @@ index_id(const char *table, const char *name)
 	return 0;
 }
 
-/* Whether the tree holds any version of catalog row (`cat`, `rid`).  A
- * version key starts with the table id and the rowid with its sign bit
- * flipped, both big-endian (xstore.c enc_vkey). */
+/* Whether catalog row (`cat`, `rid`) is live: its current version, in
+ * the store's row log, is not a tombstone.  -1 if the row log cannot
+ * be read. */
 static int
 cat_has(uint32_t cat, int64_t rid)
 {
-	uint8_t pre[12];
-	uint64_t r = (uint64_t)rid ^ ((uint64_t)1 << 63);
-	bt_cursor_t *c = NULL;
-	const void *k, *v;
-	uint16_t kl, vl;
-	int i, found = 0;
-	for (i = 0; i < 4; i++) pre[i] = (uint8_t)(cat >> (24 - 8 * i));
-	for (i = 0; i < 8; i++) pre[4 + i] = (uint8_t)(r >> (56 - 8 * i));
-	if (bt_cursor_open(sx_storage_bt(), pre, sizeof pre, &c) != 0)
+	rowlog_t *rl = bt_user(sx_storage_bt());
+	rl_ver_t v;
+	int rc;
+
+	if (rl == NULL)
 		return -1;
-	if (bt_cursor_next(c, &k, &kl, &v, &vl) == 0 && kl >= sizeof pre &&
-	    memcmp(k, pre, sizeof pre) == 0)
-		found = 1;
-	bt_cursor_close(c);
-	return found;
+	rc = rl_get(rl, cat, rid, &v, NULL, 0);
+	return rc == 1 ? !(v.flags & RL_F_DELETED) : rc;
 }
 
 /* Close the store the way `mode` names, then open it again. */
@@ -184,10 +178,9 @@ drop_case(int mode)
 	CK(one(h, "SELECT count(*) FROM a") == 1);
 	sx_close(h);
 	/* Space: once the store has closed cleanly, the dropped table's
-	 * rows are gone with its catalog row (GC), and so are they from the
-	 * log the close compacted.  The live table keeps its row.  Both
-	 * tombstones are gone too, which only a high-water row covering them
-	 * allows. */
+	 * rows are gone with its catalog row (GC).  The live table keeps its
+	 * row.  The dropped catalog rows are not live, and the new index's
+	 * is. */
 	CK(sx_storage_close() == SX_OK);
 	CK(sx_storage_open(path, 256) == SX_OK);
 	CK(max_rowid(tb) == 0);
