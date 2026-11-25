@@ -50,6 +50,11 @@ void xstore_set_wal(struct wal *w);
 /* 1 once the attached log has fail-stopped after a write/fsync error:
  * every later write fails until the store is reopened. */
 int  xstore_wal_failed(void);
+/* 1 once a tree write that followed a durable commit failed: the commit
+ * stands (the next open recovers it), the log is fail-stopped, and a read
+ * that would fall back to the tree's superseded versions fails with
+ * XTC_E_IO until the store is reopened. */
+int  xstore_tree_lost(void);
 /* Hold back every commit (and STEAL spill) and wait for in-flight ones
  * to finish, so the tree and log are stable for a checkpoint; readers
  * keep running.  Pair with xstore_quiesce_end.  Call from a proc or off

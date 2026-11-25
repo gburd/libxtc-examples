@@ -1847,6 +1847,15 @@ nat_select_run(struct sx_stmt *st)
 #define SX_MSG_WAL_IO "I/O error: a write-ahead log write or fsync failed, " \
 	"or the row log could not be flushed; the transaction was not " \
 	"committed and the database is read-only until restart"
+/* Message for any statement once a tree write after a durable commit
+ * failed (xstore_tree_lost): the commit stands, the store is read-only
+ * until restart, and reads that need a superseded version fail. */
+#define SX_MSG_TREE_LOST "I/O error: a committed change could not be " \
+	"written to the page file; the change is committed (a restart " \
+	"recovers it) and the database is read-only until restart"
+/* The message of a fail-stopped store: the tree write's, else the log's. */
+#define SX_MSG_FAILSTOP() \
+	(xstore_tree_lost() ? SX_MSG_TREE_LOST : SX_MSG_WAL_IO)
 #define SX_MSG_STOPPED "cannot change the schema: the storage engine " \
 	"is shutting down"
 #define SX_MSG_SERIALIZE "could not serialize access due to concurrent " \
@@ -1907,7 +1916,7 @@ nat_set_run_error(struct sx_stmt *st)
 	if ((tab = sx_cksum_msg(buf, sizeof buf)) != NULL)
 		return nat_set_err(st->db, tab, SX_ERROR);
 	if (xstore_wal_failed())
-		return nat_set_err(st->db, SX_MSG_WAL_IO, SX_ERROR);
+		return nat_set_err(st->db, SX_MSG_FAILSTOP(), SX_ERROR);
 	if (xstore_read_err((struct xsql *)st->db)[0] != '\0')
 		return nat_set_err(st->db,
 		    xstore_read_err((struct xsql *)st->db), SX_ERROR);
@@ -2260,7 +2269,7 @@ sx_step_body(sx_stmt *st)
 			    xstore_read_err(st->db)[0] != '\0')
 				ck = xstore_read_err(st->db);
 			return nat_set_err(st->db, ck != NULL ? ck :
-			    xstore_wal_failed() ? SX_MSG_WAL_IO
+			    xstore_wal_failed() ? SX_MSG_FAILSTOP()
 			    : "commit failed; transaction rolled back", SX_ERROR);
 		}
 		case SXN_ROLLBACK: {
@@ -2327,7 +2336,8 @@ sx_step_body(sx_stmt *st)
 					return nat_set_err(st->db, xstore_read_err(st->db),
 					    SX_ERROR);
 				if (xstore_wal_failed())
-					return nat_set_err(st->db, SX_MSG_WAL_IO, SX_ERROR);
+					return nat_set_err(st->db, SX_MSG_FAILSTOP(),
+					    SX_ERROR);
 			}
 			return drc;
 		}

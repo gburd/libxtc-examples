@@ -28,6 +28,16 @@
  *	Deleting T's copy ahead of L shows L to S (REVIEW-step7 B1; plant
  *	117 plants exactly that).
  *
+ *	copyfail SHAPE RESTART: the tree write of an apply (the copy of the
+ *	superseded version) fails after the commit's log record is durable,
+ *	in an autocommit UPDATE or in a two-row transaction (the second
+ *	row's copy).  The commit has happened: the client is told it
+ *	succeeded, every row of it reads its new value, a snapshot older
+ *	than it that needs the tree gets an error instead of a wrong answer,
+ *	and a later write is refused as read-only until restart.  After a
+ *	clean or a crash restart the commit is there and the store takes
+ *	writes again (REVIEW-step7 B2).
+ *
  *	#includes xstore.c to call the GC and the apply directly and to
  *	interpose on bt_insert, bt_delete and bt_cursor_open.
  */
@@ -37,14 +47,17 @@
 
 #define bt_cursor_open t_bt_cursor_open
 #define bt_delete t_bt_delete
+#define bt_insert t_bt_insert
 #include "xstore.c"
 #undef bt_cursor_open
 #undef bt_delete
+#undef bt_insert
 
 #include "engine.h"
 #include "t_tmp.h"
 
 int bt_delete(bt_t *, const void *, uint16_t);
+int bt_insert(bt_t *, const void *, uint16_t, const void *, uint16_t);
 int bt_cursor_open(bt_t *, const void *, uint16_t, bt_cursor_t **);
 
 /* The hooks: each runs its action once its countdown reaches 0. */
@@ -67,6 +80,23 @@ t_bt_delete(bt_t *bt, const void *k, uint16_t kl)
 	if (g_del_left > 0 && --g_del_left == 0 && g_at_del != NULL)
 		g_at_del();
 	return rc;
+}
+
+/* bt_insert: fail the next version-key insert of row (g_fail_tid,
+ * g_fail_rid) with XTC_E_IO, once. */
+static uint32_t g_fail_tid;
+static int64_t g_fail_rid = -1;
+
+int
+t_bt_insert(bt_t *bt, const void *k, uint16_t kl, const void *v,
+    uint16_t vl)
+{
+	if (g_fail_rid >= 0 && kl == XS_VKLEN &&
+	    dec_tableid(k) == g_fail_tid && dec_rowid(k) == g_fail_rid) {
+		g_fail_rid = -1;
+		return XTC_E_IO;
+	}
+	return bt_insert(bt, k, kl, v, vl);
 }
 
 static long
@@ -221,6 +251,112 @@ tombcopy(const char *mode)
 	close_store(path, h, r);
 }
 
+/* w of row k in table u, read by a fresh statement on h: the value, or
+ * -1 if the read failed (*msg then holds the error). */
+static long
+w_of(sx_db *h, int k, char *msg, size_t cap)
+{
+	char sql[64];
+	sx_stmt *st = NULL;
+	long w = -1;
+	int rc;
+
+	snprintf(sql, sizeof sql, "SELECT w FROM u WHERE k = %d", k);
+	msg[0] = '\0';
+	if (sx_prepare(h, sql, -1, &st, NULL) != SX_OK)
+		return -1;
+	if ((rc = sx_step(st)) == SX_ROW)
+		w = (long)sx_column_int64(st, 0);
+	else if (rc != SX_DONE)
+		snprintf(msg, cap, "%s", sx_errmsg(h));
+	sx_finalize(st);
+	return w;
+}
+
+/* One copyfail case (the file header): txn 0 for the autocommit UPDATE,
+ * 1 for the two-row transaction; crash 1 to restart without a close. */
+static void
+copyfail(int txn, int crash)
+{
+	char path[256], msg[256];
+	sx_db *h = NULL, *r = NULL;
+	int fd, rc;
+
+	t_tmpl(path, sizeof path, "t-copyfail");
+	if ((fd = mkstemp(path)) >= 0) {
+		close(fd);
+		unlink(path);
+	}
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_open(":memory:", &r) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE u(k INTEGER PRIMARY KEY, w INT)", NULL) ==
+	    SX_OK);
+	CK(sx_exec(h, "INSERT INTO u VALUES(7, 1), (8, 1)", NULL) == SX_OK);
+	CK(xstore_table_id(sx_storage_bt(), "u", &g_fail_tid) == 1);
+
+	/* A snapshot older than the commit, which will need the tree. */
+	CK(sx_exec(r, "BEGIN", NULL) == SX_OK);
+	CK(w_of(r, 7, msg, sizeof msg) == 1);
+
+	/* The commit, its copy of the superseded version failing. */
+	if (txn) {
+		CK(sx_exec(h, "BEGIN", NULL) == SX_OK);
+		CK(sx_exec(h, "UPDATE u SET w = 2 WHERE k = 7", NULL) == SX_OK);
+		CK(sx_exec(h, "UPDATE u SET w = 2 WHERE k = 8", NULL) == SX_OK);
+		g_fail_rid = 8;
+		rc = sx_exec(h, "COMMIT", NULL);
+	} else {
+		g_fail_rid = 7;
+		rc = sx_exec(h, "UPDATE u SET w = 2 WHERE k = 7", NULL);
+	}
+	CK(g_fail_rid == -1);               /* the failure was injected */
+	g_fail_rid = -1;
+	if (rc != SX_OK)
+		fprintf(stderr, "copyfail txn=%d: the commit reported %d: %s\n",
+		    txn, rc, sx_errmsg(h));
+	CK(rc == SX_OK);
+	CK(xstore_wal_failed());
+	CK(w_of(h, 7, msg, sizeof msg) == 2);
+	CK(w_of(h, 8, msg, sizeof msg) == (txn ? 2 : 1));
+
+	/* The old snapshot cannot read row 7 from the tree: an error, not
+	 * the absent or wrong row. */
+	CK(w_of(r, 7, msg, sizeof msg) == -1 && msg[0] != '\0');
+	if (getenv("T_VERBOSE") != NULL)
+		printf("old snapshot: %s\n", msg);
+	(void)sx_exec(r, "COMMIT", NULL);
+
+	/* Read-only until restart. */
+	CK(sx_exec(h, "INSERT INTO u VALUES(9, 1)", NULL) != SX_OK);
+	CK(strstr(sx_errmsg(h), "read-only until restart") != NULL);
+	if (getenv("T_VERBOSE") != NULL)
+		printf("later write: %s\n", sx_errmsg(h));
+	sx_close(r);
+	sx_close(h);
+	if (crash)
+		sx_storage_abandon();
+	else
+		(void)sx_storage_close();
+
+	/* The restart: the commit is there, and writes work again. */
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(w_of(h, 7, msg, sizeof msg) == 2);
+	CK(w_of(h, 8, msg, sizeof msg) == (txn ? 2 : 1));
+	CK(sx_exec(h, "UPDATE u SET w = 3 WHERE k = 7", NULL) == SX_OK);
+	CK(sx_open(":memory:", &r) == SX_OK);
+	CK(sx_exec(r, "BEGIN", NULL) == SX_OK);
+	CK(w_of(r, 7, msg, sizeof msg) == 3);
+	CK(sx_exec(h, "UPDATE u SET w = 4 WHERE k = 7", NULL) == SX_OK);
+	CK(w_of(r, 7, msg, sizeof msg) == 3);   /* the tree answers again */
+	(void)sx_exec(r, "COMMIT", NULL);
+	sx_close(r);
+	sx_close(h);
+	(void)sx_storage_close();
+	t_store_rm(path);
+}
+
 int
 main(void)
 {
@@ -231,6 +367,10 @@ main(void)
 	CK(sx_init() == SX_OK);
 	for (i = 0; i < sizeof modes / sizeof modes[0]; i++)
 		tombcopy(modes[i]);
+	copyfail(0, 0);
+	copyfail(0, 1);
+	copyfail(1, 0);
+	copyfail(1, 1);
 	(void)sx_shutdown();
 	printf("%s\n", g_fail ? "test_interim_races: FAIL" :
 	    "test_interim_races: ok");

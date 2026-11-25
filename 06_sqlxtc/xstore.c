@@ -2493,6 +2493,28 @@ xs_rl_put_committed(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 	wal_fail_stop(g_xwal);
 }
 
+/* Set when an engine store's tree lost a committed version: a tree
+ * write of xs_apply_version failed after the commit's log record was
+ * durable.  The commit stands (the next open replays it), but a snapshot
+ * older than it would miss the version in the tree, so until then every
+ * read that falls back to the tree fails (xs_point_get).  Cleared by
+ * each open (xstore_rowlog_attach).  shortcut: one flag for the process,
+ * like g_idx_taint. */
+static int g_tree_lost;
+
+/* A tree write after a commit's log record is durable failed: the commit
+ * has happened, so nothing is reported to the client.  Fail-stop the log
+ * (the store is read-only until restart, whose open recovers the commit),
+ * taint the indexes (the commit's entries may be missing), and make the
+ * tree fallback refuse to answer. */
+static void
+xs_tree_lost(void)
+{
+	xtc_atomic_store_i32(&g_tree_lost, 1, xtc_mo_release);
+	xtc_atomic_store_i32(&g_idx_taint, 1, xtc_mo_release);
+	wal_fail_stop(g_xwal);
+}
+
 /* DST pessimal point at a race window of the MVCC interim: under the
  * simulator with buggify on, park the fiber 1 to 4 ms (virtual) on the
  * site's seeded coin, so other commits, the version GC and snapshot
@@ -2537,8 +2559,10 @@ xs_interim(bt_t *bt)
  * in between is seen and the step retried.  A version older than the
  * current one (blind writes of one row may apply out of order) is
  * already superseded: it goes to the tree only.  No row-log lock is
- * held across a tree call.  Returns XTC_OK, or the tree write's error
- * (nothing installed).
+ * held across a tree call.  On an engine store a failed tree write does
+ * not fail the commit (xs_tree_lost): the new version is installed all
+ * the same, so the row log matches the WAL, and XTC_OK is returned.  A
+ * bare tree returns the tree write's error, with nothing installed.
  */
 static int
 xs_apply_version(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
@@ -2569,7 +2593,9 @@ xs_apply_version(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 		if (have == 1 && c.ts > ts) {
 			/* Superseded already: the tree keeps it for snapshots. */
 			enc_vkey(tid, rid, ts, key);
-			return bt_insert(bt, key, XS_VKLEN, buf, blen);
+			if (bt_insert(bt, key, XS_VKLEN, buf, blen) != XTC_OK)
+				xs_tree_lost();
+			return XTC_OK;
 		}
 		if (have == 1) {
 #if !XTC_DST_BUG(XTC_DST_BUG_SUPERSEDE)
@@ -2577,9 +2603,9 @@ xs_apply_version(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 			 * lost to every snapshot older than ts */
 			cbuf[0] = (c.flags & RL_F_DELETED) ? XS_F_DELETED : 0;
 			enc_vkey(tid, rid, c.ts, key);
-			if ((rc = bt_insert(bt, key, XS_VKLEN, cbuf, (uint16_t)(1 +
-			    (c.len > XS_VMAX ? XS_VMAX : c.len)))) != XTC_OK)
-				return rc;
+			if (bt_insert(bt, key, XS_VKLEN, cbuf, (uint16_t)(1 +
+			    (c.len > XS_VMAX ? XS_VMAX : c.len))) != XTC_OK)
+				xs_tree_lost();
 #endif
 			xs_interim_yield("xstore.apply.copied");
 		}
@@ -4966,6 +4992,13 @@ int
 xstore_wal_failed(void)
 {
 	return g_xwal != NULL && wal_failed(g_xwal);
+}
+
+/* 1 once a tree write after a durable commit failed (xs_tree_lost). */
+int
+xstore_tree_lost(void)
+{
+	return xtc_atomic_load_i32(&g_tree_lost, xtc_mo_acquire);
 }
 
 /* Log a single committed version (the autocommit single-statement
@@ -10325,6 +10358,12 @@ xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap, uint8_t *buf,
 			v.len = (uint32_t)(cap - 1);
 		return v.len > 0 ? (int)v.len : -1;
 	}
+	if (xtc_atomic_load_i32(&g_tree_lost, xtc_mo_acquire)) {
+		/* The tree may lack a committed version (xs_tree_lost). */
+		if (err != NULL)
+			*err = XTC_E_IO;
+		return 0;
+	}
 	enc_vkey(tid, rid, snap, probe);
 	rc = bt_seek_ge(bt, probe, XS_VKLEN, k, (uint16_t)sizeof k, &kl, buf,
 	    (uint16_t)(cap > 0xFFFF ? 0xFFFF : cap), &vl);
@@ -12240,6 +12279,7 @@ xstore_rowlog_attach(bt_t *bt, rowlog_t *rl, int fresh)
 	if (bt == NULL || rl == NULL)
 		return XTC_E_INVAL;
 	xs_rl_drop(bt);
+	xtc_atomic_store_i32(&g_tree_lost, 0, xtc_mo_release);
 	/* A fresh page file needs nothing from the row log: the tree holds
 	 * superseded versions only, and no snapshot survives a crash.  The
 	 * step stays a kill point of the crash open. */

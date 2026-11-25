@@ -333,6 +333,17 @@ commit in that batch gets XTC_E_IO (the client sees an I/O error), and
 every later write is refused until restart.  A commit is acked only
 when its record is durable.
 
+A tree write that follows a durable commit (the MVCC interim's copy of
+the superseded version into the tree, 6.4) cannot undo the commit, so
+its failure is not the commit's: the commit is reported as committed,
+its new version is installed in the row log all the same, the indexes
+are marked untrusted, and the log fail-stops.  Every later write is
+refused with "a committed change could not be written to the page
+file ... read-only until restart", and a read that falls back to the
+tree for a superseded version fails with the same error instead of
+answering without that version.  The next open replays the commit
+from the WAL and rebuilds the indexes.
+
 6.4 Catalog, MVCC, isolation (xstore.c)
 
 xstore.c is the catalog and the MVCC record store on top of the tree.
