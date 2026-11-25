@@ -357,9 +357,11 @@ tree, then installs the new one in the row log (xs_apply_version); a
 read at a snapshot older than the current version reads the tree.  The
 version GC keeps, per row, what a live snapshot can still read: every
 tree version newer than the horizon and the first one at or below it
-while the current version is newer than the horizon, else nothing (the
-copy a racing commit made of a still-current version excepted); then it
-forgets current tombstones below the horizon in the row log.  No
+while the current version is newer than the horizon, else nothing but
+the copy a racing commit made of the current version (a tombstone's
+copy too: a snapshot between that commit and the one it races reads
+it); then it forgets current tombstones below the horizon in the row
+log.  No
 snapshot survives a crash, so a crash open's page file starts empty.
 Phase (c) replaces the tree versions with before-images in the WAL.  A
 bare tree (one a test drives directly, and the legacy recovery's, 6.3)

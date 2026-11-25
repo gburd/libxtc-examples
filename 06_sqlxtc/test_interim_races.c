@@ -1,0 +1,238 @@
+/*-
+ * Copyright (c) 2026, The XTC Project -- All rights reserved.
+ * SPDX-License-Identifier: ISC
+ *
+ * examples/06_sqlxtc/test_interim_races.c
+ *	The MVCC interim's race windows, forced by hand.  An engine store
+ *	keeps each row's current version in the row log and the versions
+ *	it superseded in the tree; an apply copies the current version into
+ *	the tree, then installs the new one.  The version GC and the prune
+ *	on write decide what a held snapshot still needs from the tree.
+ *	Each case below sets up one interleaving single-threaded, with
+ *	hooks on the B-tree calls, and checks what a held snapshot reads.
+ *
+ *	tombcopy MODE: a row is deleted (tombstone T current, live version
+ *	L in the tree under it) while a snapshot S >= T is held; a re-INSERT
+ *	has copied T into the tree and not yet installed.  The GC (or the
+ *	prune) runs at S's horizon, and then the install lands.  S must
+ *	read no row throughout.  MODE is where the install lands, or how
+ *	the GC stops:
+ *	  full      after the GC finished;
+ *	  between   between two of the GC's deletes;
+ *	  fault     after the GC stopped at its 2nd batch (a read fault,
+ *	            batch size 1);
+ *	  race      as fault, then the GC runs again;
+ *	  prune     the prune, over 20 versions (its 16-entry cap stops it
+ *	            inside the row), before and after the install;
+ *	  boundary  at the GC's 2nd batch open.
+ *	Deleting T's copy ahead of L shows L to S (REVIEW-step7 B1; plant
+ *	117 plants exactly that).
+ *
+ *	#includes xstore.c to call the GC and the apply directly and to
+ *	interpose on bt_insert, bt_delete and bt_cursor_open.
+ */
+
+#include "xtc_atomic.h"
+#include <unistd.h>
+
+#define bt_cursor_open t_bt_cursor_open
+#define bt_delete t_bt_delete
+#include "xstore.c"
+#undef bt_cursor_open
+#undef bt_delete
+
+#include "engine.h"
+#include "t_tmp.h"
+
+int bt_delete(bt_t *, const void *, uint16_t);
+int bt_cursor_open(bt_t *, const void *, uint16_t, bt_cursor_t **);
+
+/* The hooks: each runs its action once its countdown reaches 0. */
+static int g_open_left = -1, g_del_left = -1;
+static void (*g_at_open)(void), (*g_at_del)(void);
+
+int
+t_bt_cursor_open(bt_t *bt, const void *k, uint16_t kl, bt_cursor_t **c)
+{
+	if (g_open_left > 0 && --g_open_left == 0 && g_at_open != NULL)
+		g_at_open();
+	return bt_cursor_open(bt, k, kl, c);
+}
+
+int
+t_bt_delete(bt_t *bt, const void *k, uint16_t kl)
+{
+	int rc = bt_delete(bt, k, kl);
+
+	if (g_del_left > 0 && --g_del_left == 0 && g_at_del != NULL)
+		g_at_del();
+	return rc;
+}
+
+static long
+count_rows(sx_db *h)
+{
+	sx_stmt *st = NULL;
+	long n = -1;
+
+	if (sx_prepare(h, "SELECT count(*) FROM t", -1, &st, NULL) == SX_OK &&
+	    sx_step(st) == SX_ROW)
+		n = (long)sx_column_int64(st, 0);
+	sx_finalize(st);
+	return n;
+}
+
+/* The racing re-INSERT's state: its row, its stamp d and the tombstone's
+ * stamp b it expects to replace. */
+static rowlog_t *g_rl;
+static uint32_t g_tid;
+static uint64_t g_b, g_d;
+static sx_db *g_reader;
+static long g_mid_count = -2;     /* the held snapshot's count mid-GC */
+static int g_installed;
+
+static void
+install_now(void)
+{
+	g_installed = rl_install(g_rl, g_tid, 1, g_d, 0, "N", 1, g_b) == 1;
+}
+
+static void
+install_and_read(void)
+{
+	install_now();
+	g_mid_count = count_rows(g_reader);
+}
+
+/* Open a fresh store with table t, autovacuum off on both connections. */
+static void
+open_store(char *path, size_t cap, const char *tag, sx_db **h, sx_db **r)
+{
+	int fd;
+
+	t_tmpl(path, cap, tag);
+	if ((fd = mkstemp(path)) >= 0) {
+		close(fd);
+		unlink(path);
+	}
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", h) == SX_OK);
+	CK(sx_open(":memory:", r) == SX_OK);
+	(void)xstore_autovacuum_set(*h, 0);
+	(void)xstore_autovacuum_set(*r, 0);
+	CK(sx_exec(*h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+}
+
+static void
+close_store(const char *path, sx_db *h, sx_db *r)
+{
+	sx_close(r);
+	sx_close(h);
+	(void)sx_storage_close();
+	t_store_rm(path);
+}
+
+/* One tombcopy case (the file header). */
+static void
+tombcopy(const char *mode)
+{
+	char path[256];
+	sx_db *h = NULL, *r = NULL;
+	bt_t *bt;
+	rl_ver_t c;
+	uint8_t key[XS_VKLEN], tomb = XS_F_DELETED;
+	uint64_t hz;
+	int rec = 0, u, prune = strcmp(mode, "prune") == 0;
+
+	open_store(path, sizeof path, "t-tombcopy", &h, &r);
+	bt = sx_storage_bt();
+	CK(xstore_table_id(bt, "t", &g_tid) == 1);
+	CK(sx_exec(h, "INSERT INTO t VALUES(1, 'L')", NULL) == SX_OK);
+	for (u = 0; prune && u < 20; u++)
+		CK(sx_exec(h, "UPDATE t SET v = 'L' WHERE k = 1", NULL) == SX_OK);
+	CK(sx_exec(h, "DELETE FROM t WHERE k = 1", NULL) == SX_OK);
+	g_rl = bt_user(bt);
+	CK(rl_get(g_rl, g_tid, 1, &c, NULL, 0) == 1 &&
+	    (c.flags & RL_F_DELETED));
+	g_b = c.ts;
+
+	/* Step 1: a snapshot S >= b, where the row is deleted. */
+	CK(sx_exec(r, "BEGIN", NULL) == SX_OK);
+	CK(count_rows(r) == 0);
+
+	/* Step 2: the re-INSERT (stamp d > S) has copied the tombstone into
+	 * the tree, as xs_apply_version does, and not yet installed. */
+	g_d = hlc_tick();
+	enc_vkey(g_tid, 1, g_b, key);
+	CK(bt_insert(bt, key, XS_VKLEN, &tomb, 1) == XTC_OK);
+
+	/* Step 3: the GC or the prune at S's horizon, the install landing
+	 * where the mode says. */
+	hz = snap_horizon(xs_visible());
+	g_reader = r;
+	g_mid_count = -2;
+	g_installed = 0;
+	g_at_open = g_at_del = NULL;
+	g_open_left = g_del_left = -1;
+	xstore_gc_set_batch(1);
+	if (strcmp(mode, "between") == 0) {
+		g_at_del = install_and_read;
+		g_del_left = 1;
+		xstore_gc_set_batch(0);
+	} else if (strcmp(mode, "boundary") == 0) {
+		g_at_open = install_now;
+		g_open_left = 2;
+		xstore_gc_set_batch(0);
+	} else if (strcmp(mode, "fault") == 0 || strcmp(mode, "race") == 0)
+		(void)xstore_row_read_fail_at(2);
+	if (prune)
+		rec = xs_prune_rowid(bt, g_tid, 1, hz);
+	else
+		(void)xs_gc(bt, hz, &rec);
+	(void)xstore_row_read_fail_at(0);
+	xstore_gc_set_batch(0);
+	g_at_open = g_at_del = NULL;
+
+	/* Step 4: the install, unless a hook made it; a lost race re-reads
+	 * and installs over what it finds, as the apply does. */
+	if (!g_installed && rl_install(g_rl, g_tid, 1, g_d, 0, "N", 1,
+	    g_b) != 1)
+		CK(rl_get(g_rl, g_tid, 1, &c, NULL, 0) == 0 &&
+		    rl_install(g_rl, g_tid, 1, g_d, 0, "N", 1, 0) == 1);
+	if (prune)
+		rec += xs_prune_rowid(bt, g_tid, 1, snap_horizon(xs_visible()));
+	if (strcmp(mode, "race") == 0)
+		(void)xs_gc(bt, snap_horizon(xs_visible()), &rec);
+
+	/* S still reads no row, mid-GC included. */
+	if (g_mid_count != -2 && g_mid_count != 0)
+		fprintf(stderr, "tombcopy %s: the held snapshot read %ld rows "
+		    "between two GC deletes\n", mode, g_mid_count);
+	CK(g_mid_count == -2 || g_mid_count == 0);
+	u = (int)count_rows(r);
+	if (u != 0)
+		fprintf(stderr, "tombcopy %s: the held snapshot reads %d rows "
+		    "of a deleted row (reclaimed %d)\n", mode, u, rec);
+	CK(u == 0);
+	CK(sx_exec(r, "COMMIT", NULL) == SX_OK);
+	/* The re-INSERT is the row's current version. */
+	CK(rl_get(g_rl, g_tid, 1, &c, NULL, 0) == 1 && c.ts == g_d);
+	close_store(path, h, r);
+}
+
+int
+main(void)
+{
+	static const char *const modes[] = { "full", "between", "fault",
+		"race", "prune", "boundary" };
+	size_t i;
+
+	CK(sx_init() == SX_OK);
+	for (i = 0; i < sizeof modes / sizeof modes[0]; i++)
+		tombcopy(modes[i]);
+	(void)sx_shutdown();
+	printf("%s\n", g_fail ? "test_interim_races: FAIL" :
+	    "test_interim_races: ok");
+	return g_fail;
+}

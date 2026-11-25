@@ -2493,6 +2493,23 @@ xs_rl_put_committed(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 	wal_fail_stop(g_xwal);
 }
 
+/* DST pessimal point at a race window of the MVCC interim: under the
+ * simulator with buggify on, park the fiber 1 to 4 ms (virtual) on the
+ * site's seeded coin, so other commits, the version GC and snapshot
+ * readers run inside the window.  The sites: xstore.apply.copied (an
+ * apply has copied the current version into the tree and not yet
+ * installed the new one) and xstore.gc.delete (between two of a GC
+ * batch's tree deletes; bt_delete parks on page I/O in production).  A
+ * single relaxed load in production. */
+static void
+xs_interim_yield(const char *site)
+{
+	if (XTC_SIM_BUGGIFY(site) && xtc_sim_buggify_fault(300) &&
+	    !xtc_pid_is_none(xtc_self()))
+		(void)xtc_proc_sleep((int64_t)(1000 +
+		    (int64_t)xtc_sim_rand(3000)) * 1000);
+}
+
 /* 1 if bt is an engine store: its row log is attached to a manifest,
  * so the row log holds every current version and the tree holds only
  * superseded ones (the MVCC interim of phase (b)).  A bare tree (one a
@@ -2564,6 +2581,7 @@ xs_apply_version(bt_t *bt, uint32_t tid, int64_t rid, uint64_t ts,
 			    (c.len > XS_VMAX ? XS_VMAX : c.len)))) != XTC_OK)
 				return rc;
 #endif
+			xs_interim_yield("xstore.apply.copied");
 		}
 		rc = rl_install(rl, tid, rid, ts, deleted ? RL_F_DELETED : 0,
 		    deleted ? NULL : buf + 1, deleted ? 0u : (uint32_t)len,
@@ -5842,6 +5860,8 @@ xs_gc_delete(bt_t *bt, uint8_t dead[][XS_VKLEN], int ndead, const int *tomb,
 			is_tomb = tomb[j] == i;
 		if (is_tomb)
 			continue;
+		if (i > 0)
+			xs_interim_yield("xstore.gc.delete");
 		r = bt_delete(bt, dead[i], XS_VKLEN);
 		if (r == XTC_OK)
 			(*n)++;
@@ -5882,9 +5902,10 @@ xs_rl_drop_tables(bt_t *bt, const struct xs_dropset *d, int *reclaimed)
  *   - no current version: no reader goes to the tree, every version
  *     dies;
  *   - c.ts <= horizon: every snapshot reads c, so every tree version
- *     dies, except one at c.ts itself while c is live (the copy a
- *     racing apply made just before its install: a snapshot between
- *     the two commits reads it);
+ *     dies, except one at c.ts itself (the copy a racing apply made
+ *     just before its install: a snapshot between the two commits reads
+ *     it).  That holds for a tombstone too: without its copy, such a
+ *     snapshot would read the live version under it;
  *   - c.ts > horizon: keep the versions above the horizon and the
  *     first at or below it (`*survivor`, set once it is taken), as the
  *     bare GC does; older ones die.
@@ -5901,9 +5922,16 @@ xs_gc_dies(const rl_ver_t *c, int have, uint64_t ts, uint64_t horizon,
 #if !XTC_DST_BUG(XTC_DST_BUG_GCCUR)
 	if (c->ts <= horizon)
 #endif
+	{
 		/* planted 115: the current version is taken for the
 		 * survivor even above the horizon */
+#if XTC_DST_BUG(XTC_DST_BUG_TOMBCOPY)
+		/* planted 117: a tombstone's copy dies with the rest */
 		return !(ts == c->ts && !(c->flags & RL_F_DELETED));
+#else
+		return ts != c->ts;
+#endif
+	}
 	if (ts > horizon)
 		return 0;
 	if (!*survivor) {
