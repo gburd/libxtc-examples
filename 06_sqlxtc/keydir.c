@@ -89,7 +89,23 @@ struct keydir {
 	xtc_arwlock_t   *dlock;      /* writers shared, freeze exclusive */
 	struct kd_delta *active, *frozen;
 	struct kd_runs  *runs;
+	uint64_t         gen;        /* bumped before any of the three moves */
 };
+
+/*
+ * A source pointer (active, frozen, runs) was just replaced: move the
+ * generation, AFTER the store and BEFORE the old object is retired.  A
+ * reader that loads the old generation inside its read-side therefore
+ * began that read-side before the retire, so whatever its capture names
+ * outlives it; one that loads the new generation sees the new pointer.
+ * Bumping before the store let a reader pair the new generation with
+ * the old pointer, keep it across calls, and use a retired delta.
+ */
+static void
+kd_gen_bump(keydir_t *kd)
+{
+	(void)xtc_atomic_fetch_add_u64(&kd->gen, 1, xtc_mo_seq_cst);
+}
 
 /* ---- hashing and locks ---- */
 
@@ -555,6 +571,7 @@ kd_freeze(keydir_t *kd, void (*at_freeze)(void *ctx), void *ctx)
 		    xtc_atomic_load_ptr(&kd->active, xtc_mo_relaxed),
 		    xtc_mo_release);
 		xtc_atomic_store_ptr(&kd->active, n, xtc_mo_release);
+		kd_gen_bump(kd);
 		n = NULL;
 		if (at_freeze != NULL)
 			at_freeze(ctx);
@@ -637,8 +654,10 @@ kd_delta_max(keydir_t *kd, int frozen, uint32_t tid, int64_t *rid)
 void
 kd_drop_frozen(keydir_t *kd)
 {
-	struct kd_delta *d = xtc_atomic_exchange_ptr(&kd->frozen, NULL,
-	    xtc_mo_acq_rel);
+	struct kd_delta *d;
+
+	d = xtc_atomic_exchange_ptr(&kd->frozen, NULL, xtc_mo_acq_rel);
+	kd_gen_bump(kd);
 
 	if (d != NULL)
 		xtc_rcu_retire(d, kd_delta_free);
@@ -658,6 +677,7 @@ kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n)
 	if (n > 0)
 		memcpy(rs->r, runs, (size_t)n * sizeof rs->r[0]);
 	old = xtc_atomic_exchange_ptr(&kd->runs, rs, xtc_mo_acq_rel);
+	kd_gen_bump(kd);
 	if (old != NULL)
 		xtc_rcu_retire(old, xtc_free);
 	return XTC_OK;
@@ -670,6 +690,45 @@ kd_runs_get(keydir_t *kd, uint32_t *n)
 
 	*n = rs != NULL ? rs->n : 0;
 	return rs != NULL ? rs->r : NULL;
+}
+
+/* ---- views (an iterator's sources) ---- */
+
+uint64_t
+kd_view_gen(keydir_t *kd)
+{
+	return xtc_atomic_load_u64(&kd->gen, xtc_mo_seq_cst);
+}
+
+void
+kd_view_get(keydir_t *kd, kd_view_t *v)
+{
+	struct kd_runs *rs;
+
+	/* The generation first, then the active delta, the frozen one and
+	 * the runs, in the order a freeze and a flush publish them (frozen
+	 * before active; the runs before the frozen delta's drop), so every
+	 * row is in one of the three wherever a switch lands. */
+	v->gen = kd_view_gen(kd);
+	v->d[0] = xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire);
+	v->d[1] = xtc_atomic_load_ptr(&kd->frozen, xtc_mo_acquire);
+	rs = xtc_atomic_load_ptr(&kd->runs, xtc_mo_acquire);
+	v->nruns = rs != NULL ? rs->n : 0;
+	v->runs = rs != NULL ? rs->r : NULL;
+}
+
+int
+kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
+    int64_t *rid)
+{
+	struct kd_tbl *t;
+	void *key, *val;
+
+	if (v->d[k] == NULL || (t = kd_tbl_of(v->d[k], tid, 0)) == NULL ||
+	    xtc_cskip_floor(t->rows, &from, &key, &val) != XTC_OK)
+		return 0;
+	*rid = *(const int64_t *)key;
+	return 1;
 }
 
 int

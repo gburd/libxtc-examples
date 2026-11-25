@@ -22,7 +22,9 @@
  *	with cancellation masked.  So a reader copies a frame that no one
  *	can free under it, and a frame number reused for another RID is
  *	never read: every read takes the frame through the RID's own
- *	lookup under the RID's lock.
+ *	lookup under the RID's lock.  A run is never changed, so the scan
+ *	iterator (rl_iter_next) reads a run's row with no stripe lock; a
+ *	row a delta holds it reads through rl_get.
  *
  *	A RID no delta holds is looked up in the runs of the attached
  *	manifest (rl_attach), newest first.  Rows of the delta stay resident
@@ -106,6 +108,35 @@ int  rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v,
  */
 int  rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v,
          void *buf, uint32_t cap);
+
+/*
+ * A scan iterator over table tid: one merge over the active delta, the
+ * frozen one and every run, with a cursor per source, positioned once
+ * and advanced in rowid order.  rl_iter_next(it, from, ...) answers what
+ * rl_next(rl, tid, from, ...) answers (the same codes, XTC_E_IO as
+ * rl_get), but a call whose `from` is one past the rowid the previous
+ * call returned (or skipped) reuses the cursors: a run's row is copied
+ * from the cursor's page, and only a row a delta holds is looked up
+ * (rl_get, under its stripe).  Any other `from`, or a source set that
+ * changed (a freeze, a flush's install, a dropped frozen delta), seeks
+ * every cursor again.  Nothing is held between calls.
+ *
+ * NB: a cursor reused across calls does not see a version installed
+ * after it was positioned: a row added to a delta behind the delta's
+ * cursor is not returned, and a run's row shadowed afterwards is
+ * returned from the run.  So the iterator returns, for each rowid, a
+ * version at least as new as the one current when the cursors were
+ * positioned.  A caller that needs no newer version than that (a scan
+ * whose snapshot every commit at or below it had installed before the
+ * iterator was opened) may use it in place of rl_next; any other caller
+ * must use rl_next.
+ */
+typedef struct rl_iter rl_iter_t;
+/* XTC_OK or XTC_E_NOMEM. */
+int  rl_iter_open(rowlog_t *rl, uint32_t tid, rl_iter_t **out);
+void rl_iter_close(rl_iter_t *it);
+int  rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
+         uint32_t cap);
 
 /*
  * The largest rowid <= upto in table tid that the store holds a version

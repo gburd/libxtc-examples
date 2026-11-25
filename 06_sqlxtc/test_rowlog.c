@@ -30,7 +30,11 @@
  *	           and a dropped table's run rows read as absent;
  *	  threads  four threads install into one table while two read it;
  *	           a reader never sees a version older than one it saw
- *	           before for the same RID, nor a record of another RID.
+ *	           before for the same RID, nor a record of another RID;
+ *	  iter     the scan iterator (rl_iter_next) in every model check, and
+ *	           under two writers and a back-to-back flusher: each walk
+ *	           returns every RID once, in order, with a version between
+ *	           the per-row reads (rl_get) taken before and after it.
  *	Off a loop.
  *
  *	usage: test_rowlog [seed]
@@ -78,6 +82,45 @@ rid_of(int i)
 static int64_t ts_rid;
 static int g_flushing;
 
+/* The scan iterator over table slot t visits exactly the held RIDs, in
+ * order, each with the reference's version and bytes; and resumed from
+ * any rowid (a fresh seek) it agrees with rl_next. */
+static void
+check_iter(rowlog_t *rl, int t)
+{
+	uint8_t buf[64];
+	rl_iter_t *it = NULL;
+	rl_ver_t v, w;
+	int64_t from = INT64_MIN;
+	int i, hit;
+
+	CK(rl_iter_open(rl, g_tid[t], &it) == XTC_OK);
+	if (it == NULL)
+		return;
+	for (i = 0; i < NR; i++) {
+		struct ref *r = &g_ref[t][i];
+		if (r->ts == 0)
+			continue;
+		CK(rl_iter_next(it, from, &v, buf, sizeof buf) == 1);
+		CK(v.rid == rid_of(i) && v.ts == r->ts && v.flags == r->flags &&
+		    v.len == r->len && memcmp(buf, r->rec, r->len) == 0);
+		if (v.rid == INT64_MAX)
+			break;
+		from = v.rid + 1;
+	}
+	if (from != INT64_MAX && i == NR)
+		CK(rl_iter_next(it, from, &v, NULL, 0) == 0);
+	/* Jumps: every slot's rowid and the one after it. */
+	for (i = 0; i < NR; i++) {
+		from = rid_of(i) + (i % 2 && rid_of(i) != INT64_MAX);
+		hit = rl_next(rl, g_tid[t], from, &w, NULL, 0);
+		CK(rl_iter_next(it, from, &v, NULL, 0) == hit);
+		if (hit == 1)
+			CK(v.rid == w.rid && v.ts == w.ts && v.flags == w.flags);
+	}
+	rl_iter_close(it);
+}
+
 /* Check every RID and the per-table walk against the reference. */
 static void
 check_all(rowlog_t *rl)
@@ -116,6 +159,7 @@ check_all(rowlog_t *rl)
 		}
 		if (last != NR - 1)
 			CK(rl_next(rl, g_tid[t], from, &v, NULL, 0) == 0);
+		check_iter(rl, t);
 		/* rl_prev at every slot boundary and between slots. */
 		for (i = 0; i < NR; i++) {
 			for (k = 0; k < 2; k++) {
@@ -557,6 +601,133 @@ t_flush(uint64_t seed)
 	    "and runs\n", flushed);
 }
 
+/*
+ * The scan iterator against the per-row lookup, with writers and a
+ * flusher running: two threads install ever newer versions (one in five
+ * a tombstone) of the rows of table 1 over a manifest, a third flushes
+ * the nursery to runs back to back, and two scanners walk the table with
+ * rl_iter_next.  Around each walk a scanner reads every RID with rl_get,
+ * before and after.  The walk must return rowids in strictly rising
+ * order (no row twice), every RID the read before held (no row skipped),
+ * and for each a version with a record naming its RID and stamp, no
+ * older than the read before and no newer than the read after.
+ */
+#define IT_ROWS 3000
+#define IT_OPS  30000
+
+static int g_it_stop;
+
+static void *
+it_write(void *arg)
+{
+	uint64_t x = (uint64_t)(uintptr_t)arg * 0x9E3779B97F4A7C15ull + 7, rec[2];
+	int64_t rid;
+	int i;
+
+	for (i = 0; i < IT_OPS; i++) {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		rid = (int64_t)(x % IT_ROWS) * 3;    /* holes between rows */
+		rec[0] = (uint64_t)rid;
+		rec[1] = xtc_atomic_fetch_add_u64(&g_ts, 1, xtc_mo_relaxed) + 1;
+		CK(rl_install(g_rl, 1, rid, rec[1], x % 5 == 0 ? RL_F_DELETED : 0,
+		    rec, sizeof rec, RL_NEWER) >= 0);
+	}
+	return NULL;
+}
+
+static void *
+it_flush(void *arg)
+{
+	int rc;
+
+	(void)arg;
+	while (!xtc_atomic_load_i32(&g_it_stop, xtc_mo_acquire)) {
+		rc = rl_flush(g_rl, fl_boundary, NULL);
+		CK(rc == XTC_OK || rc == XTC_E_NOTFOUND);
+	}
+	return NULL;
+}
+
+static void *
+it_scan(void *arg)
+{
+	static uint64_t before[2][IT_ROWS], after[2][IT_ROWS];
+	uint64_t *b = before[(uintptr_t)arg], *a = after[(uintptr_t)arg], rec[2];
+	rl_iter_t *it = NULL;
+	rl_ver_t v;
+	int64_t from, last;
+	int i, rc, walks = 0;
+
+	CK(rl_iter_open(g_rl, 1, &it) == XTC_OK);
+	/* At least one walk, even if the writers are done first. */
+	while (it != NULL && (walks == 0 ||
+	    !xtc_atomic_load_i32(&g_it_stop, xtc_mo_acquire))) {
+		for (i = 0; i < IT_ROWS; i++)
+			b[i] = rl_get(g_rl, 1, (int64_t)i * 3, &v, NULL, 0) == 1 ?
+			    v.ts : 0;
+		for (i = 0; i < IT_ROWS; i++)
+			a[i] = 0;
+		last = -1;
+		for (from = INT64_MIN;
+		    (rc = rl_iter_next(it, from, &v, rec, sizeof rec)) == 1;
+		    from = v.rid + 1) {
+			CK(v.rid > last && v.rid % 3 == 0 && v.rid / 3 < IT_ROWS);
+			CK(v.len == sizeof rec && rec[0] == (uint64_t)v.rid &&
+			    rec[1] == v.ts);
+			if (v.rid <= last || v.rid % 3 != 0 || v.rid / 3 >= IT_ROWS)
+				break;
+			a[v.rid / 3] = v.ts;
+			last = v.rid;
+		}
+		CK(rc == 0);
+		for (i = 0; i < IT_ROWS; i++) {
+			rl_ver_t n;
+			uint64_t now = rl_get(g_rl, 1, (int64_t)i * 3, &n, NULL, 0) ==
+			    1 ? n.ts : 0;
+			CK(b[i] == 0 || a[i] != 0);      /* skipped */
+			CK(a[i] == 0 || (a[i] >= b[i] && a[i] <= now));
+		}
+		walks++;
+	}
+	CK(walks > 0);
+	rl_iter_close(it);
+	return NULL;
+}
+
+static void
+t_iter_threads(void)
+{
+	pthread_t w[2], f, r[2];
+	manifest_t *mf = NULL;
+	bm_t *bm;
+	int i;
+
+	t_tmpl(g_mdir, sizeof g_mdir, "rliter");
+	CK(mkdtemp(g_mdir) != NULL);
+	if ((bm = fl_bm()) == NULL || (g_rl = fl_open(bm, &mf)) == NULL)
+		return;
+	g_ts = 0;
+	for (i = 0; i < 2; i++)
+		CK(pthread_create(&r[i], NULL, it_scan, (void *)(uintptr_t)i) == 0);
+	CK(pthread_create(&f, NULL, it_flush, NULL) == 0);
+	for (i = 0; i < 2; i++)
+		CK(pthread_create(&w[i], NULL, it_write,
+		    (void *)(uintptr_t)(i + 1)) == 0);
+	for (i = 0; i < 2; i++)
+		pthread_join(w[i], NULL);
+	xtc_atomic_store_i32(&g_it_stop, 1, xtc_mo_release);
+	pthread_join(f, NULL);
+	for (i = 0; i < 2; i++)
+		pthread_join(r[i], NULL);
+	CK(!rl_broken(g_rl));
+	rl_destroy(g_rl);
+	bm_destroy(bm);
+	printf("  iter: scans under writers and flushes match the per-row "
+	    "lookups\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -568,6 +739,7 @@ main(int argc, char **argv)
 	t_model(seed + 1);
 	t_flush(seed + 2);
 	t_threads();
+	t_iter_threads();
 	if (g_fail) {
 		fprintf(stderr, "FAIL: test_rowlog (seed %#llx)\n",
 		    (unsigned long long)seed);

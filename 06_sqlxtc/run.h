@@ -195,6 +195,31 @@ int  run_iter_open(run_t *r, run_iter_t **out);
 int  run_iter_next(run_iter_t *it, run_row_t *out, uint8_t *buf, size_t cap);
 void run_iter_close(run_iter_t *it);
 
+/*
+ * A cursor over ONE table's rows of a run, for the row log's scan
+ * iterator (rowlog.h, rl_iter_next).  run_cur_seek positions it at the
+ * table's smallest rowid >= from; run_cur_head names that row,
+ * run_cur_read copies it out, and run_cur_step moves to the next one.
+ * Each data page the cursor reaches is read through the buffer pool once
+ * and copied into the cursor, so no frame stays fixed between calls and
+ * a row costs no page fix (a long row's continuation pages are fixed
+ * when it is read).  The cursor checks what it walks as run_read does:
+ * a damaged page, or rowids that do not rise, is XTC_E_IO.
+ */
+typedef struct run_cur run_cur_t;
+int  run_cur_create(run_cur_t **out);
+void run_cur_free(run_cur_t *c);
+/* XTC_OK positioned, XTC_E_NOTFOUND if the run holds no such row (the
+ * cursor is then at its end), XTC_E_IO on a bad page or chunk. */
+int  run_cur_seek(run_cur_t *c, run_t *r, uint32_t tableid, int64_t from);
+/* 1 with *rowid while the cursor is at a row, 0 at its end. */
+int  run_cur_head(const run_cur_t *c, int64_t *rowid);
+/* The row at the cursor, as run_read fills it.  XTC_OK or XTC_E_IO. */
+int  run_cur_read(run_cur_t *c, run_row_t *out, uint8_t *buf, size_t cap);
+/* Move to the next row: XTC_OK, XTC_E_NOTFOUND at the table's end,
+ * XTC_E_IO. */
+int  run_cur_step(run_cur_t *c);
+
 #ifdef __cplusplus
 }
 #endif

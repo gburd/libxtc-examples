@@ -596,6 +596,216 @@ rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
 	return rc < 0 ? rc : 0;
 }
 
+/* ---- the scan iterator (rl_iter_*) ---- */
+
+struct rl_iter {
+	rowlog_t    *rl;
+	uint32_t     tid;
+	int          pos;            /* the cursors are positioned at next */
+	int          end;            /* past INT64_MAX: nothing follows */
+	int64_t      next;           /* the `from` the cursors are at */
+	kd_view_t    view;           /* the sources they were positioned in */
+	int          dhave[2];       /* delta k has a head, dhead[k] */
+	int64_t      dhead[2];
+	run_cur_t  **rc;             /* one per run of the view, newest first */
+	uint32_t     nrc, caprc;
+};
+
+int
+rl_iter_open(rowlog_t *rl, uint32_t tid, rl_iter_t **out)
+{
+	rl_iter_t *it;
+
+	if ((it = xtc_calloc(1, sizeof *it)) == NULL)
+		return XTC_E_NOMEM;
+	it->rl = rl;
+	it->tid = tid;
+	*out = it;
+	return XTC_OK;
+}
+
+void
+rl_iter_close(rl_iter_t *it)
+{
+	uint32_t i;
+
+	if (it == NULL)
+		return;
+	for (i = 0; i < it->caprc; i++)
+		run_cur_free(it->rc[i]);
+	xtc_free(it->rc);
+	xtc_free(it);
+}
+
+/*
+ * Position every cursor at the table's first rowid >= from in the
+ * keydir's current sources.  RCU read-side held.  XTC_OK, XTC_E_NOMEM
+ * or XTC_E_IO.
+ */
+static int
+rl_iter_seek(rl_iter_t *it, int64_t from)
+{
+	run_cur_t **nv;
+	uint32_t i, cap;
+	int k, rc;
+
+	it->pos = 0;
+	kd_view_get(it->rl->kd, &it->view);
+	if (it->rl->mf == NULL)
+		it->view.nruns = 0;
+	for (k = 0; k < 2; k++)
+		it->dhave[k] = kd_view_next(&it->view, k, it->tid, from,
+		    &it->dhead[k]);
+	if (it->view.nruns > it->caprc) {
+		cap = it->view.nruns;
+		if ((nv = xtc_realloc(it->rc, cap * sizeof *nv)) == NULL)
+			return XTC_E_NOMEM;
+		it->rc = nv;
+		for (i = it->caprc; i < cap; i++)
+			nv[i] = NULL;
+		it->caprc = cap;
+	}
+	for (i = 0; i < it->view.nruns; i++) {
+		if (it->rc[i] == NULL && run_cur_create(&it->rc[i]) != XTC_OK)
+			return XTC_E_NOMEM;
+		rc = run_cur_seek(it->rc[i], it->view.runs[i], it->tid, from);
+		if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
+			return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
+	}
+	it->nrc = it->view.nruns;
+	it->next = from;
+	it->end = 0;
+	it->pos = 1;
+	return XTC_OK;
+}
+
+/*
+ * Move every cursor at rowid r past it, and the iterator's position to
+ * r + 1.  RCU read-side held.  XTC_OK or XTC_E_IO.
+ */
+static int
+rl_iter_pass(rl_iter_t *it, int64_t r, uint32_t won)
+{
+	int64_t h;
+	uint32_t i;
+	int k, rc;
+
+	/* Nothing follows the largest rowid: the next call seeks again. */
+	if (r == INT64_MAX) {
+		it->end = 1;
+		it->pos = 0;
+		return XTC_OK;
+	}
+	for (k = 0; k < 2; k++)
+		if (it->dhave[k] && it->dhead[k] == r)
+			it->dhave[k] = kd_view_next(&it->view, k, it->tid, r + 1,
+			    &it->dhead[k]);
+	for (i = 0; i < it->nrc; i++) {
+		/* planted 116: a run keeps the row a newer source won */
+		if (XTC_DST_BUG(XTC_DST_BUG_ITERDUP) &&
+		    (won == UINT32_MAX || i > won))
+			continue;
+		if (run_cur_head(it->rc[i], &h) && h == r &&
+		    (rc = run_cur_step(it->rc[i])) != XTC_OK &&
+		    rc != XTC_E_NOTFOUND)
+			return XTC_E_IO;
+	}
+	it->next = r + 1;
+	return XTC_OK;
+}
+
+/*
+ * One merge step: the smallest rowid any cursor holds.  1 with *r and
+ * either *run (the newest run holding it, when no delta does) or
+ * *run = UINT32_MAX (a delta holds it), 0 if no cursor holds a row.
+ */
+static int
+rl_iter_min(const rl_iter_t *it, int64_t *r, uint32_t *run)
+{
+	int64_t h, best = 0;
+	uint32_t i, who = UINT32_MAX;
+	int have = 0, k;
+
+	/* The deltas first: on a tie a delta's version is the newer. */
+	for (k = 0; k < 2; k++)
+		if (it->dhave[k] && (!have || it->dhead[k] < best)) {
+			best = it->dhead[k];
+			have = 1;
+		}
+	/* Then the runs, newest first: only a strictly smaller rowid
+	 * replaces, so a tie goes to the newer source. */
+	for (i = 0; i < it->nrc; i++)
+		if (run_cur_head(it->rc[i], &h) && (!have || h < best)) {
+			best = h;
+			who = i;
+			have = 1;
+		}
+	*r = best;
+	*run = who;
+	return have;
+}
+
+int
+rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
+    uint32_t cap)
+{
+	rowlog_t *rl = it->rl;
+	run_row_t row;
+	uint32_t run;
+	int64_t r;
+	int rc, hit;
+
+	if (rl_broken(rl))
+		return XTC_E_IO;
+	if (rl_dropped(rl, it->tid))
+		return 0;
+	for (;;) {
+		/* Masked: a kill while a run page is read inside the RCU
+		 * read-side would leave the read-side held for good. */
+		(void)xtc_mask_enter();
+		xtc_rcu_read_lock();
+		rc = XTC_OK;
+		if (!it->pos || from != it->next ||
+		    kd_view_gen(rl->kd) != it->view.gen)
+			rc = rl_iter_seek(it, from);
+		if (rc == XTC_OK && !rl_iter_min(it, &r, &run))
+			rc = XTC_E_NOTFOUND;
+		/* A run's row (no delta holds it) is the newest run's copy:
+		 * a run never changes, so it needs no stripe lock. */
+		if (rc == XTC_OK && run != UINT32_MAX &&
+		    (rc = run_cur_read(it->rc[run], &row, buf, buf != NULL ?
+		    cap : 0)) == XTC_OK) {
+			v->rid = r;
+			v->ts = row.commit_ts;
+			v->flags = row.flags & RUN_F_DELETED ? RL_F_DELETED : 0;
+			v->len = row.len;
+		}
+		if (rc == XTC_OK)
+			rc = rl_iter_pass(it, r, run);
+		xtc_rcu_read_unlock();
+		(void)xtc_mask_leave();
+		/* At the end, the next call seeks again: a position that found
+		 * nothing must not hide the rows installed after it. */
+		if (rc == XTC_E_NOTFOUND) {
+			it->pos = 0;
+			return 0;
+		}
+		if (rc != XTC_OK) {
+			it->pos = 0;
+			return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
+		}
+		if (run != UINT32_MAX)
+			return 1;
+		/* A delta holds it: its current version, as rl_next reads
+		 * it.  None (GC forgot it meanwhile): the next row. */
+		if ((hit = rl_get(rl, it->tid, r, v, buf, cap)) != 0)
+			return hit;
+		if (it->end)
+			return 0;
+		from = it->next;
+	}
+}
+
 static int
 rl_dpred(rowlog_t *rl, int frozen, uint32_t tid, int64_t upto, int64_t *rid)
 {

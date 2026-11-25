@@ -175,6 +175,34 @@ int  kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n);
  * RCU read-side held (the array and the runs stay valid inside it). */
 run_t *const *kd_runs_get(keydir_t *kd, uint32_t *n);
 
+/* ---- views ---- */
+
+/*
+ * The sources a row-log iterator walks: the active delta, the frozen one
+ * and the run set, as one capture.  The keydir's generation moves after
+ * a freeze, a frozen delta's drop or a new run set is stored, and before
+ * the old object is retired.  So a caller that, inside a later read-side,
+ * reads kd_view_gen() equal to v->gen knows no pointer of the capture has
+ * been retired before that read-side began: every one is live in it.
+ * Once it differs the capture must be taken again, never used (a retired
+ * delta may be freed at the next grace period).  RCU read-side held
+ * across kd_view_get and across every use.
+ */
+struct kd_delta;
+typedef struct kd_view {
+	uint64_t          gen;
+	struct kd_delta  *d[2];       /* 0: the active delta, 1: the frozen one */
+	run_t *const     *runs;       /* newest first */
+	uint32_t          nruns;
+} kd_view_t;
+
+uint64_t kd_view_gen(keydir_t *kd);
+void     kd_view_get(keydir_t *kd, kd_view_t *v);
+/* The smallest rowid >= from of table tid in delta k of the view: 1 with
+ * *rid, 0 if none. */
+int      kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
+             int64_t *rid);
+
 /* ---- lookup (5.5) ---- */
 
 typedef struct kd_loc {

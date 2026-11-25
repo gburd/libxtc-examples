@@ -3123,13 +3123,15 @@ typedef struct xstore_cursor {
 	uint8_t      stage[1 + XS_VMAX]; /* xs_cur_step's value (flag byte first) */
 	uint64_t     visited;        /* rows examined (metric, flushed at close) */
 	int          err;            /* XTC_E_* that ended the walk, or 0 */
+	int          iter_ok;        /* the walk may use the row log's iterator */
+	rl_iter_t   *iter;           /* its iterator (xs_cur_step), or NULL */
 } xstore_cursor_t;
 
 /*
- * The cursor holds nothing between calls: each step is a fresh lookup
- * of the next row in the row log (xs_cur_step), so a write between two
- * steps (SQLite runs an UPDATE by calling xUpdate between xNext calls)
- * cannot deadlock against the scan.
+ * The cursor holds no lock and no page between calls (xs_cur_step: its
+ * row-log iterator keeps positions and page copies only), so a write
+ * between two steps (SQLite runs an UPDATE by calling xUpdate between
+ * xNext calls) cannot deadlock against the scan.
  */
 
 #if defined(SQLXTC_VTAB)
@@ -3382,9 +3384,11 @@ static int xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap,
  * walk follows the row log's current versions in rowid order; a row
  * whose current version is newer than the snapshot takes its visible
  * version from the tree (xs_point_get).  A read error ends the walk
- * with c->err set: the rows not read are unknown, not absent.  Each
- * step is a fresh lookup, so a scan holds nothing between steps and a
- * write between two of them cannot deadlock against it.  Visible = the
+ * with c->err set: the rows not read are unknown, not absent.  The walk
+ * goes through the row log's iterator (rl_iter_next) when the snapshot
+ * allows it, else a fresh lookup per row (rl_next); either way a step
+ * holds no lock or page when it returns, so a write between two steps
+ * cannot deadlock against it.  Visible = the
  * newest non-tombstone version of each rowid with commit_ts <= snap
  * (PostgreSQL HeapTupleSatisfiesMVCC).
  */
@@ -3411,8 +3415,14 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 	}
 	from = c->have_last ? c->last_rowid + 1 :
 	    c->has_lo ? c->lo : INT64_MIN;
+	/* The iterator, when the snapshot allows it (xs_scan_new), else a
+	 * fresh lookup per row.  No memory for it: the fresh lookups. */
+	if (c->iter_ok && c->iter == NULL &&
+	    rl_iter_open(rl, c->tableid, &c->iter) != XTC_OK)
+		c->iter_ok = 0;
 	for (;;) {
-		rc = rl_next(rl, c->tableid, from, &v, vb + 1, XS_VMAX);
+		rc = c->iter_ok ? rl_iter_next(c->iter, from, &v, vb + 1, XS_VMAX) :
+		    rl_next(rl, c->tableid, from, &v, vb + 1, XS_VMAX);
 		/* The hook counts every read, the one that finds the end too
 		 * (a read error there would be taken for the table's end). */
 		if (rc >= 0 && xs_scan_fault())
@@ -3553,6 +3563,11 @@ xs_scan_new(bt_t *bt, const char *table, uint64_t snap, int64_t lo,
 	s->c.bt = bt;
 	s->c.tableid = tid;
 	s->c.snap = snap ? snap : xs_visible();
+	/* Every commit at or below the snapshot is installed in the row log
+	 * now (xs_visible), so the iterator's cursors miss no version the
+	 * scan can see (rl_iter_next's NB).  A snapshot above it (an AS OF
+	 * in the future) takes a fresh lookup per row. */
+	s->c.iter_ok = s->c.snap <= xs_visible();
 	s->c.lo = lo; s->c.has_lo = has_lo ? 1 : 0;
 	s->c.hi = hi; s->c.has_hi = has_hi ? 1 : 0;
 	s->c.have_last = 0;
@@ -4000,6 +4015,7 @@ xstore_scan_close(xstore_scan_t *s)
 	if (s->c.visited)
 		xtc_atomic_fetch_add_u64(&g_rows_visited, s->c.visited,
 		    xtc_mo_relaxed);
+	rl_iter_close(s->c.iter);
 	free(s->ryw_ins);
 	free(s->ra);
 	free(s);

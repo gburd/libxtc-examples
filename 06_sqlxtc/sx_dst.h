@@ -66,6 +66,9 @@
 /* xstore.c: the interim GC keeps the row log's current version as the
  * survivor even above the horizon */
 #define XTC_DST_BUG_GCCUR      115
+/* rowlog.c: the scan iterator leaves a run's cursor on a rowid a newer
+ * source won, so the scan returns the row twice */
+#define XTC_DST_BUG_ITERDUP    116
 /* xstore.c: the interim GC deletes the tree copy of a current tombstone
  * (a racing re-INSERT's), so the live version under it shows through */
 #define XTC_DST_BUG_TOMBCOPY   117

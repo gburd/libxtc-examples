@@ -90,7 +90,7 @@ READ_HELPERS = {
 # The row log's reads (rowlog.h, keydir.h, run.h): each returns an
 # XTC_E_* code when the store or a run cannot answer.
 ROWLOG_READS = ("rl_get", "rl_next", "rl_prev", "kd_lookup", "run_find",
-                "run_read", "run_get", "run_iter_next")
+                "run_read", "run_get", "run_iter_next", "rl_iter_next")
 
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "defined"}
 SUCCESS = {"0", "1", "SX_OK", "SX_DONE", "XTC_OK", "SX_ROW"}

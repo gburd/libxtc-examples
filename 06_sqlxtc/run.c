@@ -1181,3 +1181,167 @@ run_iter_close(run_iter_t *it)
 {
 	xtc_free(it);
 }
+
+/* ---- one table's cursor (the scan iterator's source) ---- */
+
+struct run_cur {
+	run_t    *r;
+	uint32_t  tid;
+	uint32_t  page;              /* the data page copied into pg */
+	uint32_t  slot, n;           /* the row at the cursor, the page's rows */
+	int       have;              /* 1: at a row */
+	int64_t   rid;               /* its rowid */
+	uint8_t  *pg;                /* a copy of the page, cap bytes */
+	uint32_t  cap;
+};
+
+int
+run_cur_create(run_cur_t **out)
+{
+	if ((*out = xtc_calloc(1, sizeof **out)) == NULL)
+		return XTC_E_NOMEM;
+	return XTC_OK;
+}
+
+void
+run_cur_free(run_cur_t *c)
+{
+	if (c == NULL)
+		return;
+	xtc_free(c->pg);
+	xtc_free(c);
+}
+
+/* The rowid of slot i of the copied page (the slots were checked by
+ * rr_slots_ok when it was copied). */
+static int64_t
+rc_rid(const run_cur_t *c, uint32_t i)
+{
+	return (int64_t)g64(c->pg + g16(c->pg + RUN_PG_HDR + 2u * i));
+}
+
+/*
+ * Copy the first data page at or after pg into the cursor: XTC_OK with
+ * c->page and c->n set, XTC_E_NOTFOUND past the table's pages (past the
+ * last data page, or at a page of another table), XTC_E_IO.  Overflow
+ * pages (a long row's continuation) are skipped.
+ */
+static int
+rc_load(run_cur_t *c, uint32_t pg)
+{
+	run_t *r = c->r;
+	const uint8_t *p;
+	bm_frame_t *f;
+	uint32_t kind, n;
+	int rc;
+
+	for (;; pg++) {
+		if (pg == 0 || pg > r->ndata)
+			return XTC_E_NOTFOUND;
+		if ((rc = rr_fix_k(r, pg, 0, &f, &kind)) != XTC_OK)
+			return XTC_E_IO;
+		if (kind == RUN_K_OVF) {
+			bm_unfix(r->bm, f, 0);
+			continue;
+		}
+		p = bm_page(f);
+		n = g16(p + 28);
+		rc = kind != RUN_K_DATA || !rr_slots_ok(p, n, r->ps) ? XTC_E_IO :
+		    g32(p + 24) != c->tid ? XTC_E_NOTFOUND : XTC_OK;
+		if (rc == XTC_OK)
+			memcpy(c->pg, p, r->ps);
+		bm_unfix(r->bm, f, 0);
+		if (rc == XTC_OK) {
+			c->page = pg;
+			c->n = n;
+		}
+		return rc;
+	}
+}
+
+int
+run_cur_seek(run_cur_t *c, run_t *r, uint32_t tableid, int64_t from)
+{
+	uint32_t page, lo, hi, m;
+	int64_t at;
+	int rc;
+
+	c->have = 0;
+	c->r = r;
+	c->tid = tableid;
+	if (c->cap < r->ps) {
+		xtc_free(c->pg);
+		c->cap = 0;
+		if ((c->pg = xtc_malloc(r->ps)) == NULL)
+			return XTC_E_NOMEM;
+		c->cap = r->ps;
+	}
+	/* The row the cursor starts at, and its data page. */
+	if ((rc = run_seek(r, tableid, from, 1, &at)) != XTC_OK)
+		return rc == XTC_E_NOTFOUND ? rc : XTC_E_IO;
+	/* The seek found it, so the run must hold it. */
+	if (run_find(r, tableid, at, NULL, &page) != XTC_OK)
+		return XTC_E_IO;
+	if ((rc = rc_load(c, page)) != XTC_OK)
+		return XTC_E_IO;            /* run_find named this page */
+	lo = 0;
+	hi = c->n;
+	while (lo < hi) {
+		m = lo + (hi - lo) / 2u;
+		if (rc_rid(c, m) < at)
+			lo = m + 1u;
+		else
+			hi = m;
+	}
+	if (lo == c->n || rc_rid(c, lo) != at)
+		return XTC_E_IO;
+	c->slot = lo;
+	c->rid = at;
+	c->have = 1;
+	return XTC_OK;
+}
+
+int
+run_cur_head(const run_cur_t *c, int64_t *rowid)
+{
+	if (!c->have)
+		return 0;
+	*rowid = c->rid;
+	return 1;
+}
+
+int
+run_cur_read(run_cur_t *c, run_row_t *out, uint8_t *buf, size_t cap)
+{
+	static uint8_t none[1];
+
+	if (!c->have)
+		return XTC_E_INVAL;
+	return rr_row(c->r, c->page, c->pg, c->slot, out,
+	    buf != NULL ? buf : none, buf != NULL ? cap : 0);
+}
+
+int
+run_cur_step(run_cur_t *c)
+{
+	int64_t prev = c->rid;
+	int rc;
+
+	if (!c->have)
+		return XTC_E_NOTFOUND;
+	if (++c->slot >= c->n) {
+		/* The table's next data page, past any continuation pages. */
+		if ((rc = rc_load(c, c->page + 1u)) != XTC_OK) {
+			c->have = 0;
+			return rc;
+		}
+		c->slot = 0;
+	}
+	c->rid = rc_rid(c, c->slot);
+	/* Rowids rise strictly within a table: anything else is damage. */
+	if (c->rid <= prev) {
+		c->have = 0;
+		return XTC_E_IO;
+	}
+	return XTC_OK;
+}

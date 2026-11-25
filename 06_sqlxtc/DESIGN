@@ -362,7 +362,10 @@ ef.c), and every current-version read goes there: point reads, scans,
 the write-write and SSI checks, pre-images and the catalog.  The row
 log keeps in memory only its nursery (the rows committed since its last
 flush, replayed from the WAL at open, 6.3); flushed rows are in its
-runs, read through the buffer pool.
+runs, read through the buffer pool.  A scan is one merge over the
+deltas and the runs (rl_iter_next): a cursor per source, positioned
+once and advanced in rowid order, each run read a page at a time; only
+a row a delta holds takes its stripe lock.
 
 The tree holds only superseded versions, each under a key (table,
 rowid, commit stamp): the MVCC interim of phase (b).  A commit that
