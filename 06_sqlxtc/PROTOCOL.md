@@ -121,6 +121,32 @@ On exceeding `--max-memory` the server emits
 
 and closes the connection.
 
+## Server shutdown
+
+When the server is told to stop (SIGTERM or SIGINT), it stops accepting
+connections and closes every open one:
+
+* A statement already running finishes and its reply is sent.
+* Every request the connection has not started, including one already
+  buffered, gets
+
+      {"err":"server shutting down"}\n
+
+  and the connection is then closed.
+* An open transaction is rolled back.  A `COMMIT` sent after the signal is
+  refused as above, so its transaction did not commit.
+* A `COMMIT` (or an autocommit write) whose reply the client did not get
+  before the connection closed may or may not have committed: the client
+  must check after it reconnects.
+* A statement still running 5 s after the signal is cancelled when it
+  returns: a write that has not reached its commit by then commits
+  nothing, and the connection may close before the reply is sent.  If
+  one is still running 10 s after the signal, the server exits without
+  closing its connections cleanly.
+
+An idle connection closes at once.  A client should treat the error, or
+an end of stream without it, as "reconnect later".
+
 ## Why JSON?
 
 A real production wire protocol would be binary, length-prefixed, and

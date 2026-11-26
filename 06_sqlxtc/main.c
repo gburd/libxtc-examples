@@ -29,6 +29,7 @@
 
 #include "xtc.h"
 #include "xtc_app.h"
+#include "xtc_blocking.h"
 #include "xtc_exec.h"
 #include "xtc_io.h"
 #include "xtc_log.h"
@@ -217,6 +218,54 @@ stop_accepting(server_t *srv)
 	}
 }
 
+/*
+ * The drain's bounds (docs/examples/sqlxtc.md, "Stopping the server").
+ * A connection still running a statement DRAIN_GRACE_NS after SIGTERM is
+ * cancelled (conn_drain).  If connections are still running at
+ * DRAIN_BOUND_NS, the process exits 1 without closing the store
+ * (drain_abandon).
+ */
+#define DRAIN_GRACE_NS (5LL * 1000 * 1000 * 1000)
+#define DRAIN_BOUND_NS (10LL * 1000 * 1000 * 1000)
+
+/*
+ * End the process without closing the store, because connection procs
+ * that never finished their teardown may hold engine locks the close
+ * would wait on forever.  The store is as a crash leaves it: every
+ * acknowledged commit is in the WAL, and the next start recovers it
+ * (replays the nursery, rebuilds the indexes).  Writes to stderr
+ * directly: the log ring may never be drained again.
+ */
+static void
+drain_abandon(const char *why)
+{
+	fprintf(stderr, "sqlxtc: %s: %d connection(s) still running; exiting "
+	    "without closing the store (the next start recovers it as after "
+	    "a crash)\n", why, conn_live());
+	_exit(1);
+}
+
+/*
+ * The drain's watchdog, on a blocking-pool thread: a statement that never
+ * returns can hold the loop the listener runs on, and a loop thread that
+ * never yields keeps xtc_app_run from returning, so neither can end the
+ * process.  Returns once every connection proc is gone, else exits at
+ * DRAIN_BOUND_NS.
+ */
+static int
+drain_watch(void *arg)
+{
+	int64_t t0 = xtc_clock_mono();
+
+	(void)arg;
+	while (conn_live() > 0) {
+		if (xtc_clock_mono() - t0 >= DRAIN_BOUND_NS)
+			drain_abandon("the drain timed out");
+		(void)xtc_thrd_sleep_ns(10LL * 1000 * 1000);
+	}
+	return 0;
+}
+
 static void
 listener_proc(void *arg)
 {
@@ -315,18 +364,28 @@ listener_proc(void *arg)
 
 	/*
 	 * Drain requested (SIGTERM / SIGINT, via xtc_app_drain_on_signal).
-	 * Every loop is still running, so stop the storage procs HERE, from
-	 * a proc: the checkpointer finishes any checkpoint and exits,
-	 * commits already in flight finish (the WAL writer is still up), new
-	 * ones wait at the checkpoint gate and are never acknowledged, then
-	 * the WAL writer, trickler and provider stop.  Then return; the
-	 * drain halts the loops and main() flushes and closes the store.
-	 * Stopping them after the loops were halted is what used to hang
-	 * shutdown for 20 s.
+	 * Every loop is still running.  First close every connection
+	 * (conn_drain): a statement running finishes and is answered, a
+	 * request not started is refused, an open transaction is rolled back,
+	 * and the wait ends only when every connection proc has finished its
+	 * teardown.  A connection proc still parked when the loops halt keeps
+	 * what it held for good (a row-log stripe lock, a page latch, an RCU
+	 * read side), and the close in main() would wait on it forever.  The
+	 * watchdog bounds the whole wait (drain_watch).  Then stop the storage
+	 * procs HERE, from a proc: the checkpointer finishes any checkpoint
+	 * and exits, then the WAL writer, trickler and provider stop.  Then
+	 * return; the drain halts the loops and main() flushes and closes the
+	 * store.  Stopping them after the loops were halted is what used to
+	 * hang shutdown for 20 s.
 	 */
-	XTC_LOG_INFO_F("sqlxtc draining: no new connections; stopping the "
-	    "storage procs");
+	XTC_LOG_INFO_F("sqlxtc draining: no new connections; closing %d "
+	    "connection(s)", conn_live());
 	stop_accepting(srv);
+	if (xtc_blocking_submit(drain_watch, NULL) != XTC_OK)
+		XTC_LOG_WARN_F("sqlxtc draining: no watchdog thread; the drain "
+		    "is not bounded");
+	conn_drain(DRAIN_GRACE_NS);
+	XTC_LOG_INFO_F("sqlxtc connections closed; stopping the storage procs");
 	metrics_stop();                  /* no log drain left on the pool */
 	sx_storage_quiesce();            /* no-op if the store is not running */
 	XTC_LOG_INFO_F("sqlxtc storage quiesced");
@@ -633,6 +692,11 @@ main(int argc, char **argv)
 
 	XTC_LOG_INFO_F("sqlxtc shutting down");
 	xtc_log_drain(log);
+	/* The app stopped without the drain (a listener past its restart
+	 * budget), or the drain was cut short: a connection left parked may
+	 * hold what the close takes. */
+	if (conn_live() > 0)
+		drain_abandon("the server stopped before its connections");
 	stop_accepting(srv);
 	db_destroy(srv->db);
 	if (cfg.storage_path != NULL &&

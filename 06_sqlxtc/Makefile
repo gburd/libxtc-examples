@@ -1483,6 +1483,12 @@ test: test-sqlxtc-kill
 test-sqlxtc-kill: $(TARGET)
 	TMPDIR=$${TMPDIR:-/tmp} bash test/test_sqlxtc_kill.sh
 
+# A clean stop under load (SIGTERM) ends, exit 0, every time: the server
+# closes its connections before it closes the store.
+test: test-sqlxtc-stop
+test-sqlxtc-stop: $(TARGET)
+	TMPDIR=$${TMPDIR:-/tmp} bash test/test_sqlxtc_stop.sh
+
 # Warm statements of several connections sharing one OS thread (fibers
 # on a server loop) take no global catalog lock.
 test: test-cat-lock-shared
