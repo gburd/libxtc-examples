@@ -38,6 +38,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 0
 fi
 
+# shellcheck disable=SC2317  # run by the EXIT trap
 cleanup() {
     find "$WORK" -mindepth 1 -delete 2>/dev/null
     rmdir "$WORK" 2>/dev/null || true
