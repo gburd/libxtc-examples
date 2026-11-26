@@ -275,6 +275,23 @@ void bm_set_cksum_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid),
     void *ctx);
 uint64_t bm_cksum_failures(bm_t *bm, bm_pid_t *bad_pid);
 
+/*
+ * Page write-back failures.  The first page write (or double-write
+ * slot write) that fails calls hook(ctx, pid) once, on the writing
+ * thread (the engine fail-stops its log there, as for a checksum
+ * failure), and bm_write_failed() is 1 from then on.  The page stays
+ * dirty and no dirty page is written back again (a write error may
+ * have lost data the kernel could not write, and a full disk does not
+ * drain by retrying), so dirty pages are never evicted and an
+ * allocation that finds no clean victim fails (bm_fix_pid and
+ * bm_alloc_pid return XTC_E_RESOURCE) instead of waiting forever.
+ * bm_checkpoint reports the pages it could not write (XTC_E_AGAIN), so
+ * a close does not trust the page file.
+ */
+void bm_set_write_fail_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid),
+    void *ctx);
+int  bm_write_failed(const bm_t *bm);
+
 /* Reclaim a page id.  The caller guarantees the page is no longer
  * reachable from any live page (its parent separator and any sibling
  * right-link have been rewired away) and holds no other reference to

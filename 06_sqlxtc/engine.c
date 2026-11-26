@@ -516,6 +516,27 @@ sx_cksum_cb(void *ctx, bm_pid_t pid)
 	wal_fail_stop((wal_t *)ctx);
 }
 
+/*
+ * A page write-back failed (a full disk, EIO): the page file can no
+ * longer take the pages that must leave the pool, so the engine
+ * fail-stops its log exactly as for a failed log write.  Every later
+ * write gets the I/O error, reads keep working, the close does not mark
+ * the store clean (the dirty pages were never written), and the next
+ * open replays the WAL, which holds every acknowledged commit.  Without
+ * it a pool full of dirty pages that could not be written made every
+ * commit wait for a frame forever (REVIEW-phaseb S2).  Logged once, with
+ * the page, since a client sees only the I/O error.
+ */
+static void
+sx_wfail_cb(void *ctx, bm_pid_t pid)
+{
+	fprintf(stderr, "sqlxtc: a page write-back failed (page %llu of file "
+	    "%u): the store is read-only until restart, which replays the "
+	    "log; check that the disk has space and is healthy\n",
+	    (unsigned long long)BM_PID_PAGE(pid), (unsigned)BM_PID_FILE(pid));
+	wal_fail_stop((wal_t *)ctx);
+}
+
 /* 1 if `walpath` exists and is a regular file: the one-file log of a
  * store from before the row log.  0 if it is absent or a directory. */
 static int
@@ -789,8 +810,10 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	/* Write-ahead enforcement: before the buffer manager writes a dirty
 	 * page it flushes the log through that page's LSN via this hook. */
 	bm_set_wal_flush(g_xbm, sx_wal_flush_cb, g_xwal);
-	/* A page that fails its checksum fail-stops the log (sx_cksum_cb). */
+	/* A page that fails its checksum fail-stops the log (sx_cksum_cb),
+	 * and so does a page write-back that fails (sx_wfail_cb). */
 	bm_set_cksum_hook(g_xbm, sx_cksum_cb, g_xwal);
+	bm_set_write_fail_hook(g_xbm, sx_wfail_cb, g_xwal);
 	/* Secondary indexes are DERIVED data not carried by the WAL body.  A
 	 * clean close that left them complete (the trust tag) lets the
 	 * trusted base keep them; otherwise every index is rebuilt from the

@@ -366,6 +366,14 @@ struct bm {
 	uint32_t        (*cksum)(uint32_t crc, const void *p, size_t n);
 	void            (*cksum_hook)(void *ctx, bm_pid_t pid);
 	void             *cksum_ctx;
+	/* Cold: page write-back failures (bm_set_write_fail_hook).  wfail
+	 * is set by the first failed write and never cleared: from then on
+	 * a dirty frame is not written back again, so it is never evicted,
+	 * and an allocation that finds no clean victim fails rather than
+	 * waits (get_free_frame). */
+	void            (*wfail_hook)(void *ctx, bm_pid_t pid);
+	void             *wfail_ctx;
+	int               wfail;
 	uint64_t s_cksum_bad;   /* loads refused by the checksum */
 	uint64_t cksum_bad_pid; /* the last page refused */
 
@@ -642,6 +650,40 @@ bm_set_cksum_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid), void *ctx)
 		return;
 	bm->cksum_ctx = ctx;
 	bm->cksum_hook = hook;
+}
+
+void
+bm_set_write_fail_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid),
+    void *ctx)
+{
+	if (bm == NULL)
+		return;
+	bm->wfail_ctx = ctx;
+	bm->wfail_hook = hook;
+}
+
+int
+bm_write_failed(const bm_t *bm)
+{
+	return bm != NULL && xtc_atomic_load_i32(&((bm_t *)bm)->wfail,
+	    xtc_mo_acquire);
+}
+
+/* A page write-back (or its double-write slot) failed: count it and,
+ * the first time, latch wfail and tell the owner.  The page stays dirty.  A write that fails once is not
+ * retried: after an fsync or write error the kernel may have dropped
+ * the dirty data it could not write, so a later success would not make
+ * the earlier writes durable (PostgreSQL's rule), and a full disk does
+ * not drain by retrying either. */
+static void
+wb_fail(bm_t *bm, bm_pid_t pid)
+{
+	int expect = 0;
+
+	xtc_atomic_fetch_add_u64(&bm->s_io_errors, 1, xtc_mo_relaxed);
+	if (xtc_atomic_cas_i32(&bm->wfail, &expect, 1, xtc_mo_acq_rel,
+	    xtc_mo_acquire) && bm->wfail_hook != NULL)
+		bm->wfail_hook(bm->wfail_ctx, pid);
 }
 
 uint64_t
@@ -928,6 +970,9 @@ flush_frame_claimed(bm_t *bm, bm_frame_t *f)
 		return 1;
 	/* Pin BEFORE claiming I/O: eviction and deferred page deletion use
 	 * this same ownership gate. io_busy alone cannot prevent reuse. */
+	/* A write failed before: no more write-backs (wb_fail). */
+	if (xtc_atomic_load_i32(&bm->wfail, xtc_mo_acquire))
+		return 0;
 	if (!try_pin(f))
 		return 0;
 	if (!xtc_atomic_cas_i32(&f->io_busy, &expect, 1, xtc_mo_seq_cst,
@@ -984,7 +1029,7 @@ flush_frame_claimed(bm_t *bm, bm_frame_t *f)
 	xtc_aligned_free(snap);
 	if (!clean) {
 		xtc_atomic_store_i32(&f->dirty, 1, xtc_mo_release);
-		xtc_atomic_fetch_add_u64(&bm->s_io_errors, 1, xtc_mo_relaxed);
+		wb_fail(bm, xtc_atomic_load_u64(&f->pid, xtc_mo_seq_cst));
 	}
 	else
 		xtc_atomic_fetch_add_u64(&bm->s_flushed, 1, xtc_mo_relaxed);
@@ -1791,6 +1836,14 @@ get_free_frame(bm_t *bm)
 	for (tries = 0; ; tries++) {
 		if ((f = free_pop(bm)) != NULL)
 			return f;
+		/* After a failed write-back no dirty page is written again, so
+		 * a pool full of dirty pages has no victim left: fail the
+		 * allocation (the caller's statement fails; the owner has
+		 * fail-stopped the store) instead of waiting for one.  A clean
+		 * victim, or a pin released, is still found below for a while. */
+		if (tries >= 64 && xtc_atomic_load_i32(&bm->wfail,
+		    xtc_mo_acquire))
+			return NULL;
 #ifdef BM_SAMPLED_EVICT
 		/* Sampled power-of-D eviction is the scan-resistant production
 		 * policy; it deliberately preserves the hot set (COOL-first,
@@ -3516,7 +3569,8 @@ tr_prepare(bm_t *bm, bm_frame_t *f, void *dst)
 {
 	int expect = 0;
 
-	if (!xtc_atomic_load_i32(&f->dirty, xtc_mo_acquire))
+	if (!xtc_atomic_load_i32(&f->dirty, xtc_mo_acquire) ||
+	    xtc_atomic_load_i32(&bm->wfail, xtc_mo_acquire))
 		return 0;
 	if (!try_pin(f))
 		return 0;
@@ -3551,7 +3605,7 @@ tr_prepare(bm_t *bm, bm_frame_t *f, void *dst)
 	if (dw_protect(bm, xtc_atomic_load_u64(&f->pid, xtc_mo_seq_cst), dst) !=
 	    0) {
 		xtc_atomic_store_i32(&f->dirty, 1, xtc_mo_release);
-		xtc_atomic_fetch_add_u64(&bm->s_io_errors, 1, xtc_mo_relaxed);
+		wb_fail(bm, xtc_atomic_load_u64(&f->pid, xtc_mo_seq_cst));
 		goto release;
 	}
 	return 1;
@@ -3562,12 +3616,15 @@ release:
 }
 
 /* Release a claimed frame after its (coalesced) write completed.  On
- * write failure the page is re-dirtied so a later pass retries it. */
+ * write failure the page is re-dirtied and the failure latched
+ * (wb_fail): no later pass writes it. */
 static void
 tr_release(bm_t *bm, bm_frame_t *f, int wrote_ok)
 {
-	if (!wrote_ok)
+	if (!wrote_ok) {
 		xtc_atomic_store_i32(&f->dirty, 1, xtc_mo_release);
+		wb_fail(bm, xtc_atomic_load_u64(&f->pid, xtc_mo_seq_cst));
+	}
 	xtc_atomic_store_i32(&f->io_busy, 0, xtc_mo_release);
 	unpin_frame(bm, f);
 }

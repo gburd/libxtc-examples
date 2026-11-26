@@ -10,7 +10,9 @@
  *	1. The double-write slot cannot be written (its fd is swapped for a
  *	   read-only one): flush_frame and bm_checkpoint must NOT write the
  *	   home page (it would be unprotected against a torn write), must
- *	   keep it dirty, and bm_checkpoint must report the failure.
+ *	   keep it dirty, and bm_checkpoint must report the failure.  The
+ *	   failure is latched (bm_write_failed): with the slot writable again
+ *	   the page is still not written back and the checkpoint still fails.
  *	2. Clean shutdown after a failed page flush must NOT mark the base
  *	   clean: the next open must replay the log, so every committed row
  *	   is still there even though the base never got it.
@@ -63,15 +65,22 @@ test_dw_slot_failure(void)
 	CHECK(bm_checkpoint(bm) != XTC_OK);   /* failure reported */
 	CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) != 1 ||
 	    got != 0x5a);                     /* home page NOT written */
+	CHECK(bm_write_failed(bm));           /* the failure is latched */
 	bm->dw_fd = saved;
 	close(ro);
-	CHECK(bm_checkpoint(bm) == XTC_OK);   /* retry succeeds */
-	CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) == 1 &&
-	    got == 0x5a);
+	/* No retry after a failed write (bm_set_write_fail_hook): the page
+	 * stays dirty, the checkpoint keeps failing, the home page is never
+	 * written, and an allocation that finds only dirty frames fails
+	 * instead of waiting. */
+	CHECK(bm_checkpoint(bm) != XTC_OK);
+	CHECK(xtc_atomic_load_i32(&f->dirty, xtc_mo_seq_cst) == 1);
+	CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) != 1 ||
+	    got != 0x5a);
 	bm_destroy(bm);
 	unlink(path); unlink(dwp);
 	printf("  dw: slot failure blocks the home write, keeps the page dirty,"
-	    " and fails the checkpoint (%s)\n", g_fail ? "FAIL" : "ok");
+	    " fails the checkpoint, and is not retried (%s)\n",
+	    g_fail ? "FAIL" : "ok");
 	return 0;
 }
 
