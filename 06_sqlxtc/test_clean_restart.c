@@ -118,6 +118,73 @@ old_format(const char *path)
 	printf("  old format: refused: %s", msg);
 }
 
+/* Open `path` with stderr captured into msg (cap bytes): the open's rc. */
+static int
+open_msg(const char *path, char *msg, size_t cap)
+{
+	char err[300];
+	int fd, saved, rc;
+	ssize_t n;
+
+	snprintf(err, sizeof err, "%s.err", path);
+	fflush(stderr);
+	saved = dup(2);
+	fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0) { dup2(fd, 2); close(fd); }
+	rc = sx_storage_open(path, 64);
+	fflush(stderr);
+	dup2(saved, 2);
+	close(saved);
+	memset(msg, 0, cap);
+	if ((fd = open(err, O_RDONLY)) >= 0) {
+		n = read(fd, msg, cap - 1);
+		(void)n;
+		close(fd);
+	}
+	unlink(err);
+	return rc;
+}
+
+/* A clean-closed store in runs, one run file moved away (REVIEW-phaseb
+ * S8): the open must refuse, twice, and say which file and why; with
+ * the file back every row is there. */
+static void
+run_missing(const char *path)
+{
+	char wal[300], from[700], to[700], sql[96], msg[1024];
+	sx_db *h = NULL;
+	int i;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)", NULL) ==
+	    SX_OK);
+	for (i = 0; i < 90; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, %d)", i, i);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		if (i % 30 == 29)
+			CK(sx_storage_checkpoint() == SX_OK);
+	}
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	snprintf(from, sizeof from, "%s/rl-2.run", wal);
+	snprintf(to, sizeof to, "%s.rl-2.keep", path);
+	CK(rename(from, to) == 0);
+	for (i = 0; i < 2; i++) {
+		CK(open_msg(path, msg, sizeof msg) != SX_OK);
+		CK(strstr(msg, "rl-2.run, named by the MANIFEST, cannot be "
+		    "opened") != NULL && strstr(msg, "No such file") != NULL);
+	}
+	printf("  run file missing: refused twice: %s", msg);
+	CK(rename(to, from) == 0);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == 90);
+	sx_storage_close();
+	t_store_rm(path);
+}
+
 /* Open `path` twice with its row log gone: both opens must refuse, and
  * neither may change the page file (size, mtime) or create the WAL
  * directory.  `what` names the case. */
@@ -368,6 +435,7 @@ main(void)
 	lost_tail(path, 0, 0, "clean close, newest segment lost");
 	lost_tail(path, 1, 1, "crash, the segment of the boundary lost");
 	old_format(path);
+	run_missing(path);
 	(void)sx_shutdown();
 
 	t_store_rm(path);

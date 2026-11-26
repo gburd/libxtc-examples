@@ -131,8 +131,9 @@ typedef struct run run_t;
  * CRC, and a page size equal to bm's), and load the table and chunk
  * directories (the resident part: about 40 bytes per table and 16 per
  * EF_CHUNK rows).  Any mismatch or damaged page is XTC_E_IO, and the
- * file is detached again; a bm without checksums at BTNODE_CKSUM_OFF
- * is XTC_E_INVAL.
+ * file is detached again; a file that does not open is XTC_E_SYS(errno)
+ * (bm_file_attach); a bm without checksums at BTNODE_CKSUM_OFF is
+ * XTC_E_INVAL.
  */
 int run_open(bm_t *bm, const char *path, const run_meta_t *meta,
     run_t **out);

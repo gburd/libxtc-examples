@@ -324,8 +324,9 @@ int  bm_prefetch_pid(bm_t *bm, bm_pid_t pid);
  * (STORAGE_DESIGN 3.4: run pages are written once by their writer,
  * sealed with bm_seal_page): bm_unfix(..., 1) or bm_predirty on such a
  * frame is refused and counted (bm_ro_dirty_refused), so it is never
- * double-written or written back.  XTC_E_INVAL for file 0, a file
- * already attached, or a path that does not open.  bm_file_detach drops every
+ * double-written or written back.  XTC_E_INVAL for file 0 or a file
+ * already attached; XTC_E_SYS(errno) for a path that does not open
+ * (XTC_E_IO when the open's errno is lost).  bm_file_detach drops every
  * resident frame of the file WITHOUT writing it and closes it.  NB: the
  * caller guarantees no fix of the file is in flight or will be issued
  * (the row log retires a run through RCU before it detaches it); a

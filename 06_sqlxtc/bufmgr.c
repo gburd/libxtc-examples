@@ -2187,6 +2187,7 @@ static int drop_resident(bm_t *bm, bm_pid_t pid);
 struct bm_xf_job {
 	const char *path;           /* open: the file; NULL: close fd */
 	int         fd;
+	int         err;            /* the open's errno */
 };
 
 static int
@@ -2197,6 +2198,7 @@ bm_xf_io(void *arg)
 	if (j->path == NULL)
 		return close(j->fd);
 	j->fd = open(j->path, O_RDONLY);
+	j->err = j->fd < 0 ? errno : 0;
 	return j->fd < 0 ? -1 : 0;
 }
 
@@ -2221,8 +2223,9 @@ bm_file_attach(bm_t *bm, uint16_t file, const char *path)
 		return XTC_E_INVAL;
 	j.path = path;
 	j.fd = -1;
-	if (bm_xf_run(&j) != 0)
-		return XTC_E_INVAL;          /* does not open */
+	j.err = 0;
+	if (bm_xf_run(&j) != 0)              /* does not open */
+		return j.err != 0 ? XTC_E_SYS(j.err) : XTC_E_IO;
 	(void)pthread_mutex_lock(&bm->xf_mu);
 	x = bm->xfd;
 	if (x == NULL) {

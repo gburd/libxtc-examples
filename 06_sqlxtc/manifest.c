@@ -535,11 +535,19 @@ mf_open(const char *dir, bm_t *bm, keydir_t *kd, manifest_t **out)
 		fprintf(stderr, "sqlxtc row log: %s/%s cannot be read: the "
 		    "store is not opened\n", dir, MF_NAME);
 	}
-	/* Every named run must open, or the store is not usable. */
+	/* Every named run must open, or the store is not usable.  The
+	 * refusal names the file and why: an operator restores it. */
 	for (i = 0; rc == XTC_OK && i < n; i++) {
 		run_path(dir, v[i].runid, p, sizeof p);
-		if ((rc = run_open(bm, p, &v[i], &r)) != XTC_OK)
+		if ((rc = run_open(bm, p, &v[i], &r)) != XTC_OK) {
+			fprintf(stderr, "sqlxtc row log: %s, named by the "
+			    "MANIFEST, cannot be opened (%s): the store is "
+			    "damaged and is not opened; restore the file from a "
+			    "backup\n", p, rc == XTC_E_IO ? "it is not the run "
+			    "the MANIFEST names, or its header or directory "
+			    "pages are damaged" : xtc_strerror(rc));
 			break;
+		}
 		if ((rc = mf_push(m, &v[i], r)) != XTC_OK)
 			run_close(r);
 	}

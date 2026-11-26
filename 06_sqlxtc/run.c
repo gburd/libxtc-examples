@@ -756,7 +756,7 @@ run_open(bm_t *bm, const char *path, const run_meta_t *meta, run_t **out)
 	r->runid = meta->runid;
 	if ((rc = bm_file_attach(bm, r->file, path)) != XTC_OK) {
 		xtc_free(r);
-		return rc;
+		return rc;              /* XTC_E_SYS(errno): it does not open */
 	}
 	/* The header: it must be the run the manifest names. */
 	if ((rc = rr_fix(r, 0, RUN_K_HDR, &f)) != XTC_OK)
