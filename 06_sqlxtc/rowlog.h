@@ -214,6 +214,9 @@ int  rl_manifest_failed(const rowlog_t *rl);
 /* mf_sweep of the attached manifest (none: a no-op). */
 void rl_sweep(rowlog_t *rl);
 uint64_t rl_nursery_rows(rowlog_t *rl);
+/* The id of the attached run whose pages are buffer-manager file `file`
+ * (RUN_FILE), or 0 if none is: it names a damaged run page's file. */
+uint64_t rl_run_of_file(rowlog_t *rl, uint16_t file);
 
 /* Versions held, and record bytes held (frame memory, approximately). */
 uint64_t rl_rows(const rowlog_t *rl);

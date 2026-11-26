@@ -1171,6 +1171,24 @@ rl_nursery_rows(rowlog_t *rl)
 	return kd_delta_rows(rl->kd);
 }
 
+uint64_t
+rl_run_of_file(rowlog_t *rl, uint16_t file)
+{
+	run_t *const *r;
+	uint64_t id = 0;
+	uint32_t n = 0, i;
+
+	if (rl == NULL || rl->mf == NULL || file == 0)
+		return 0;
+	xtc_rcu_read_lock();
+	r = kd_runs_get(rl->kd, &n);
+	for (i = 0; i < n && id == 0; i++)
+		if (RUN_FILE(run_id(r[i])) == file)
+			id = run_id(r[i]);
+	xtc_rcu_read_unlock();
+	return id;
+}
+
 static int g_flush_failat;   /* test hook: the flush row to fail, 1-based */
 
 int

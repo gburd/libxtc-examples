@@ -499,21 +499,28 @@ sx_wal_flush_cb(void *ctx, uint64_t lsn)
 }
 
 /*
- * Buffer-manager checksum hook: a page of the page file failed its
- * checksum on load.  Fail-stop the log, as a failed log write does.  The
- * reader gets an error, not the page.  A commit's log frame is durable
- * before it is applied, so a commit whose apply hit the bad page is in
- * the log but not in the base, and the base must never be trusted again:
- * with the log failed, every later commit is refused, no flush runs,
- * and sx_storage_close sets no clean flag.  The next open discards the
- * page file and rebuilds the indexes from the row log (its runs and the
- * nursery the log holds), which repairs the damage.
+ * Buffer-manager checksum hook: a page failed its checksum on load.
+ * Fail-stop the log, as a failed log write does.  The reader gets an
+ * error, not the page.  A commit's log frame is durable before it is
+ * applied, so a commit whose apply hit the bad page is in the log but
+ * not in the base, and the base must never be trusted again: with the
+ * log failed, every later commit is refused, no flush runs, and
+ * sx_storage_close sets no clean flag.  The next open discards the page
+ * file and rebuilds the indexes from the row log (its runs and the
+ * nursery the log holds), which repairs a page of the page file.  A
+ * page of a run file is the only copy of its rows: no restart repairs
+ * it, so it is also logged, with the file, for the operator.
  */
+static const char *sx_cksum_msg(char *buf, size_t cap);
+
 static void
 sx_cksum_cb(void *ctx, bm_pid_t pid)
 {
-	(void)pid;
+	char buf[1400];
+
 	wal_fail_stop((wal_t *)ctx);
+	if (BM_PID_FILE(pid) != 0 && sx_cksum_msg(buf, sizeof buf) != NULL)
+		fprintf(stderr, "sqlxtc: %s\n", buf);
 }
 
 /*
@@ -1966,18 +1973,32 @@ nat_select_run(struct sx_stmt *st)
  * the mask sees it. */
 #define SX_MSG_CANCELLED "statement cancelled: the connection was killed"
 
-/* The page file failed a checksum (sx_cksum_cb): the error a statement
- * gets, naming the page.  Every later write is refused (the log is
- * fail-stopped); a restart rebuilds the page file from the log. */
+/* A page failed its checksum (sx_cksum_cb): the error a statement gets,
+ * naming the page.  Every later write is refused (the log is
+ * fail-stopped).  A page of the page file is repaired by the restart,
+ * which discards the page file and rebuilds the indexes from the row
+ * log.  A page of a run file is not: the run holds the only copy of its
+ * rows, so the message names the file and says to restore it. */
 static const char *
 sx_cksum_msg(char *buf, size_t cap)
 {
 	bm_pid_t pid = 0;
+	uint64_t run;
 	if (g_xbm == NULL || bm_cksum_failures(g_xbm, &pid) == 0)
 		return NULL;
-	snprintf(buf, cap, "page checksum mismatch at pid %llu: the page file "
-	    "is damaged; the database is read-only until restart, which "
-	    "rebuilds it from the log", (unsigned long long)pid);
+	if (BM_PID_FILE(pid) == 0) {
+		snprintf(buf, cap, "page checksum mismatch at pid %llu: the page "
+		    "file is damaged; the database is read-only until restart, "
+		    "which rebuilds it from the log", (unsigned long long)pid);
+		return buf;
+	}
+	run = g_xbt != NULL ? rl_run_of_file(bt_user(g_xbt), BM_PID_FILE(pid))
+	    : 0;
+	snprintf(buf, cap, "page checksum mismatch at page %llu of %s/rl-%llu"
+	    ".run: the row log is damaged; the database is read-only until "
+	    "restart, and a restart does not repair it: restore that file "
+	    "from a backup", (unsigned long long)BM_PID_PAGE(pid), g_xwal_path,
+	    (unsigned long long)run);
 	return buf;
 }
 
@@ -2008,7 +2029,7 @@ static int
 nat_set_run_error(struct sx_stmt *st)
 {
 	struct sx_native_db *nd;
-	char buf[160];
+	char buf[1400];
 	const char *tab = NULL;
 	if (!sx_is_native_db(st->db)) return SX_ERROR;
 	if ((tab = sx_cksum_msg(buf, sizeof buf)) != NULL)
@@ -2351,7 +2372,7 @@ sx_step_body(sx_stmt *st)
 		case SXN_COMMIT: {
 			struct sx_native_db *nd = sx_is_native_db(st->db)
 			    ? (struct sx_native_db *)st->db : NULL;
-			char ckbuf[192];
+			char ckbuf[1400];
 			int rc;
 			if (nd) nd->spn = 0;
 			rc = xstore_commit(st->db);

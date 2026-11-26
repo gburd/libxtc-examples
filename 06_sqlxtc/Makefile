@@ -184,7 +184,7 @@ clean:
 	rm -f test_redo_page
 	rm -f test_inplace_redo
 	rm -f test_fuzzy_checkpoint
-	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
+	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_run_damage test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
 	rm -f test_steal
 	rm -f test_steal_page
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_wal_get_tail test_idx_trust test_crash_oracle
@@ -1556,6 +1556,14 @@ test_page_enospc: test_page_enospc.c engine.o db.o quack.o metrics.o xstore.o $(
 
 test-page-enospc: test_page_enospc
 	TMPDIR=$${TMPDIR:-/tmp} ./test_page_enospc
+
+# A damaged run page is refused with the run file named, every start.
+test: test-run-damage
+test_run_damage: test_run_damage.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ test_run_damage.c engine.o db.o quack.o metrics.o xstore.o $(RL_OBJ) xlog.o wal.o btree.o btnode.o bufmgr.o $(LIME_OBJ) $(VEXEC_OBJ) $(LDFLAGS)
+
+test-run-damage: test_run_damage
+	TMPDIR=$${TMPDIR:-/tmp} ./test_run_damage
 
 # The nursery flush: a failed directory fsync after the MANIFEST rename
 # fail-stops the log; an open STEAL transaction holds the WAL from its

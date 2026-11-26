@@ -12120,6 +12120,25 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 	return 0;
 }
 
+/* The open failed: if a run page was refused (its checksum, or its read
+ * failed), name the run file and the page, since no restart repairs a
+ * run (it holds the only copy of its rows).  Opening reads the catalog
+ * rows of every run, so a damaged one refuses the open here; other
+ * rows' pages are met by the statements that read them (sx_cksum_msg). */
+static void
+xs_rl_open_damage(bm_t *bm, rowlog_t *rl, const char *dir)
+{
+	bm_pid_t pid = 0;
+
+	if (bm_cksum_failures(bm, &pid) == 0 || BM_PID_FILE(pid) == 0)
+		return;
+	fprintf(stderr, "sqlxtc row log: page %llu of %s/rl-%llu.run fails its "
+	    "checksum or cannot be read: the row log is damaged and the store "
+	    "is not opened; restore that file from a backup\n",
+	    (unsigned long long)BM_PID_PAGE(pid), dir,
+	    (unsigned long long)rl_run_of_file(rl, BM_PID_FILE(pid)));
+}
+
 /*
  * Mark dropped every table whose table-catalog row is a tombstone the
  * catalog's high-water row covers, as GC would (xs_gc, xs_dropset).  GC
@@ -12217,6 +12236,7 @@ xstore_rowlog_open(bm_t *bm, const char *dir, int used, rowlog_t **out,
 	if (rc == XTC_OK)
 		rc = xs_rl_apply_drops(rl);
 	if (rc != XTC_OK) {
+		xs_rl_open_damage(bm, rl, dir);
 		rl_destroy(rl);
 		return rc;
 	}
