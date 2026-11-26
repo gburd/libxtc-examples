@@ -32,8 +32,11 @@
  *	    engine's store without writing the page file, and the store
  *	    still serves;
  *	  - a store from before the row log (a one-file log at <path>-wal,
- *	    sqlxtc 2.2 and earlier): refused with an error naming that
- *	    format, and nothing in the store changed.
+ *	    sqlxtc as shipped in v2026.11.23, 2.1.x, and earlier): refused
+ *	    with an error naming that format and the upgrade steps, and
+ *	    nothing in the store changed; that format's page file beside a
+ *	    row-log directory is named as such, not as missing segments;
+ *	  - a run file the MANIFEST names missing: refused, naming it.
  *	Plain asserts; off-loop (synchronous bufmgr I/O).
  */
 
@@ -71,8 +74,8 @@ count_rows(void)
 
 /* A store from before the row log: a page file and a one-file log at
  * <path>-wal.  The open must refuse it, say on stderr that it is the
- * one-file-log format of 2.2 and earlier, and leave both files as they
- * were. */
+ * one-file-log format of the releases that shipped it, point at the
+ * upgrade steps, and leave both files as they were. */
 static void
 old_format(const char *path)
 {
@@ -110,7 +113,8 @@ old_format(const char *path)
 		close(fd);
 	}
 	CK(strstr(msg, "one-file write-ahead log") != NULL &&
-	    strstr(msg, "2.2 and earlier") != NULL);
+	    strstr(msg, "v2026.11.23, 2.1.x, and earlier") != NULL &&
+	    strstr(msg, "Upgrading from an older store") != NULL);
 	CK(stat(path, &b) == 0 && b.st_size == a.st_size);
 	CK(stat(wal, &b) == 0 && S_ISREG(b.st_mode) && b.st_size == 6);
 	unlink(err);
@@ -182,6 +186,40 @@ run_missing(const char *path)
 	CK(sx_storage_open(path, 64) == SX_OK);
 	CK(count_rows() == 90);
 	sx_storage_close();
+	t_store_rm(path);
+}
+
+/* A clean-closed page file of the one-file-log format beside a row-log
+ * directory (REVIEW-phaseb N5): refused, named as an older build's page
+ * file, not blamed on missing WAL segments.  That format's clean close
+ * set superblock word 4 (its "tail recorded"; the reviewer's v2026.11.23
+ * store has it), which this format never writes; the test sets it on a
+ * row-log store before its clean close, the one difference the open can
+ * see. */
+static void
+old_page_file(const char *path)
+{
+	char msg[1024];
+	sx_db *h = NULL;
+	struct stat a, b;
+	int k;
+
+	t_store_rm(path);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY)", NULL) == SX_OK);
+	sx_close(h);
+	bt_set_ext(sx_storage_bt(), 4, 1);
+	CK(sx_storage_close() == SX_OK);
+	CK(stat(path, &a) == 0);
+	for (k = 0; k < 2; k++) {
+		CK(open_msg(path, msg, sizeof msg) != SX_OK);
+		CK(strstr(msg, "was written by an older sqlxtc") != NULL &&
+		    strstr(msg, "WAL segments are missing") == NULL);
+		CK(stat(path, &b) == 0 && b.st_size == a.st_size &&
+		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
+	}
+	printf("  older page file beside a row log: refused twice: %s", msg);
 	t_store_rm(path);
 }
 
@@ -436,6 +474,7 @@ main(void)
 	lost_tail(path, 1, 1, "crash, the segment of the boundary lost");
 	old_format(path);
 	run_missing(path);
+	old_page_file(path);
 	(void)sx_shutdown();
 
 	t_store_rm(path);

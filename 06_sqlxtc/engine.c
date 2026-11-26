@@ -597,7 +597,8 @@ static int g_storage_adaptive = 0;
  * trusted open refuses a log that ends anywhere else, since the only
  * way it can end sooner is a lost newest segment, and a later one means
  * frames the close never wrote.  Words 2-4 held the one-file log's tail
- * (1.60 - 2.2); a clean open clears them. */
+ * (1.60 - 2.2; word 4 was 1 after a clean close, which is how an older
+ * page file is told apart); a clean open clears them. */
 #define SX_SUP_TAIL      1
 #define SX_SUP_IDX_GARB  5   /* stale index entries left (xstore_index_close) */
 
@@ -698,17 +699,20 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	o.cksum = wal_crc32c;
 
 	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
-	/* A store from before the row log (2.2 and earlier) keeps its log in
-	 * ONE file at <path>-wal and its rows in the page file.  This build
-	 * reads neither (no migration, STORAGE_COMMON): refuse it by name,
-	 * before anything here writes. */
+	/* A store from before the row log (sqlxtc as shipped in v2026.11.23,
+	 * libxtc 2.1.x, and earlier) keeps its log in ONE file at <path>-wal
+	 * and its rows in the page file.  This build reads neither (no
+	 * migration, STORAGE_COMMON): refuse it by name, before anything here
+	 * writes. */
 	if (sx_storage_is_one_file_log(g_xwal_path)) {
 		fprintf(stderr, "sqlxtc: %s is a one-file write-ahead log, the "
-		    "store format of sqlxtc 2.2 and earlier (rows in the page "
-		    "file, no row log): this build reads only the row-log format "
-		    "(a <path>-wal directory with a MANIFEST) and does not "
-		    "convert; export the data with the older build and load it "
-		    "into a new store\n", g_xwal_path);
+		    "store format of sqlxtc as shipped in libxtc v2026.11.23, "
+		    "2.1.x, and earlier (rows in the page file, no row log): this "
+		    "build reads only the row-log format (a <path>-wal directory "
+		    "with a MANIFEST) and does not convert; export the data with "
+		    "the older server (SELECT every table) and load it into a new "
+		    "store (docs/examples/sqlxtc.md, \"Upgrading from an older "
+		    "store\")\n", g_xwal_path);
 		return SX_ERROR;
 	}
 
@@ -754,6 +758,19 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * crash can end it anywhere past the flush boundary, so this is the
 	 * only open that can see a lost newest segment that did not hold the
 	 * boundary (the replay finds one that did). */
+	/* A clean close by a build before the row log set word 4 (its
+	 * SX_SUP_TAIL_OK); this format never writes it (the open clears
+	 * every word).  So such a page file, copied beside a row-log
+	 * directory, is named for what it is rather than taken for a log
+	 * missing its segments. */
+	if (trusted && bt_get_ext(g_xbt, 4) == 1) {
+		fprintf(stderr, "sqlxtc: %s was written by an older sqlxtc (the "
+		    "one-file log format, libxtc v2026.11.23, 2.1.x, and "
+		    "earlier) and does not belong to the row log in %s: the "
+		    "store is not opened\n", dpath, g_xwal_path);
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
 	if (trusted && tail != bt_get_ext(g_xbt, SX_SUP_TAIL)) {
 		fprintf(stderr, "sqlxtc: %s: the log ends at %#llx but the clean "
 		    "close left it at %#llx: WAL segments are missing, the store "

@@ -327,9 +327,12 @@ store is refused again by the next open, with nothing changed.  A
 non-empty page file beside a log directory with no MANIFEST or no
 segment is refused (its rows were in the row log); only an absent or
 empty page file starts a new store.  A store from before the row log
-(sqlxtc 2.2 and earlier, whose <store>-wal is one file) is refused too:
-the open fails with an error naming that format, changes nothing, and
-does not convert it.
+(sqlxtc as shipped in libxtc v2026.11.23, 2.1.x, and earlier, whose
+<store>-wal is one file) is refused too: the open fails with an error
+naming that format, changes nothing, and does not convert it.  A page
+file of that format put beside a row-log directory is refused as one
+(its superblock's word 4 is set), not taken for a log missing its
+segments.
 
 What an operator does after a refusal.  The refusal names its cause
 and leaves every file as it was, so each step below can be tried and
@@ -345,7 +348,12 @@ holds.  A missing segment that holds the flush boundary (after a
 crash, or with the MANIFEST kept and the segments gone): only
 restoring the segment opens the store.  The runs alone cannot be
 opened by this build, so the choice is to restore it or to move the
-store aside and start a new one.
+store aside and start a new one.  A run file the MANIFEST names that
+does not open, or a run page that fails its checksum, is named in the
+refusal or the error (DIR/rl-N.run): the run holds the only copy of
+its rows, no restart repairs it, and the step is to restore that file
+from a backup, or there is no salvage (as for a lost boundary
+segment).
 
 A failed or short log write or fdatasync fail-stops the log: every
 commit in that batch gets XTC_E_IO (the client sees an I/O error), and
