@@ -75,5 +75,9 @@
 /* xstore.c: the index reap's reuse check ignores the row's current version
  * (in the row log), so the entry of a value the row went back to is reaped */
 #define XTC_DST_BUG_REUSECUR   118
+/* rowlog.c: GC's forget acts on the tombstone it saw before its run read
+ * (made with no stripe held), so a re-INSERT of the rowid in that window
+ * is forgotten with it */
+#define XTC_DST_BUG_FORGETRACE 144
 
 #endif /* SQLXTC_SX_DST_H */

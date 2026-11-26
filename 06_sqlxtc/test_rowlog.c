@@ -620,6 +620,121 @@ t_flush(uint64_t seed)
 }
 
 /*
+ * The window after a run read made with no lock (rl_run_read_hook).  A
+ * writer runs inside it once:
+ *   install  (1, 5) is in run A at ts 10 and in no delta.  An install
+ *            expecting ts 10 (the interim apply's install over the version
+ *            it copied) reads A's copy; in the window another writer
+ *            installs ts 20 and a flush moves it into run B, so no delta
+ *            holds the row when the install takes its stripe again.  The
+ *            keydir's generation moved: the install looks again and
+ *            refuses (20 is held), so ts 20 stays current.
+ *   forget   (1, 9) is a tombstone of the active delta at ts 40, with no
+ *            run copy.  In the window the rowid is inserted again (ts 50):
+ *            the forget must see that its tombstone is gone and keep the
+ *            new row (plant 144, FORGETRACE, deletes it).
+ *   moved    the same tombstone, and a flush in the window moves it into
+ *            a run: the forget keeps it.
+ *   get      a read that finds no delta holding the row returns a version
+ *            current when it began: ts 10 or the 20 installed meanwhile.
+ * The interleavings are forced (the hook), so a missing recheck fails
+ * every time.
+ */
+static rowlog_t *g_win_rl;
+static int g_win_armed;
+
+static void
+win_writer(void *ctx)
+{
+	int what = (int)(uintptr_t)ctx;
+
+	if (!g_win_armed)
+		return;
+	g_win_armed = 0;                     /* first: the install reads too */
+	if (what == 1)                       /* a newer (1, 5), then a flush */
+		CK(rl_install(g_win_rl, 1, 5, 20, 0, "new", 3, RL_NEWER) == 1);
+	if (what == 2)                       /* (1, 9) inserted again */
+		CK(rl_install(g_win_rl, 1, 9, 50, 0, "back", 4, RL_NEWER) == 1);
+	if (what != 2)
+		CK(rl_flush(g_win_rl, fl_boundary, NULL) == XTC_OK);
+}
+
+/* A row log over a fresh manifest with (1, 5) in run A at ts 10. */
+static rowlog_t *
+win_open(bm_t **bm, manifest_t **mf)
+{
+	rowlog_t *rl;
+
+	t_tmpl(g_mdir, sizeof g_mdir, "rlwin");
+	CK(mkdtemp(g_mdir) != NULL);
+	if ((*bm = fl_bm()) == NULL || (rl = fl_open(*bm, mf)) == NULL)
+		return NULL;
+	CK(rl_install(rl, 1, 5, 10, 0, "old", 3, RL_NEWER) == 1);
+	CK(rl_flush(rl, fl_boundary, NULL) == XTC_OK);
+	g_win_rl = rl;
+	return rl;
+}
+
+static void
+win_close(rowlog_t *rl, bm_t *bm)
+{
+	rl_run_read_hook(NULL, NULL);
+	CK(!g_win_armed);                    /* the window was reached */
+	CK(!rl_broken(rl));
+	rl_destroy(rl);
+	bm_destroy(bm);
+}
+
+static void
+t_run_window(void)
+{
+	manifest_t *mf = NULL;
+	uint8_t buf[8];
+	rl_ver_t v;
+	rowlog_t *rl;
+	bm_t *bm;
+
+	if ((rl = win_open(&bm, &mf)) == NULL)
+		return;
+	rl_run_read_hook(win_writer, (void *)(uintptr_t)1);
+	g_win_armed = 1;
+	CK(rl_install(rl, 1, 5, 30, 0, "late", 4, 10) == 0);
+	CK(rl_get(rl, 1, 5, &v, NULL, 0) == 1 && v.ts == 20);
+	win_close(rl, bm);
+
+	if ((rl = win_open(&bm, &mf)) == NULL)
+		return;
+	CK(rl_install(rl, 1, 9, 40, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	rl_run_read_hook(win_writer, (void *)(uintptr_t)2);
+	g_win_armed = 1;
+	CK(rl_forget(rl, 1, 9, 40) == 0);
+	CK(rl_get(rl, 1, 9, &v, buf, sizeof buf) == 1 && v.ts == 50 &&
+	    v.flags == 0 && memcmp(buf, "back", 4) == 0);
+	win_close(rl, bm);
+
+	if ((rl = win_open(&bm, &mf)) == NULL)
+		return;
+	CK(rl_install(rl, 1, 9, 40, RL_F_DELETED, NULL, 0, RL_NEWER) == 1);
+	rl_run_read_hook(win_writer, (void *)(uintptr_t)3);
+	g_win_armed = 1;
+	CK(rl_forget(rl, 1, 9, 40) == 0);
+	CK(rl_get(rl, 1, 9, &v, NULL, 0) == 1 && v.ts == 40 &&
+	    v.flags == RL_F_DELETED);
+	win_close(rl, bm);
+
+	if ((rl = win_open(&bm, &mf)) == NULL)
+		return;
+	rl_run_read_hook(win_writer, (void *)(uintptr_t)1);
+	g_win_armed = 1;
+	CK(rl_get(rl, 1, 5, &v, buf, sizeof buf) == 1 &&
+	    (v.ts == 10 || v.ts == 20));
+	CK(rl_get(rl, 1, 5, &v, NULL, 0) == 1 && v.ts == 20);
+	win_close(rl, bm);
+	printf("  window: an install and a forget see what changed after their "
+	    "unlocked run read\n");
+}
+
+/*
  * The scan iterator against the per-row lookup, with writers and a
  * flusher running: two threads install ever newer versions (one in five
  * a tombstone) of the rows of table 1 over a manifest, a third flushes
@@ -758,6 +873,7 @@ main(int argc, char **argv)
 	t_flush(seed + 2);
 	t_threads();
 	t_iter_threads();
+	t_run_window();
 	if (g_fail) {
 		fprintf(stderr, "FAIL: test_rowlog (seed %#llx)\n",
 		    (unsigned long long)seed);

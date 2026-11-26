@@ -376,7 +376,11 @@ flush, replayed from the WAL at open, 6.3); flushed rows are in its
 runs, read through the buffer pool.  A scan is one merge over the
 deltas and the runs (rl_iter_next): a cursor per source, positioned
 once and advanced in rowid order, each run read a page at a time; only
-a row a delta holds takes its stripe lock.
+a row a delta holds takes its stripe lock.  No stripe lock is held
+across a run-page read, which may wait for the disk: a point read takes
+a run's copy with no lock, and an install or GC's forget reads it with
+the stripe released, then takes the stripe again and revalidates
+(rowlog.h, "Locking").
 
 The tree holds only superseded versions, each under a key (table,
 rowid, commit stamp): the MVCC interim of phase (b).  A commit that

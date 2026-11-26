@@ -17,13 +17,20 @@
  *	installs of one RID may arrive in either order (two blind
  *	autocommit writes in flight at once) and the store keeps the newer.
  *
- *	Locking: installs and reads of one RID serialize on its stripe, an
- *	xtc_amutex (a holder may park in the keydir's delta lock), held
- *	with cancellation masked.  So a reader copies a frame that no one
- *	can free under it, and a frame number reused for another RID is
- *	never read: every read takes the frame through the RID's own
- *	lookup under the RID's lock.  A run is never changed, so the scan
- *	iterator (rl_iter_next) reads a run's row with no stripe lock; a
+ *	Locking: installs of one RID, and reads of a delta's frame,
+ *	serialize on the RID's stripe, an xtc_amutex (a holder may park in
+ *	the keydir's delta lock), held with cancellation masked.  So a
+ *	reader copies a frame that no one can free under it, and a frame
+ *	number reused for another RID is never read: every read takes the
+ *	frame through the RID's own lookup under the RID's lock.  No stripe
+ *	is held across a run read, which may wait for a page from disk: a
+ *	run is never changed, so its copy is read with no lock.  A read
+ *	(rl_get) needs nothing more: the copy was current when it found no
+ *	delta holding the RID.  An install and GC's forget act on what they
+ *	read, so they take the stripe again and revalidate (the install: no
+ *	delta holds the RID and the keydir's generation did not move; the
+ *	forget: its tombstone is still there), and look again on a change.
+ *	The scan iterator (rl_iter_next) reads a run's row the same way; a
  *	row a delta holds it reads through rl_get.
  *
  *	A RID no delta holds is looked up in the runs of the attached
@@ -185,6 +192,10 @@ int  rl_flush_fail_at(int n);
 /* Test hook: the n-th rl_install from now fails as out of memory (the
  * store goes broken, as a real one does); 0 disarms.  Returns the old n. */
 int  rl_install_fail_at(int n);
+/* Test hook: fn(ctx) runs right after every run read made with no lock
+ * (rl_get, rl_install, rl_forget), before what follows it; NULL
+ * disarms. */
+void rl_run_read_hook(void (*fn)(void *ctx), void *ctx);
 /* The installed manifest's flush boundary (0 when not attached), and the
  * rows in the nursery. */
 uint64_t rl_boundary(const rowlog_t *rl);

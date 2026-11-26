@@ -269,9 +269,14 @@ rl_dropped(rowlog_t *rl, uint32_t tid)
 }
 
 /*
- * The RID's current version from a run (no delta holds it): 1 with *v
- * and its record, 0 if no run does, or XTC_E_IO.  The caller holds the
- * RID's stripe.  `held` alone (v, buf NULL) asks only for the ts.
+ * The RID's newest version in the runs: 1 with *v and its record, 0 if
+ * no run holds it, or XTC_E_IO.  v and buf NULL ask only whether a run
+ * holds it.  The caller holds NO stripe: the read may wait for a run
+ * page from disk, and a stripe held across that wait made every reader
+ * and writer of the stripe's rows wait for it (REVIEW-phaseb B1, B2).
+ * The caller decides what the copy is worth (rl_get, rl_install's
+ * rl_run_check, rl_forget's recheck of its tombstone).  Masked: a kill
+ * inside the RCU read-side would leave the read-side held for good.
  */
 static int
 rl_run_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
@@ -284,6 +289,7 @@ rl_run_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 
 	if (rl->mf == NULL)
 		return 0;
+	(void)xtc_mask_enter();
 	xtc_rcu_read_lock();
 	rc = kd_lookup(rl->kd, tid, rid, &loc);
 	if (rc == XTC_OK && loc.kind == KD_RUN)
@@ -292,15 +298,65 @@ rl_run_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 	else if (rc == XTC_OK)
 		rc = XTC_E_NOTFOUND;
 	xtc_rcu_read_unlock();
+	(void)xtc_mask_leave();
 	if (rc == XTC_E_NOTFOUND)
 		return 0;
 	if (rc != XTC_OK)
 		return XTC_E_IO;
+	if (v == NULL)
+		return 1;
 	v->rid = rid;
 	v->ts = row.commit_ts;
 	v->flags = row.flags & RUN_F_DELETED ? RL_F_DELETED : 0;
 	v->len = row.len;
 	return 1;
+}
+
+static void (*g_run_hook)(void *ctx);   /* test hook: rl_run_read_hook */
+static void *g_run_hook_ctx;
+
+void
+rl_run_read_hook(void (*fn)(void *ctx), void *ctx)
+{
+	xtc_atomic_store_ptr(&g_run_hook_ctx, ctx, xtc_mo_relaxed);
+	xtc_atomic_store_ptr(&g_run_hook, fn, xtc_mo_release);
+}
+
+/*
+ * The window right after a run read made with no stripe held
+ * (rl_run_get), before the caller acts on it.  Under the simulator with
+ * buggify on, park 1 to 5 ms (virtual) on the site's seeded coin, so
+ * installs and flushes of the RID run inside it (DST pessimal point
+ * "rowlog.run.unlocked").  Then the test hook, if one is set.  Two
+ * relaxed loads in production.
+ */
+static void
+rl_run_window(void)
+{
+	void (*fn)(void *);
+
+	if (XTC_SIM_BUGGIFY("rowlog.run.unlocked") &&
+	    xtc_sim_buggify_fault(300) && !xtc_pid_is_none(xtc_self()))
+		(void)xtc_proc_sleep((int64_t)(1000 +
+		    (int64_t)xtc_sim_rand(4000)) * 1000);
+	if ((fn = xtc_atomic_load_ptr(&g_run_hook, xtc_mo_acquire)) != NULL)
+		fn(xtc_atomic_load_ptr(&g_run_hook_ctx, xtc_mo_relaxed));
+}
+
+/*
+ * rl_install's revalidation, under the RID's stripe: 1 if the run copy
+ * read since the keydir's generation was gen is still the RID's current
+ * version, else 0 and the install looks again.  A newer version reaches
+ * a RID that no delta holds only through a delta install, which the
+ * first test sees, or through a flush that moves one from the frozen
+ * delta into a new run, which moves the generation (the freeze, the run
+ * set's install and the frozen delta's drop each do).  The stripe then
+ * keeps the version current until the install is done.
+ */
+static int
+rl_run_check(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t gen)
+{
+	return rl_cur(rl, tid, rid) == 0 && kd_view_gen(rl->kd) == gen;
 }
 
 static int g_install_failat;  /* test hook: the install to fail, 1-based */
@@ -327,7 +383,7 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 	rl_frame_t *f, *old;
 	rl_ver_t rv;
 	uint32_t n, cur, rep = 0;
-	uint64_t held = 0;
+	uint64_t held = 0, gen;
 	int rc;
 
 	if (ts == 0)
@@ -342,18 +398,35 @@ rl_install(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts,
 	if (len > 0)
 		memcpy(f->rec, rec, len);
 	rl_lock(m);
-	/* The version held: either delta's frame, else a run's copy. */
-	cur = rl_cur(rl, tid, rid);
-	old = cur != 0 ? rl_frame(rl, cur) : NULL;
-	if (old != NULL) {
-		held = old->ts;
-	} else if ((rc = rl_run_get(rl, tid, rid, &rv, NULL, 0)) < 0) {
+	/* The version held: either delta's frame, else a run's copy, read
+	 * with the stripe released and revalidated (rl_run_check). */
+	for (;;) {
+		gen = kd_view_gen(rl->kd);
+		if ((cur = rl_cur(rl, tid, rid)) != 0) {
+			/* Under the stripe a delta's number names this RID's
+			 * frame: only a holder of the stripe frees it. */
+			if ((old = rl_frame(rl, cur)) == NULL) {
+				rl_unlock(m);
+				xtc_free(f);
+				rl_set_broken(rl);
+				return XTC_E_IO;
+			}
+			held = old->ts;
+			break;
+		}
 		rl_unlock(m);
-		xtc_free(f);
-		rl_set_broken(rl);
-		return rc;
-	} else if (rc == 1) {
-		held = rv.ts;
+		rc = rl_run_get(rl, tid, rid, &rv, NULL, 0);
+		rl_run_window();
+		if (rc < 0) {
+			xtc_free(f);
+			rl_set_broken(rl);
+			return rc;
+		}
+		rl_lock(m);
+		if (rl_run_check(rl, tid, rid, gen)) {
+			held = rc == 1 ? rv.ts : 0;
+			break;
+		}
 	}
 	if (expect == RL_NEWER ? held >= ts : held != expect) {
 		rl_unlock(m);
@@ -459,31 +532,61 @@ rl_succ(rowlog_t *rl, uint32_t tid, int64_t from, int64_t *rid)
 	return rl_dsucc(rl, 0, tid, from, rid);
 }
 
+/* Under the RID's stripe: the active delta's frame number for the RID
+ * if it is the tombstone at ts and the frozen delta does not hold the
+ * RID, else 0. */
+static uint32_t
+rl_forgettable(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts)
+{
+	rl_frame_t *f;
+	uint32_t n;
+	int frz;
+
+	if ((n = rl_cur2(rl, tid, rid, 0)) == 0 ||
+	    (f = rl_frame(rl, n)) == NULL || f->ts != ts ||
+	    !(f->flags & RL_F_DELETED))
+		return 0;
+	xtc_rcu_read_lock();
+	frz = kd_delta_get_frozen(rl->kd, tid, rid, NULL);
+	xtc_rcu_read_unlock();
+	return frz ? 0 : n;
+}
+
 int
 rl_forget(rowlog_t *rl, uint32_t tid, int64_t rid, uint64_t ts)
 {
 	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
-	rl_frame_t *f;
-	rl_ver_t rv;
 	uint32_t n;
-	int hit = 0;
+	int inrun, hit = 0;
 
-	rl_lock(m);
 	/* Only a tombstone in the active delta alone: one hiding an older
 	 * copy in the frozen delta or a run must stay, or that copy would
-	 * come back. */
-	if ((n = rl_cur2(rl, tid, rid, 0)) != 0 &&
-	    (f = rl_frame(rl, n)) != NULL && f->ts == ts &&
-	    (f->flags & RL_F_DELETED)) {
-		xtc_rcu_read_lock();
-		hit = !kd_delta_get_frozen(rl->kd, tid, rid, NULL);
-		xtc_rcu_read_unlock();
-		if (hit && rl_run_get(rl, tid, rid, &rv, NULL, 0) != 0)
-			hit = 0;
-		if (hit && kd_delta_del(rl->kd, tid, rid, &n))
+	 * come back.  Whether a run holds the RID is read with the stripe
+	 * released (it may wait for a run page), then the tombstone is
+	 * checked again.  That is enough: a run gains a copy of the RID only
+	 * from a flush of a frozen delta holding it, and either the frozen
+	 * delta held it already (the first check refuses) or the freeze
+	 * moved this tombstone out of the active delta (the second does). */
+	rl_lock(m);
+	for (;;) {
+		if ((n = rl_forgettable(rl, tid, rid, ts)) == 0)
+			break;
+		rl_unlock(m);
+		inrun = rl_run_get(rl, tid, rid, NULL, NULL, 0);
+		rl_run_window();
+		rl_lock(m);
+		if (inrun != 0)
+			break;             /* a run copy (or a read error): keep it */
+		/* planted 144 acts on the tombstone it saw before the read: a
+		 * re-INSERT of the rowid in the window is forgotten with it */
+		if (!XTC_DST_BUG(XTC_DST_BUG_FORGETRACE) &&
+		    rl_forgettable(rl, tid, rid, ts) != n)
+			continue;          /* it changed meanwhile: look again */
+		if (kd_delta_del(rl->kd, tid, rid, &n)) {
 			rl_num_put(rl, n);
-		else
-			hit = 0;
+			hit = 1;
+		}
+		break;
 	}
 	rl_unlock(m);
 	return hit;
@@ -592,24 +695,44 @@ rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
 	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
 	rl_frame_t *f;
 	uint32_t n;
-	int hit = 0;
+	int hit;
 
 	if (rl_broken(rl))
 		return XTC_E_IO;
 	if (rl_dropped(rl, tid))
 		return 0;
-	rl_lock(m);
-	if ((n = rl_cur(rl, tid, rid)) != 0 && (f = rl_frame(rl, n)) != NULL &&
-	    f->tid == tid && f->rid == rid) {
-		rl_copy(f, v, buf, cap);
-		hit = 1;
-	} else {
-		hit = rl_run_get(rl, tid, rid, v, buf, cap);
+	for (;;) {
+		/* No delta holds the RID: read the run copy with no lock (it
+		 * may wait for a run page from disk).  No recheck is needed:
+		 * the copy found was current when this test passed, because a
+		 * newer version is in a delta or in a newer run, and until
+		 * phase (d)'s merge the run set only gains runs, so the lookup
+		 * after the test sees every run that held one then.  The read
+		 * is linearized at the test. */
+		if (rl_cur(rl, tid, rid) == 0) {
+			hit = rl_run_get(rl, tid, rid, v, buf, cap);
+			rl_run_window();
+			if (hit < 0)
+				rl_set_broken(rl);
+			return hit;
+		}
+		/* A delta's frame is copied under the stripe: only a holder of
+		 * the stripe frees it, so the number names this RID's frame.
+		 * None now (a flush moved it into a run): look again. */
+		rl_lock(m);
+		if ((n = rl_cur(rl, tid, rid)) != 0) {
+			f = rl_frame(rl, n);
+			if (f == NULL || f->tid != tid || f->rid != rid) {
+				rl_unlock(m);
+				rl_set_broken(rl);
+				return XTC_E_IO;
+			}
+			rl_copy(f, v, buf, cap);
+			rl_unlock(m);
+			return 1;
+		}
+		rl_unlock(m);
 	}
-	rl_unlock(m);
-	if (hit < 0)
-		rl_set_broken(rl);
-	return hit;
 }
 
 int
