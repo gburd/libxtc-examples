@@ -183,6 +183,26 @@ one_round(int d, uint32_t n, double *bits, uint32_t *nfull)
 			    rid[0] + 2 > 0 ? rid[n - 1] - rid[0] + 2 : 1));
 		CK(ef_chunk_find(buf, x, NULL, NULL) == in_set(rid, n, x));
 	}
+	/* The lower bound (ef_chunk_lower) at every rowid, one either side,
+	 * and random probes, against a linear search. */
+	for (i = 0; i < n + 64; i++) {
+		int64_t x, got = 0;
+		uint32_t want = 0, at = 0;
+		int hit;
+		if (i < n)
+			x = rid[i] + (int64_t)(rnd() % 3) - 1;
+		else
+			x = (int64_t)rnd();
+		if (i < n && ((x < rid[i] && rid[i] == INT64_MIN) ||
+		    (x > rid[i] && rid[i] == INT64_MAX)))
+			x = rid[i];          /* the +-1 wrapped */
+		while (want < n && rid[want] < x)
+			want++;
+		hit = ef_chunk_lower(buf, x, &at, &got);
+		CK(hit == (want < n));
+		if (hit && want < n)
+			CK(at == want && got == rid[want]);
+	}
 	/* Vigna's bound per rowid, plus the header; u is the span. */
 	b = 8.0 * (double)(len - 2u * np) / n;
 	u = (double)((uint64_t)rid[n - 1] - (uint64_t)rid[0]) + 1.0;

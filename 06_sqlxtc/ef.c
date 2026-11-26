@@ -348,6 +348,60 @@ ef_chunk_find(const uint8_t *buf, int64_t rid, uint32_t *rank,
 	return 0;
 }
 
+int
+ef_chunk_lower(const uint8_t *buf, int64_t rid, uint32_t *rank,
+    int64_t *found)
+{
+	struct ef_view v;
+	uint64_t u = ef_u(rid), d, h, x, lowv, hi;
+	uint32_t w, z, p, i;
+
+	ef_view(buf, &v);
+	/* Below the chunk's first rowid: the first element. */
+	if (u <= v.base) {
+		*rank = 0;
+		*found = ef_s(v.base + ef_low(&v, 0));
+		return 1;
+	}
+	d = u - v.base;
+	h = d >> v.l;
+	lowv = v.l == 0 ? 0 : d & ((1ull << v.l) - 1u);
+	if (h > 64ull * v.uw)
+		return 0;
+	/* Skip h zeros, as ef_chunk_find does: element i with high_i >= h
+	 * starts right after the h-th zero. */
+	p = 0;
+	if (h > 0) {
+		for (w = 0, z = 0; w < v.uw; w++) {
+			x = ~ld64(v.up + 8u * w);
+			if (z + (uint32_t)__builtin_popcountll(x) >= h)
+				break;
+			z += (uint32_t)__builtin_popcountll(x);
+		}
+		if (w == v.uw)
+			return 0;
+		while (++z < h)
+			x &= x - 1u;
+		p = w * 64u + (uint32_t)__builtin_ctzll(x) + 1u;
+	}
+	/* From p on, the elements in rank order: the high part rises by one
+	 * at each zero.  The first whose (high, low) is >= (h, lowv). */
+	for (i = p - (uint32_t)h, hi = h; p < 64u * v.uw && i < v.n; p++) {
+		if (!((ld64(v.up + 8u * (p / 64u)) >> (p % 64u)) & 1u)) {
+			hi++;                /* a zero: the next high part */
+			continue;
+		}
+		x = ef_low(&v, i);
+		if (hi > h || x >= lowv) {
+			*rank = i;
+			*found = ef_s(v.base + ((hi << v.l) | x));
+			return 1;
+		}
+		i++;
+	}
+	return 0;
+}
+
 void
 ef_chunk_decode(const uint8_t *buf, int64_t *out)
 {
