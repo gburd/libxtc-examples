@@ -3381,6 +3381,34 @@ static int xs_point_get(bt_t *bt, uint32_t tid, int64_t rid, uint64_t snap,
     uint8_t *buf, int cap, int *err);
 
 /*
+ * The version of row v visible at the cursor's snapshot, into c->stage
+ * (flag byte first): 1 with *n record bytes, 0 if it is a tombstone or
+ * no version is visible, or -1 when the tree's older version could not
+ * be read (c->err set; every caller reports it, xs_scan_end).
+ */
+static int
+xs_cur_visible(xstore_cursor_t *c, const rl_ver_t *v, int *n)
+{
+	uint8_t *vb = c->stage;
+
+	c->visited++;
+	if (v->ts <= c->snap) {
+		vb[0] = (uint8_t)(v->flags & RL_F_DELETED ? XS_F_DELETED : 0);
+		*n = v->len > XS_VMAX ? XS_VMAX : (int)v->len;
+		return !(vb[0] & XS_F_DELETED);
+	}
+	/* Newer than the snapshot: the tree's older version. */
+	*n = xs_point_get(c->bt, c->tableid, /* RDERR_OK: c->err */
+	    v->rid, c->snap, vb, (int)sizeof c->stage, &c->err);
+	if (c->err != 0)
+		return -1;
+	if (*n == 0)
+		return 0;                  /* none visible at snap */
+	*n = *n < 0 ? 0 : *n;
+	return !(vb[0] & XS_F_DELETED);
+}
+
+/*
  * One step of the scan's visibility walk: 1 with the next visible row
  * past the last one resolved -- its rowid and stored value (flag byte
  * first, in c->stage) -- or 0 at the end (c->eof set).  The
@@ -3418,15 +3446,38 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 	}
 	from = c->have_last ? c->last_rowid + 1 :
 	    c->has_lo ? c->lo : INT64_MIN;
+	c->eof = 1;                      /* until a row is found */
+	/* A scan of one rowid (every UPDATE or DELETE by key) is one get,
+	 * with no positioning at all. */
+	if (!c->have_last && c->has_lo && c->has_hi && c->lo == c->hi) {
+		rc = rl_get(rl, c->tableid, c->lo, &v, vb + 1, XS_VMAX);
+		/* The hook counts every read, the one that finds nothing too
+		 * (a read error there would be taken for an absent row). */
+		if (rc >= 0 && xs_scan_fault())
+			rc = XTC_E_IO;
+		if (rc < 0)
+			c->err = rc;
+		c->have_last = 1;            /* the range ends at this row */
+		c->last_rowid = c->lo;
+		if (rc != 1 || xs_cur_visible(c, &v, &n) != 1)
+			return 0;
+		goto found;
+	}
 	/* The iterator, when the snapshot allows it (xs_scan_new), else a
-	 * fresh lookup per row.  The first row is a fresh lookup either way:
-	 * positioning the iterator costs a cursor, a seek and a page copy
-	 * per run, which a one-row scan (every UPDATE or DELETE by key, and
-	 * every point read) would pay for one row.  No memory for it: the
-	 * fresh lookups. */
-	if (c->iter_ok && c->iter == NULL && c->have_last &&
-	    rl_iter_open(rl, c->tableid, &c->iter) != XTC_OK)
-		c->iter_ok = 0;
+	 * fresh lookup per row.  A range with an upper bound takes the
+	 * iterator from its first row, bounded by it (rl_iter_bound): runs
+	 * that hold no row of the range are skipped and no cursor reads past
+	 * it, so the first row costs one positioning per run that can hold
+	 * the range, and the rows after it come from the cursors.  A scan
+	 * with no upper bound takes its first row by a fresh lookup, since
+	 * it may be a LIMIT 1 read.  No memory for the iterator: the fresh
+	 * lookups. */
+	if (c->iter_ok && c->iter == NULL && (c->have_last || c->has_hi)) {
+		if (rl_iter_open(rl, c->tableid, &c->iter) != XTC_OK)
+			c->iter_ok = 0;
+		else if (c->has_hi)
+			rl_iter_bound(c->iter, c->hi);
+	}
 	for (;;) {
 		rc = c->iter != NULL ?
 		    rl_iter_next(c->iter, from, &v, vb + 1, XS_VMAX) :
@@ -3437,45 +3488,26 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 			rc = XTC_E_IO;
 		if (rc < 0)
 			c->err = rc;
-		if (rc <= 0 || (c->has_hi && v.rid > c->hi)) {
-			c->eof = 1;
+		if (rc <= 0 || (c->has_hi && v.rid > c->hi))
 			return 0;
-		}
-		c->visited++;
 		c->last_rowid = v.rid;
 		c->have_last = 1;
-		if (v.ts <= c->snap) {
-			vb[0] = (uint8_t)(v.flags & RL_F_DELETED ? XS_F_DELETED : 0);
-			n = v.len > XS_VMAX ? XS_VMAX : (int)v.len;
-		} else {
-			/* Newer than the snapshot: the tree's older version.
-			 * An error ends the walk with c->err set, which every
-			 * caller reports (xs_scan_end). */
-			n = xs_point_get(c->bt, c->tableid, /* RDERR_OK: c->err */
-			    v.rid, c->snap, vb, (int)sizeof c->stage, &c->err);
-			if (c->err != 0) {
-				c->eof = 1;
-				return 0;
-			}
-			if (n == 0)
-				vb[0] = XS_F_DELETED;  /* none visible at snap */
-			else
-				n = n < 0 ? 0 : n;
-		}
-		if (vb[0] & XS_F_DELETED) {
-			if (v.rid == INT64_MAX) {
-				c->eof = 1;
-				return 0;
-			}
-			from = v.rid + 1;
-			continue;              /* deleted (or absent) at the snapshot */
-		}
-		*rid_out = v.rid;
-		*val = vb;
-		*vlen = (uint16_t)(1 + n);
-		c->eof = 0;
-		return 1;
+		rc = xs_cur_visible(c, &v, &n);
+		if (rc < 0)
+			return 0;
+		if (rc == 1)
+			break;
+		/* Deleted (or absent) at the snapshot: the next row. */
+		if (v.rid == INT64_MAX)
+			return 0;
+		from = v.rid + 1;
 	}
+found:
+	*rid_out = v.rid;
+	*val = vb;
+	*vlen = (uint16_t)(1 + n);
+	c->eof = 0;
+	return 1;
 }
 
 /* Advance a scan to the next visible row (into c->rowid / c->val). */

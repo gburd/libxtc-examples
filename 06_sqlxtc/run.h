@@ -148,6 +148,9 @@ uint64_t run_rows(const run_t *r);
  * that table and rowid is within their range.  No I/O.
  */
 int run_may_hold(const run_t *r, uint32_t tableid, int64_t rowid);
+/* 1 if the run's table directory admits a row of the table in [lo, hi].
+ * No I/O. */
+int run_may_span(const run_t *r, uint32_t tableid, int64_t lo, int64_t hi);
 
 /*
  * Look up a RID: XTC_OK with the row's rank in the run and its data
@@ -214,6 +217,8 @@ void run_cur_free(run_cur_t *c);
 int  run_cur_seek(run_cur_t *c, run_t *r, uint32_t tableid, int64_t from);
 /* 1 with *rowid while the cursor is at a row, 0 at its end. */
 int  run_cur_head(const run_cur_t *c, int64_t *rowid);
+/* Put the cursor at its end without reading (a bounded walk stops). */
+void run_cur_clear(run_cur_t *c);
 /* The row at the cursor, as run_read fills it.  XTC_OK or XTC_E_IO. */
 int  run_cur_read(run_cur_t *c, run_row_t *out, uint8_t *buf, size_t cap);
 /* Move to the next row: XTC_OK, XTC_E_NOTFOUND at the table's end,

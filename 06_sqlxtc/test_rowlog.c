@@ -119,6 +119,37 @@ check_iter(rowlog_t *rl, int t)
 			CK(v.rid == w.rid && v.ts == w.ts && v.flags == w.flags);
 	}
 	rl_iter_close(it);
+	/* Bounded walks (rl_iter_bound): from every slot's rowid to the
+	 * rowid of a slot at or after it, exactly the held RIDs in between,
+	 * and nothing past the bound. */
+	for (i = 0; i < NR; i += 7) {
+		int j = i + (int)(xtc_rand_u64() % 40), k, got = 0, want = 0;
+		int64_t hi;
+		if (j >= NR)
+			j = NR - 1;
+		hi = rid_of(j) - (j > i && j % 3 == 0);  /* sometimes between */
+		it = NULL;
+		CK(rl_iter_open(rl, g_tid[t], &it) == XTC_OK);
+		if (it == NULL)
+			return;
+		rl_iter_bound(it, hi);
+		for (k = i; k <= j; k++)
+			want += g_ref[t][k].ts != 0 && rid_of(k) <= hi;
+		for (from = rid_of(i);
+		    (hit = rl_iter_next(it, from, &v, NULL, 0)) == 1; got++) {
+			CK(v.rid >= rid_of(i) && v.rid <= hi);
+			if (v.rid == INT64_MAX || v.rid >= hi) {
+				got++;
+				break;
+			}
+			from = v.rid + 1;
+		}
+		if (hit == 1 && (v.rid == INT64_MAX || v.rid >= hi))
+			CK(v.rid == INT64_MAX || rl_iter_next(it, v.rid + 1, &v,
+			    NULL, 0) == 0);
+		CK(hit >= 0 && got == want);
+		rl_iter_close(it);
+	}
 }
 
 /* Check every RID and the per-table walk against the reference. */

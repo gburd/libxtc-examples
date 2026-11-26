@@ -199,9 +199,9 @@ typedef struct kd_view {
 uint64_t kd_view_gen(keydir_t *kd);
 void     kd_view_get(keydir_t *kd, kd_view_t *v);
 /* The smallest rowid >= from of table tid in delta k of the view: 1 with
- * *rid, 0 if none. */
+ * *rid and its frame number in *frame (frame may be NULL), 0 if none. */
 int      kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
-             int64_t *rid);
+             int64_t *rid, uint32_t *frame);
 
 /* ---- lookup (5.5) ---- */
 

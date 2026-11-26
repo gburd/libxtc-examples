@@ -851,6 +851,15 @@ run_may_hold(const run_t *r, uint32_t tableid, int64_t rowid)
 static int rr_chunk(run_t *r, uint32_t ci, uint8_t *chunk);
 
 int
+run_may_span(const run_t *r, uint32_t tableid, int64_t lo, int64_t hi)
+{
+	const uint8_t *e = rr_table(r, tableid);
+
+	return e != NULL && lo <= (int64_t)g64(e + 32) &&
+	    hi >= (int64_t)g64(e + 24);
+}
+
+int
 run_find(run_t *r, uint32_t tableid, int64_t rowid, uint64_t *rank,
     uint32_t *page)
 {
@@ -1329,6 +1338,12 @@ run_cur_seek(run_cur_t *c, run_t *r, uint32_t tableid, int64_t from)
 	c->rid = at;
 	c->have = 1;
 	return XTC_OK;
+}
+
+void
+run_cur_clear(run_cur_t *c)
+{
+	c->have = 0;
 }
 
 int

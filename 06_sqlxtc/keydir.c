@@ -719,7 +719,7 @@ kd_view_get(keydir_t *kd, kd_view_t *v)
 
 int
 kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
-    int64_t *rid)
+    int64_t *rid, uint32_t *frame)
 {
 	struct kd_tbl *t;
 	void *key, *val;
@@ -728,6 +728,8 @@ kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
 	    xtc_cskip_floor(t->rows, &from, &key, &val) != XTC_OK)
 		return 0;
 	*rid = *(const int64_t *)key;
+	if (frame != NULL)
+		*frame = (uint32_t)(uintptr_t)val;
 	return 1;
 }
 

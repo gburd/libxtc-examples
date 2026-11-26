@@ -688,6 +688,33 @@ rl_copy(const rl_frame_t *f, rl_ver_t *v, void *buf, uint32_t cap)
 		memcpy(buf, f->rec, f->len < cap ? f->len : cap);
 }
 
+/*
+ * A delta row the scan iterator met, frame number n from its cursor: the
+ * RID's current version, as rl_get returns it.  Under the RID's stripe,
+ * the frame is the current one if the delta still names n for the RID
+ * (only a holder of the stripe frees a frame or replaces a delta entry,
+ * so a match means the frame is live and current); one delta lookup,
+ * not rl_get's two.  On a mismatch (a newer install, a flush that moved
+ * the row into a run, GC's forget) the row is read as rl_get reads it.
+ */
+static int
+rl_get_delta(rowlog_t *rl, uint32_t tid, int64_t rid, uint32_t n,
+    rl_ver_t *v, void *buf, uint32_t cap)
+{
+	xtc_amutex_t *m = rl_stripe(rl, tid, rid);
+	rl_frame_t *f;
+
+	rl_lock(m);
+	if (rl_cur(rl, tid, rid) == n && (f = rl_frame(rl, n)) != NULL &&
+	    f->tid == tid && f->rid == rid) {
+		rl_copy(f, v, buf, cap);
+		rl_unlock(m);
+		return 1;
+	}
+	rl_unlock(m);
+	return rl_get(rl, tid, rid, v, buf, cap);
+}
+
 int
 rl_get(rowlog_t *rl, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf,
     uint32_t cap)
@@ -762,12 +789,14 @@ rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v, void *buf,
 struct rl_iter {
 	rowlog_t    *rl;
 	uint32_t     tid;
+	int64_t      hi;             /* rl_iter_bound: no rowid above it */
 	int          pos;            /* the cursors are positioned at next */
 	int          end;            /* past INT64_MAX: nothing follows */
 	int64_t      next;           /* the `from` the cursors are at */
 	kd_view_t    view;           /* the sources they were positioned in */
 	int          dhave[2];       /* delta k has a head, dhead[k] */
 	int64_t      dhead[2];
+	uint32_t     dframe[2];      /* the head's frame number */
 	run_cur_t  **rc;             /* one per run of the view, newest first */
 	uint32_t     nrc, caprc;
 };
@@ -781,8 +810,16 @@ rl_iter_open(rowlog_t *rl, uint32_t tid, rl_iter_t **out)
 		return XTC_E_NOMEM;
 	it->rl = rl;
 	it->tid = tid;
+	it->hi = INT64_MAX;
 	*out = it;
 	return XTC_OK;
+}
+
+void
+rl_iter_bound(rl_iter_t *it, int64_t hi)
+{
+	it->hi = hi;
+	it->pos = 0;                     /* position again under the bound */
 }
 
 void
@@ -816,7 +853,7 @@ rl_iter_seek(rl_iter_t *it, int64_t from)
 		it->view.nruns = 0;
 	for (k = 0; k < 2; k++)
 		it->dhave[k] = kd_view_next(&it->view, k, it->tid, from,
-		    &it->dhead[k]);
+		    &it->dhead[k], &it->dframe[k]) && it->dhead[k] <= it->hi;
 	if (it->view.nruns > it->caprc) {
 		cap = it->view.nruns;
 		if ((nv = xtc_realloc(it->rc, cap * sizeof *nv)) == NULL)
@@ -829,6 +866,12 @@ rl_iter_seek(rl_iter_t *it, int64_t from)
 	for (i = 0; i < it->view.nruns; i++) {
 		if (it->rc[i] == NULL && run_cur_create(&it->rc[i]) != XTC_OK)
 			return XTC_E_NOMEM;
+		/* A run whose rows of the table all lie outside [from, hi]
+		 * gets no position: no chunk is read, no page loaded. */
+		if (!run_may_span(it->view.runs[i], it->tid, from, it->hi)) {
+			run_cur_clear(it->rc[i]);
+			continue;
+		}
 		rc = run_cur_seek(it->rc[i], it->view.runs[i], it->tid, from);
 		if (rc != XTC_OK && rc != XTC_E_NOTFOUND)
 			return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
@@ -859,15 +902,23 @@ rl_iter_pass(rl_iter_t *it, int64_t r, uint32_t won)
 	}
 	for (k = 0; k < 2; k++)
 		if (it->dhave[k] && it->dhead[k] == r)
-			it->dhave[k] = kd_view_next(&it->view, k, it->tid, r + 1,
-			    &it->dhead[k]);
+			it->dhave[k] = r < it->hi &&
+			    kd_view_next(&it->view, k, it->tid, r + 1,
+			    &it->dhead[k], &it->dframe[k]) && it->dhead[k] <= it->hi;
 	for (i = 0; i < it->nrc; i++) {
 		/* planted 116: a run keeps the row a newer source won */
 		if (XTC_DST_BUG(XTC_DST_BUG_ITERDUP) &&
 		    (won == UINT32_MAX || i > won))
 			continue;
-		if (run_cur_head(it->rc[i], &h) && h == r &&
-		    (rc = run_cur_step(it->rc[i])) != XTC_OK &&
+		if (!run_cur_head(it->rc[i], &h) || h != r)
+			continue;
+		/* At the bound the cursor stops: its next row, and the page
+		 * it may be on, are past what the scan reads. */
+		if (r >= it->hi) {
+			run_cur_clear(it->rc[i]);
+			continue;
+		}
+		if ((rc = run_cur_step(it->rc[i])) != XTC_OK &&
 		    rc != XTC_E_NOTFOUND)
 			return XTC_E_IO;
 	}
@@ -878,25 +929,31 @@ rl_iter_pass(rl_iter_t *it, int64_t r, uint32_t won)
 /*
  * One merge step: the smallest rowid any cursor holds.  1 with *r and
  * either *run (the newest run holding it, when no delta does) or
- * *run = UINT32_MAX (a delta holds it), 0 if no cursor holds a row.
+ * *run = UINT32_MAX and *frame (the newest delta's frame number for it),
+ * 0 if no cursor holds a row.
  */
 static int
-rl_iter_min(const rl_iter_t *it, int64_t *r, uint32_t *run)
+rl_iter_min(const rl_iter_t *it, int64_t *r, uint32_t *run, uint32_t *frame)
 {
 	int64_t h, best = 0;
 	uint32_t i, who = UINT32_MAX;
 	int have = 0, k;
 
-	/* The deltas first: on a tie a delta's version is the newer. */
+	/* The deltas first, the active one before the frozen one: on a tie
+	 * the active delta's version is the newer, then a delta's over a
+	 * run's. */
+	*frame = 0;
 	for (k = 0; k < 2; k++)
 		if (it->dhave[k] && (!have || it->dhead[k] < best)) {
 			best = it->dhead[k];
+			*frame = it->dframe[k];
 			have = 1;
 		}
 	/* Then the runs, newest first: only a strictly smaller rowid
 	 * replaces, so a tie goes to the newer source. */
 	for (i = 0; i < it->nrc; i++)
-		if (run_cur_head(it->rc[i], &h) && (!have || h < best)) {
+		if (run_cur_head(it->rc[i], &h) && h <= it->hi &&
+		    (!have || h < best)) {
 			best = h;
 			who = i;
 			have = 1;
@@ -912,7 +969,7 @@ rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
 {
 	rowlog_t *rl = it->rl;
 	run_row_t row;
-	uint32_t run;
+	uint32_t run, frame;
 	int64_t r;
 	int rc, hit;
 
@@ -929,7 +986,7 @@ rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
 		if (!it->pos || from != it->next ||
 		    kd_view_gen(rl->kd) != it->view.gen)
 			rc = rl_iter_seek(it, from);
-		if (rc == XTC_OK && !rl_iter_min(it, &r, &run))
+		if (rc == XTC_OK && !rl_iter_min(it, &r, &run, &frame))
 			rc = XTC_E_NOTFOUND;
 		/* A run's row (no delta holds it) is the newest run's copy:
 		 * a run never changes, so it needs no stripe lock. */
@@ -959,7 +1016,7 @@ rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
 			return 1;
 		/* A delta holds it: its current version, as rl_next reads
 		 * it.  None (GC forgot it meanwhile): the next row. */
-		if ((hit = rl_get(rl, it->tid, r, v, buf, cap)) != 0)
+		if ((hit = rl_get_delta(rl, it->tid, r, frame, v, buf, cap)) != 0)
 			return hit;
 		if (it->end)
 			return 0;

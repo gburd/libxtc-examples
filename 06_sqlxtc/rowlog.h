@@ -133,10 +133,11 @@ int  rl_next(rowlog_t *rl, uint32_t tid, int64_t from, rl_ver_t *v,
  * rl_next(rl, tid, from, ...) answers (the same codes, XTC_E_IO as
  * rl_get), but a call whose `from` is one past the rowid the previous
  * call returned (or skipped) reuses the cursors: a run's row is copied
- * from the cursor's page, and only a row a delta holds is looked up
- * (rl_get, under its stripe).  Any other `from`, or a source set that
- * changed (a freeze, a flush's install, a dropped frozen delta), seeks
- * every cursor again.  Nothing is held between calls.
+ * from the cursor's page, and a row a delta holds is copied under its
+ * stripe once the delta still names the frame the delta's cursor saw
+ * (else it is read as rl_get reads it).  Any other `from`, or a source
+ * set that changed (a freeze, a flush's install, a dropped frozen
+ * delta), seeks every cursor again.  Nothing is held between calls.
  *
  * NB: a cursor reused across calls does not see a version installed
  * after it was positioned: a row added to a delta behind the delta's
@@ -154,6 +155,13 @@ int  rl_iter_open(rowlog_t *rl, uint32_t tid, rl_iter_t **out);
 void rl_iter_close(rl_iter_t *it);
 int  rl_iter_next(rl_iter_t *it, int64_t from, rl_ver_t *v, void *buf,
          uint32_t cap);
+/*
+ * Bound the iterator: it returns no rowid above hi (0 instead), so a
+ * run whose rows of the table lie outside [from, hi] is not positioned
+ * at all, and a cursor stops at hi without loading the page after it.
+ * A range scan sets its upper bound before its first call.
+ */
+void rl_iter_bound(rl_iter_t *it, int64_t hi);
 
 /*
  * The largest rowid <= upto in table tid that the store holds a version
