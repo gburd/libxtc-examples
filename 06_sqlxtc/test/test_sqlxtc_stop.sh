@@ -15,7 +15,10 @@
 #	end with exit 0 within STOP_MS (default 20 s; the drain's own bound
 #	is 10 s).  Each restart must hold every acknowledged insert.  Then
 #	the same, CYCLES_HOT times (default 4), with 64 connections reading
-#	16 hot rows over --storage-direct.
+#	16 hot rows over --storage-direct.  Then a SELECT that would run for
+#	minutes, running at SIGTERM: it is cancelled when the drain's 5 s
+#	grace ends, the client gets "statement cancelled", and the server
+#	exits 0 before the 10 s bound.
 #
 #	The bug this guards: SIGTERM halted the loops with connection procs
 #	still parked on a run-page read, holding a row-log stripe lock, a
@@ -287,6 +290,53 @@ for i in range(CYCLES_HOT):
     d = cycle("hot %d" % i, ["--checkpoint-mb=1", "--storage-direct"],
               [(hot, ())] * 64 + [(writer, (0,))])
     worst = max(worst, d or 0.0)
+def long_statement():
+    """A SELECT that runs far past the drain's 5 s grace, running at
+    SIGTERM: it is cancelled at the grace (a scan checks for a pending
+    kill), the client gets the cancel error, the server exits 0 well
+    before the 10 s bound, and nothing acknowledged is lost."""
+    p, port, c = start([])
+    if c is None:
+        return
+    out = {}
+
+    def run():
+        try:
+            q = Conn(port)
+            q.q("SELECT count(*) FROM t a, t b, t c "
+                "WHERE a.k < 2000 AND b.v > a.v AND c.v > b.v")
+            out["r"] = "finished"
+        except RuntimeError as e:
+            out["r"] = str(e)
+        except (EOFError, OSError) as e:
+            out["r"] = "closed: %r" % e
+    th = threading.Thread(target=run)
+    th.start()
+    time.sleep(1.0)
+    t0 = time.time()
+    p.send_signal(signal.SIGTERM)
+    try:
+        rc = p.wait(timeout=STOP_MS / 1000.0)
+    except subprocess.TimeoutExpired:
+        FAIL.append("long statement: SIGTERM did not stop the server")
+        p.kill()
+        p.wait()
+        rc = None
+    took = time.time() - t0
+    th.join(timeout=30)
+    c.s.close()
+    if rc != 0 or took > 7.0:
+        FAIL.append("long statement: exit %r after %.1f s (want 0, < 7 s)" %
+                    (rc, took))
+    if "cancelled" not in out.get("r", ""):
+        FAIL.append("long statement: the client saw %r, not the cancel" %
+                    out.get("r"))
+    print("long statement: exit %r after %.1f s, the client saw %r" %
+          (rc, took, out.get("r")), flush=True)
+
+
+if not FAIL:
+    long_statement()
 if not FAIL:
     p, port, c = start([])
     if c is not None:

@@ -2183,8 +2183,12 @@ static int sx_step_body(sx_stmt *st);
  * delivered when it returns -- kill latency is one statement.  A write
  * statement with a kill pending writes nothing: its rows are discarded
  * whether it changes one row or many (xstore_write_txn,
- * xstore_stmt_implicit_end), and it fails with SX_MSG_CANCELLED.  Off a
- * proc both calls are no-ops.
+ * xstore_stmt_implicit_end), and it fails with SX_MSG_CANCELLED.  So
+ * that a long statement does not hold the kill for its whole run, the
+ * row loops poll for it (xtc_cancel_requested, every 256 rows a scan
+ * reads and every 1024 a join tries: xs_cur_step, xs_iscan_next1,
+ * join_emit_row) and end the statement with that error.  Off a proc
+ * these calls are no-ops.
  */
 int
 sx_step(sx_stmt *st)

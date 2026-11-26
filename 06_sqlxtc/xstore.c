@@ -3495,6 +3495,13 @@ xs_cur_step(xstore_cursor_t *c, int64_t *rid_out, const uint8_t **val,
 		rc = xs_cur_visible(c, &v, &n);
 		if (rc < 0)
 			return 0;
+		/* A kill pending for the connection (a server drain, a client
+		 * gone): end the walk, so a long scan stops within 256 rows
+		 * rather than at its end.  Not a read error (xs_scan_end). */
+		if ((c->visited & 255u) == 0 && xtc_cancel_requested()) {
+			c->err = XTC_E_ABORTED;
+			return 0;
+		}
 		if (rc == 1)
 			break;
 		/* Deleted (or absent) at the snapshot: the next row. */
@@ -3926,6 +3933,10 @@ xs_scan_end(xstore_scan_t *s)
 	s->done = 1;
 	if (s->c.err == 0 || XTC_DST_BUG(XTC_DST_BUG_SCANSHORT))
 		return 0;   /* planted 82: a failed read is the table's end */
+	/* Cancelled (xs_cur_step): the statement fails, the store is fine,
+	 * and the message is the cancel's (nat_set_run_error). */
+	if (s->c.err == XTC_E_ABORTED)
+		return -1;
 	(void)xs_rd_count(s->c.err);
 	/* The statement's first read error is the one the client sees. */
 	if (s->err_cx != NULL && s->err_cx->rd_err[0] == '\0' &&
@@ -8887,8 +8898,11 @@ xs_idx_build_one(bt_t *bt, const struct xs_idx_ent *e)
 			nullf[kb.n - 1] = (char)isnull;
 		}
 	}
-	/* The scan's own error has no code of its own: a failed read. */
-	if (rc == 0 && step < 0)
+	/* The scan's own error has no code of its own: a failed read, or a
+	 * cancel (a kill pending for the proc running the build). */
+	if (rc == 0 && step < 0 && s->c.err == XTC_E_ABORTED)
+		rc = XTC_E_ABORTED;
+	else if (rc == 0 && step < 0)
 		rc = XTC_E_IO;
 	xstore_scan_close(s);
 	if (rc == 0 && kb.n > 0) {
@@ -10939,6 +10953,12 @@ xs_iscan_next1(xstore_iscan_t *s, int64_t *rowid, const uint8_t **rec,
 		if (s->err != 0)
 			return -1;
 		if (s->done) return 0;
+		/* A kill pending for the connection: stop within 256 rows, as
+		 * the base-table scan does (xs_cur_step). */
+		if ((s->visited & 255u) == 255u && xtc_cancel_requested()) {
+			s->err = XTC_E_ABORTED;
+			return -1;
+		}
 		if (!s->have_ck) {
 			c = xs_iscan_cand(s);
 			if (c < 0)
@@ -11152,7 +11172,9 @@ xs_iscan_err_msg(xstore_iscan_t *s)
 {
 	struct xs_idx_ent e;
 	int rc = s->err != 0 ? s->err : XTC_E_NOMEM;
-	if (s->cx == NULL || s->cx->rd_err[0] != '\0' || s->cx->rd_rc != 0)
+	/* Cancelled: not an index error (nat_set_run_error says why). */
+	if (rc == XTC_E_ABORTED || s->cx == NULL || s->cx->rd_err[0] != '\0' ||
+	    s->cx->rd_rc != 0)
 		return;
 	if (xs_idx_get(s->bt, s->rt.idx_id, &e))
 		snprintf(s->cx->rd_err, sizeof s->cx->rd_err,

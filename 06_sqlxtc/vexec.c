@@ -641,6 +641,7 @@ struct vx_stmt {
 	vx_src_t        nlsrc[VX_JOIN_MAX];
 	struct vx_arena_blk *nlar[VX_JOIN_MAX];
 	int             nl_level, nl_started;
+	uint32_t        join_rows;  /* combined rows tried (join_emit_row) */
 
 	/* N-way INNER join execution state (njoin path only). */
 	vx_njoinplan_t *njoin;            /* non-NULL => N-way INNER join */
@@ -7573,6 +7574,12 @@ join_emit_row(struct vx_stmt *st, vx_chunk_t *c)
 {
 	int j, nemit = st->join_emit > 0 ? st->join_emit : st->nout;
 	vx_cell_t *dst;
+	/* A join can try far more combined rows than it scans (the build
+	 * sides are in memory), so the scans' cancel check (xs_cur_step) is
+	 * not enough: a kill pending for the connection ends the join here
+	 * too, and the statement fails with the cancel (nat_set_run_error). */
+	if ((++st->join_rows & 1023u) == 0 && xtc_cancel_requested())
+		return -1;
 	if (st->filter != NULL &&
 	    eval_bool(st, st->filter, st->srcrow, &c->arena) != 1)
 		return 0;
