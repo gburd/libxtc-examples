@@ -184,7 +184,7 @@ clean:
 	rm -f test_redo_page
 	rm -f test_inplace_redo
 	rm -f test_fuzzy_checkpoint
-	rm -f test_clean_restart test_close_kill test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_run_damage test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
+	rm -f test_clean_restart test_close_kill test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_pool_size test_run_damage test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
 	rm -f test_steal
 	rm -f test_steal_page
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_wal_get_tail test_idx_trust test_crash_oracle
@@ -1589,6 +1589,15 @@ test_close_kill: test_close_kill.c $(ENGINE_NATIVE)
 
 test-close-kill: test_close_kill
 	TMPDIR=$${TMPDIR:-/tmp} ./test_close_kill
+
+# The buffer pool's size: the automatic choice from the store, and the
+# warning when an explicit --storage-frames is below it (KI-009).
+test: test-pool-size
+test_pool_size: test_pool_size.c $(ENGINE_NATIVE)
+	$(CC) $(CFLAGS) -o $@ test_pool_size.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+test-pool-size: test_pool_size
+	TMPDIR=$${TMPDIR:-/tmp} ./test_pool_size
 
 # An open's memory is bounded by the row log's nursery, not the table.
 test: test-open-bounded

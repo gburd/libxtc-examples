@@ -35,6 +35,7 @@
 #include <assert.h>
 #include "xtc_atomic.h"
 #include <ctype.h>
+#include <dirent.h>      /* opendir: the run files of the hot set */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,6 +564,109 @@ sx_storage_is_one_file_log(const char *walpath)
 }
 
 /*
+ * ---- buffer-pool sizing (KNOWN_ISSUES KI-009) ----
+ *
+ * The pool's size is the one setting that decides whether a store runs
+ * at memory speed or at disk speed, and the bufmgr's default is 256
+ * frames (1 MiB).  For anything but a toy store that is far too small:
+ * TPROC-C at 10 warehouses measured 6x on a pool that held the working
+ * set against the default, with most of the CPU in the CLOCK sweep
+ * because every allocation had to evict.  A default that costs 6x is
+ * the wrong default for an example people run, so the server sizes the
+ * pool from the store it is opening unless the operator says otherwise.
+ *
+ * HOT SET.  Measurably: the bytes of the page file plus the run files,
+ * which is every byte a read can touch (the nursery is in memory, and
+ * the WAL segments are never read except by the open's replay).  A pool
+ * that holds all of it never evicts.
+ *
+ * THE RULE.  Without --storage-frames:
+ *
+ *   n_frames = min(SX_POOL_CAP, max(256, a quarter of the hot set))
+ *
+ * A quarter, not all of it: a pool that holds the whole store is ideal
+ * and is what the KNOWN_ISSUES entry measures, but a server must not
+ * claim memory in proportion to a disk that may be far larger than RAM.
+ * A quarter keeps a store several times RAM's size working while giving
+ * a store that fits a pool that holds its hot pages; an operator who
+ * wants the whole store resident passes --storage-frames and is told
+ * the number to pass.  SX_POOL_CAP is 1 GiB of frames (262144 at 4 KiB,
+ * the size the TPROC-C measurement found best on a 128-vCPU host), so
+ * the automatic choice never takes more than that however big the store
+ * is.
+ *
+ * RE-EVALUATION.  The size is chosen at open and not changed while the
+ * store runs.  bm_create allocates the pool and its page table in one
+ * piece and nothing resizes them; growing the pool at a nursery flush
+ * would mean re-hashing the page table under every reader and moving
+ * every resident page, for a store that grows by one run per flush (a
+ * few MiB).  A store that outgrows its pool by a lot does so over a
+ * session long enough that a restart is reasonable, and a restart
+ * re-sizes.  So: chosen at open, named in the log line, and an operator
+ * who needs more passes --storage-frames.
+ */
+#define SX_POOL_MIN  256u              /* the bufmgr's own default */
+#define SX_POOL_CAP  (1ull << 30)      /* bytes of frames, automatic only */
+
+/* What the last open chose, for the server's log line and the tests:
+ * the frames, the hot set it measured, and whether it chose or was
+ * told (sx_storage_pool). */
+static unsigned int g_pool_frames;
+static uint64_t     g_pool_hot;
+static int          g_pool_auto;
+
+void
+sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes, int *automatic)
+{
+	if (frames != NULL) *frames = g_pool_frames;
+	if (hot_bytes != NULL) *hot_bytes = g_pool_hot;
+	if (automatic != NULL) *automatic = g_pool_auto;
+}
+
+/* The hot set: the bytes of the page file and of every run file in the
+ * WAL directory.  The WAL segments are left out: nothing but the open's
+ * replay reads them, and they are read once, sequentially. */
+static uint64_t
+sx_hot_set_bytes(const char *dpath, const char *walpath)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+	uint64_t total = 0;
+	char p[1400];
+	DIR *dh;
+	struct dirent *e;
+
+	if (xtc_fs_stat(dpath, &st) == XTC_OK && !st.is_dir)
+		total = st.bytes;
+	if ((dh = opendir(walpath)) == NULL)
+		return total;
+	while ((e = readdir(dh)) != NULL) {
+		if (strncmp(e->d_name, "rl-", 3) != 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", walpath, e->d_name);
+		st = (xtc_fs_stat_t)XTC_FS_STAT_INIT;
+		if (xtc_fs_stat(p, &st) == XTC_OK && !st.is_dir)
+			total += st.bytes;
+	}
+	(void)closedir(dh);
+	return total;
+}
+
+/* The pool size for a store whose hot set is `hot` bytes, in frames of
+ * `page_size`: see the rule above. */
+static unsigned int
+sx_pool_frames(uint64_t hot, uint32_t page_size)
+{
+	uint64_t want = hot / 4 / page_size;
+	uint64_t cap = SX_POOL_CAP / page_size;
+
+	if (want < SX_POOL_MIN)
+		want = SX_POOL_MIN;
+	if (want > cap)
+		want = cap;
+	return (unsigned int)want;
+}
+
+/*
  * Open (or reopen) the libxtc-native storage engine.  The store is the
  * page file `path` (the B-tree: the secondary indexes, and in phase (b)
  * the superseded row versions that snapshots read) and the directory
@@ -687,8 +791,29 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	xstore_autovacuum_default(1);
 
 	o.path = dpath;
-	if (n_frames > 0)
+	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
+	/* Size the pool from the store unless the caller named a size (see
+	 * sx_pool_frames above).  Both paths report what they chose and what
+	 * the store needs, so the operator can see the one from the other. */
+	g_pool_hot = sx_hot_set_bytes(dpath, g_xwal_path);
+	if (n_frames > 0) {
 		o.n_frames = n_frames;
+		g_pool_auto = 0;
+		if ((uint64_t)n_frames * o.page_size < g_pool_hot)
+			fprintf(stderr, "sqlxtc: --storage-frames=%u is %llu MiB, "
+			    "below this store's %llu MiB of pages and runs: reads "
+			    "will evict; %llu frames would hold all of it\n",
+			    n_frames,
+			    (unsigned long long)((uint64_t)n_frames *
+			    o.page_size >> 20),
+			    (unsigned long long)(g_pool_hot >> 20),
+			    (unsigned long long)((g_pool_hot + o.page_size - 1) /
+			    o.page_size));
+	} else {
+		o.n_frames = sx_pool_frames(g_pool_hot, o.page_size);
+		g_pool_auto = 1;
+	}
+	g_pool_frames = o.n_frames;
 	/* No double-write ring.  The page file is trusted only after a CLEAN
 	 * close (every page written and fdatasynced before the superblock
 	 * says so, below and in sx_storage_close), and the flag is cleared
@@ -706,7 +831,6 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	o.cksum_off = BTNODE_CKSUM_OFF;  /* page checksum: every node + ovf page */
 	o.cksum = wal_crc32c;
 
-	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
 	/* A store from before the row log (sqlxtc as shipped in v2026.11.23,
 	 * libxtc 2.1.x, and earlier) keeps its log in ONE file at <path>-wal
 	 * and its rows in the page file.  This build reads neither (no

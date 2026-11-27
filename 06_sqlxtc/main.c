@@ -412,7 +412,10 @@ usage(FILE *fp, const char *prog)
 	    "  -D, --max-databases=N max ATTACHed dbs (default 16)\n"
 	    "      --storage=PATH    libxtc-native durable engine file\n"
 	    "                        (default: derived from --db)\n"
-	    "      --storage-frames=N  xstore buffer-pool pages (0=default)\n"
+	    "      --storage-frames=N  xstore buffer-pool pages (4 KiB each;\n"
+	    "                        0, the default, sizes it from the store:\n"
+	    "                        a quarter of its page file and run files,\n"
+	    "                        at least 256 pages, at most 1 GiB of them)\n"
 	    "      --storage-direct    open the page file with O_DIRECT (the\n"
 	    "                        log segments and run files are not)\n"
 	    "      --storage-adaptive  adaptive writeback pacing\n"
@@ -614,6 +617,22 @@ main(int argc, char **argv)
 		}
 		XTC_LOG_INFO_F("xstore engine open: %s (direct=%d adaptive=%d)",
 		    cfg.storage_path, cfg.storage_direct, cfg.storage_adaptive);
+		{
+			/* The pool's size decides whether reads come from memory
+			 * or from disk, so log what it is and what the store
+			 * needs; without --storage-frames the engine sized it
+			 * from the store (engine.c, KNOWN_ISSUES KI-009). */
+			unsigned int frames = 0;
+			uint64_t hot = 0;
+			int autosized = 0;
+			sx_storage_pool(&frames, &hot, &autosized);
+			XTC_LOG_INFO_F("xstore buffer pool: %u pages (%llu MiB), "
+			    "%s; store pages and runs %llu MiB", frames,
+			    (unsigned long long)((uint64_t)frames * 4096 >> 20),
+			    autosized ? "sized from the store" :
+			    "from --storage-frames",
+			    (unsigned long long)(hot >> 20));
+		}
 	}
 
 	/* xtc_res. */
