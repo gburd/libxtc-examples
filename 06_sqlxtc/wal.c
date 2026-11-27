@@ -998,9 +998,10 @@ wal_seg_create(wal_t *w, uint32_t seg, uint64_t first_lsn, uint64_t base)
  * LSNs run on without a gap from frame to frame and from one segment's
  * last frame to the next one's header, and every segment but the newest
  * holds complete frames to its end (zeros past them).  Only the newest
- * may end in a torn frame, and a newest segment with no header is a
- * roll's create that crashed before it took a frame (the end of the
- * log).  Each frame at or past from_wa goes to cb (NULL: none).
+ * may end in a torn frame, and only when nothing acknowledged lies past
+ * it (wal_tail_is_torn); a newest segment with no header is a roll's
+ * create that crashed before it took a frame (the end of the log).  Each
+ * frame at or past from_wa goes to cb (NULL: none).
  *
  * XTC_OK when the walk reached the end of the newest segment or cb
  * stopped it; XTC_E_IO, with the failing segment named on stderr, when
@@ -1027,6 +1028,65 @@ wal_walk_bad(const char *dir, uint32_t seg, const char *why)
 	fprintf(stderr, "sqlxtc wal: " WAL_SEG_FMT ": %s: the log is "
 	    "damaged\n", dir, seg, why);
 	return XTC_E_IO;
+}
+
+/*
+ * Is the newest segment's stop at `off` a TORN TAIL (what a crash or a
+ * kill leaves) rather than damage in the middle of the log?
+ *
+ * The frame at `off` did not check, so the scan would end the log there
+ * and every commit past it would be silently dropped.  That is right for
+ * a torn tail: the writer's last write was interrupted, so what follows
+ * is the preallocated zeros, or the prefix of one write whose own last
+ * frame is incomplete.  It is wrong for damage at rest (a flipped byte,
+ * a bad block): the frames after the damaged one are whole, and they
+ * hold commits this store acknowledged.
+ *
+ * The two are told apart by the log itself.  The damaged frame would
+ * have carried LSN `last + 1`, so the next frame carries `last + 2`: if
+ * a COMPLETE frame with that LSN is anywhere past `off`, the log goes on
+ * and this is damage.  The LSN is the frame's first 8 bytes, so the
+ * search is a memory scan for those bytes with a checksum check per hit,
+ * and a hit by chance inside a body costs only that check.
+ *
+ * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
+ * refuses the log).  A read error reads as damage, since an unreadable
+ * tail cannot be shown to hold nothing.
+ */
+static int
+wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize)
+{
+	uint8_t win[256 * 1024], pat[8];
+	uint64_t next = last + 2, lsn;
+	uint32_t len;
+	off_t at = off;
+	ssize_t n;
+	size_t i;
+
+	/* Nothing but zeros past it: the usual tail, after a crash and after
+	 * a clean close (the preallocated region, which ends every scan). */
+	if (wal_zero_from(fd, off))
+		return 1;
+	memcpy(pat, &next, sizeof pat);
+	while (at < fsize) {
+		n = pread(fd, win, sizeof win, at);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return n == 0;       /* end of file: torn; error: damage */
+		if ((size_t)n < sizeof pat)
+			return 1;            /* no frame can start in what is left */
+		for (i = 0; i + sizeof pat <= (size_t)n; i++) {
+			if (memcmp(win + i, pat, sizeof pat) != 0)
+				continue;
+			if (wal_frame_ok(fd, at + (off_t)i, fsize, &lsn, &len) &&
+			    lsn == next)
+				return 0;            /* the log goes on: damage */
+		}
+		/* Overlap, so a pattern across the window boundary is seen. */
+		at += n - (off_t)(sizeof pat - 1);
+	}
+	return 1;
 }
 
 /* Walk one segment (fd) of the chain: see wal_walk. */
@@ -1091,10 +1151,16 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	free(buf);
 	k->end = off;
 	/* Only the newest segment may end before its last byte in anything
-	 * but zeros (a roll waits until the old segment is durable). */
+	 * but zeros (a roll waits until the old segment is durable), and only
+	 * when nothing whole lies past the frame it ends at. */
 	if (rc == XTC_OK && !k->stopped && !newest && !wal_zero_from(fd, off))
 		rc = wal_walk_bad(k->dir, seg, "a damaged frame before the "
 		    "end of an older segment");
+	if (rc == XTC_OK && !k->stopped && newest &&
+	    !wal_tail_is_torn(fd, off, k->last, r.fsize))
+		rc = wal_walk_bad(k->dir, seg, "a frame that does not check "
+		    "with whole frames of the log after it: the damage is "
+		    "inside the log, not a torn tail");
 	return rc;
 }
 

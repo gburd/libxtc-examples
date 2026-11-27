@@ -27,6 +27,11 @@
  *	    segment the replay finds the boundary past the newest segment
  *	    left; both are refused, twice, never opened short, and
  *	    neither refusal deletes a stray run file from the directory;
+ *	  - flip one byte in the MIDDLE of the newest segment's frames: the
+ *	    frame it lands in stops checking, but whole frames follow it, so
+ *	    this is damage at rest and not the torn tail a crash leaves; it
+ *	    is refused, twice, with the segment unchanged, rather than the
+ *	    log being cut there and the commits after it dropped;
  *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace,
  *	    xstore_checkpoint_wal, xstore_fuzzy_checkpoint) refuses the
  *	    engine's store without writing the page file, and the store
@@ -42,6 +47,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -49,6 +55,7 @@
 
 #include "engine.h"
 #include "btree.h"        /* bt_bm */
+#include "wal.h"          /* WAL_SEG_HDR */
 #include "xstore.h"
 #include "xtc.h"
 #include "t_tmp.h"
@@ -220,6 +227,102 @@ old_page_file(const char *path)
 		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
 	}
 	printf("  older page file beside a row log: refused twice: %s", msg);
+	t_store_rm(path);
+}
+
+/* The newest segment's live frames: the offset just past them.  Walking
+ * is the only way to find a frame start, so this is the same walk the
+ * log's own scan makes, with no checksum check. */
+static off_t
+live_end(int fd)
+{
+	off_t at = WAL_SEG_HDR;
+	uint8_t hdr[12];
+	uint32_t len;
+
+	for (;;) {
+		if (pread(fd, hdr, sizeof hdr, at) != (ssize_t)sizeof hdr)
+			return at;
+		memcpy(&len, hdr + 8, 4);
+		if (len == 0 || len > (1u << 24))
+			return at;              /* the preallocated zeros */
+		at += 12 + (off_t)len + 8;
+	}
+}
+
+/*
+ * A byte flipped in the MIDDLE of the newest segment's frames
+ * (REVIEW-phaseb S6).  The frame it falls in stops checking, and the
+ * rule "the first frame that does not check ends the newest segment"
+ * would end the log there and drop every acknowledged commit after it:
+ * at 1/4, 1/2 and 3/4 of the live frames, 1500 of 2000 rows, 1000, and
+ * 500.  That rule is for a TORN TAIL, which a crash or a kill leaves and
+ * which nothing follows.  Here whole frames follow, so the open must
+ * refuse, say the damage is inside the log, and change nothing (a second
+ * open refuses the same way), after a crash and after a clean close
+ * alike.
+ */
+static void
+mid_flip(const char *path, int pct)
+{
+	char wal[300], seg[700], sql[300], msg[1024];
+	struct stat a, b;
+	sx_db *h = NULL;
+	off_t live, at;
+	uint8_t byte;
+	int i, fd, k;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
+	    SX_OK);
+	for (i = 0; i < 2000; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%0100d')",
+		    i, i);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+	}
+	sx_close(h);
+	/* A crash, so the whole log is the nursery the open replays: every
+	 * one of the 2000 rows is a frame the flip can orphan. */
+	sx_storage_abandon();
+
+	snprintf(seg, sizeof seg, "%s/wal-%08u.log", wal, 1u);
+	CK((fd = open(seg, O_RDWR)) >= 0);
+	if (fd < 0)
+		return;
+	live = live_end(fd);
+	at = WAL_SEG_HDR + (live - WAL_SEG_HDR) * pct / 100;
+	CK(pread(fd, &byte, 1, at) == 1);
+	byte ^= 0x40;
+	CK(pwrite(fd, &byte, 1, at) == 1);
+	close(fd);
+
+	CK(stat(seg, &a) == 0);
+	for (k = 0; k < 2; k++) {
+		int rc = open_msg(path, msg, sizeof msg);
+		CK(rc != SX_OK);
+		if (rc == SX_OK) {
+			/* The loss this guards against: the log was cut at the
+			 * damaged frame and the commits after it are gone. */
+			printf("  a byte flipped %d%% in: OPENED, serving %d of "
+			    "2000 acknowledged rows\n", pct, count_rows());
+			(void)sx_storage_close();
+			break;
+		}
+		CK(strstr(msg, "the damage is inside the log, not a torn "
+		    "tail") != NULL);
+		CK(stat(seg, &b) == 0 && b.st_size == a.st_size &&
+		    b.st_mtim.tv_sec == a.st_mtim.tv_sec &&
+		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
+		if (k == 1)
+			printf("  a byte flipped %d%% into the newest segment's "
+			    "frames: refused twice, the segment unchanged\n",
+			    pct);
+	}
 	t_store_rm(path);
 }
 
@@ -472,6 +575,9 @@ main(void)
 
 	lost_tail(path, 0, 0, "clean close, newest segment lost");
 	lost_tail(path, 1, 1, "crash, the segment of the boundary lost");
+	mid_flip(path, 25);
+	mid_flip(path, 50);
+	mid_flip(path, 75);
 	old_format(path);
 	run_missing(path);
 	old_page_file(path);
