@@ -143,6 +143,11 @@ void sx_storage_bm_stats(struct bm_stats *out);
 /* WAL records made durable and fsyncs so far (commits/fsyncs is the
  * group-commit factor); 0 / 0 without a log. */
 void sx_storage_wal_counts(uint64_t *commits, uint64_t *fsyncs);
+/* The row log's shape now: the rows in its nursery (the active delta),
+ * the runs on disk, and the nursery flushes done since the open; all 0
+ * when the store is closed.  SHOW STORAGE reports them. */
+void sx_storage_rowlog_stats(uint64_t *nursery, uint64_t *runs,
+         uint64_t *flushes);
 
 /* 1 if the libxtc-native storage engine is open (so plain CREATE TABLE
  * is routed to it).  0 otherwise. */

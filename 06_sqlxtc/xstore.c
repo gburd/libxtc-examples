@@ -12044,6 +12044,14 @@ xstore_rowlog_nursery_rows(bt_t *bt)
 	return rl != NULL ? rl_nursery_rows(rl) : 0;
 }
 
+uint64_t
+xstore_rowlog_runs(bt_t *bt)
+{
+	rowlog_t *rl = bt != NULL ? bt_user(bt) : NULL;
+
+	return rl != NULL ? rl_runs(rl) : 0;
+}
+
 /* Replay of the nursery: committed XL_UPDATE frames into the row log. */
 struct xs_nreplay {
 	rowlog_t *rl;

@@ -273,6 +273,14 @@ sx_storage_checkpoints(void)
 	return xtc_atomic_load_u64(&g_ckpt_count, xtc_mo_seq_cst);
 }
 
+void
+sx_storage_rowlog_stats(uint64_t *nursery, uint64_t *runs, uint64_t *flushes)
+{
+	*nursery = g_xbt != NULL ? xstore_rowlog_nursery_rows(g_xbt) : 0;
+	*runs = g_xbt != NULL ? xstore_rowlog_runs(g_xbt) : 0;
+	*flushes = xtc_atomic_load_u64(&g_ckpt_count, xtc_mo_seq_cst);
+}
+
 static xtc_pid_t g_pp_pid, g_tr_pid;   /* provider, trickler */
 static void (*g_fail_fn)(const char *, void *);
 static void *g_fail_arg;

@@ -1189,6 +1189,19 @@ rl_run_of_file(rowlog_t *rl, uint16_t file)
 	return id;
 }
 
+uint32_t
+rl_runs(rowlog_t *rl)
+{
+	uint32_t n = 0;
+
+	if (rl->mf == NULL)
+		return 0;
+	xtc_rcu_read_lock();
+	(void)kd_runs_get(rl->kd, &n);
+	xtc_rcu_read_unlock();
+	return n;
+}
+
 static int g_flush_failat;   /* test hook: the flush row to fail, 1-based */
 
 int

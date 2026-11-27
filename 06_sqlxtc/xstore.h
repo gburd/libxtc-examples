@@ -136,8 +136,10 @@ int  xstore_rowlog_try_flush(bt_t *bt);
  * max_bytes record bytes (frozen ones included); 2: twice either, where
  * a writer must wait for the flush.  0 for a row log with no manifest. */
 int  xstore_rowlog_flush_due(bt_t *bt, uint64_t max_rows, uint64_t max_bytes);
-/* Rows in the nursery (0 with no row log). */
+/* Rows in the nursery (0 with no row log), and runs on disk (0 with no
+ * manifest). */
 uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
+uint64_t xstore_rowlog_runs(bt_t *bt);
 /* Test hook: runs at each step of xstore_rowlog_flush and of the open's
  * replay (a crash test kills itself there).  NULL disarms.  A flush
  * passes XS_RLFLUSH_BEGIN, XS_RLFLUSH_BOUNDARY once the boundary is

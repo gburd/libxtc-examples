@@ -388,6 +388,31 @@ conn_test_kill(conn_state_t *st, const quack_msg_t *msg)
 	return 1;
 }
 
+/*
+ * "SHOW STORAGE": one row with the row log's nursery rows, its runs on
+ * disk and the nursery flushes since the open (sx_storage_rowlog_stats).
+ * A bench reads it to state the store's shape next to its numbers.
+ */
+static void
+conn_show_storage(conn_state_t *st)
+{
+	uint64_t nursery, runs, flushes;
+
+	sx_storage_rowlog_stats(&nursery, &runs, &flushes);
+	if (quack_emit_cols_begin(&st->wbuf) < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 0, "nursery_rows") < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 1, "runs") < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 2, "flushes") < 0 ||
+	    quack_emit_cols_end(&st->wbuf) < 0 ||
+	    quack_emit_row_begin(&st->wbuf) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 0, (int64_t)nursery) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 1, (int64_t)runs) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 2, (int64_t)flushes) < 0 ||
+	    quack_emit_row_end(&st->wbuf) < 0 ||
+	    quack_emit_done(&st->wbuf, 1) < 0)
+		quack_emit_err(&st->wbuf, "oom");
+}
+
 /* Process as many full lines as available in rbuf.  Returns 0
  * on success.  Stops early if the write buffer grows large; the
  * conn loop will flush before continuing. */
@@ -433,6 +458,10 @@ process_lines(conn_state_t *st)
 			if (sql_text_is(msg.q, msg.q_len,
 			                "SHOW PROCESSES")) {
 				admin_show_processes(&st->wbuf);
+				break;
+			}
+			if (sql_text_is(msg.q, msg.q_len, "SHOW STORAGE")) {
+				conn_show_storage(st);
 				break;
 			}
 			if (conn_test_kill(st, &msg))

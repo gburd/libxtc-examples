@@ -204,7 +204,7 @@ clean:
 	rm -f test_btree
 	rm -f test_btree_loop
 	rm -f test_btree_mt
-	rm -f test_btree_stale_descent test_btree_limits test_btree_sample bench_morsel_balance bench_point_iscan
+	rm -f test_btree_stale_descent test_btree_limits test_btree_sample bench_morsel_balance bench_point_iscan bench_sx_concurrency
 	rm -f test_btree_seek test_btree_seek_latched test_point_read test_index_walk test_group_exact test_xs_ctr test_read_errors test_stmt_atomic test_insert_race
 	rm -f $(LATCHED_TESTS:=_latched)
 	rm -f test_xs_ctr test_bm_reuse_version test_kill_stmt test_cat_lock_shared test_conn_sup test_storage_sup
@@ -689,6 +689,11 @@ bench_morsel_balance: bench_morsel_balance.c $(ENGINE_NATIVE)
 # The cost of an indexed point read (the equality index-scan open).
 bench_point_iscan: bench_point_iscan.c $(ENGINE_NATIVE)
 	$(CC) $(CFLAGS) -o $@ bench_point_iscan.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+# The concurrency gate's client (bench/run_concurrency.sh): many Quack
+# connections against a running sqlxtc-server.  Plain POSIX, no libxtc.
+bench_sx_concurrency: bench/bench_sx_concurrency.c
+	$(CC) $(CFLAGS) -o $@ bench/bench_sx_concurrency.c -pthread
 
 # ---- physiological redo apply (page-LSN gated image write) ----
 test_redo_page: test_redo_page.c bufmgr.o
