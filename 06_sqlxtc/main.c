@@ -31,6 +31,7 @@
 #include "xtc_app.h"
 #include "xtc_blocking.h"
 #include "xtc_exec.h"
+#include "xtc_fs.h"
 #include "xtc_io.h"
 #include "xtc_log.h"
 #include "xtc_loop.h"
@@ -401,7 +402,8 @@ usage(FILE *fp, const char *prog)
 	    "  -h, --host=ADDR       bind addr (default 0.0.0.0)\n"
 	    "  -p, --port=PORT       bind port (default 15432)\n"
 	    "  -d, --db=PATH         database path (default :memory:); the\n"
-	    "                        xstore engine file is derived as PATH.xstore\n"
+	    "                        store is PATH.xstore (the page file) and\n"
+	    "                        PATH.xstore-wal (the log and the rows)\n"
 	    "  -c, --cores=N         pin to N cores\n"
 	    "  -m, --max-memory=N    cap on connection buffer memory, bytes\n"
 	    "                        (a result past it gets {\"err\":\"OOM\"})\n"
@@ -411,7 +413,8 @@ usage(FILE *fp, const char *prog)
 	    "      --storage=PATH    libxtc-native durable engine file\n"
 	    "                        (default: derived from --db)\n"
 	    "      --storage-frames=N  xstore buffer-pool pages (0=default)\n"
-	    "      --storage-direct    open the store with O_DIRECT\n"
+	    "      --storage-direct    open the page file with O_DIRECT (the\n"
+	    "                        log segments and run files are not)\n"
 	    "      --storage-adaptive  adaptive writeback pacing\n"
 	    "      --storage-claim=N   CLOCK sweep bound: after N passed-over\n"
 	    "                        frames, take the next idle one\n"
@@ -488,6 +491,38 @@ parse_args(int argc, char **argv, server_cfg_t *cfg)
 	return 0;
 }
 
+/*
+ * Remove an in-memory database's store at a clean exit: the page file,
+ * its lock and double-write files, and the -wal directory with its
+ * segments, MANIFEST and run files.  Nothing else ever opens it (its
+ * name carries the pid), and nothing in it outlives the process's
+ * ":memory:" contract.  A crash leaves it, as any store.
+ */
+static void
+mem_store_rm(const char *path)
+{
+	char d[1100], p[1400];
+	xtc_fs_dir_t *dh;
+	const char *name;
+
+	snprintf(d, sizeof d, "%s-wal", path);
+	if (xtc_fs_dir_open(d, &dh) == XTC_OK) {
+		while (xtc_fs_dir_next(dh, &name) == XTC_OK && name != NULL) {
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+				continue;
+			snprintf(p, sizeof p, "%s/%s", d, name);
+			(void)xtc_fs_unlink(p);
+		}
+		xtc_fs_dir_close(dh);
+		(void)xtc_fs_rmdir(d);
+	}
+	(void)xtc_fs_unlink(path);
+	snprintf(p, sizeof p, "%s.dwb", path);
+	(void)xtc_fs_unlink(p);
+	snprintf(p, sizeof p, "%s.lock", path);
+	(void)xtc_fs_unlink(p);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -550,9 +585,13 @@ main(int argc, char **argv)
 			snprintf(storage_derived, sizeof storage_derived,
 			    "%s.xstore", cfg.db_path);
 		} else {
-			/* in-memory db: a unique per-process store file */
+			/* in-memory db: a unique per-process store under
+			 * $TMPDIR (else /tmp), removed at exit (mem_store_rm) */
+			char td[900];
+			if (xtc_fs_tmpdir(td, sizeof td) != XTC_OK)
+				snprintf(td, sizeof td, "/tmp");
 			snprintf(storage_derived, sizeof storage_derived,
-			    "/tmp/sqlxtc-mem-%ld.xstore", (long)getpid());
+			    "%s/sqlxtc-mem-%ld.xstore", td, (long)getpid());
 			mem_store = 1;
 		}
 		cfg.storage_path = storage_derived;
@@ -711,5 +750,7 @@ main(int argc, char **argv)
 	free(srv->res);
 	xtc_log_destroy(log);
 	(void)sx_shutdown();
+	if (mem_store)
+		mem_store_rm(cfg.storage_path);
 	return exit_rc;
 }

@@ -771,6 +771,28 @@ wal_seg_path(const char *dir, uint32_t seg, char *out, size_t cap)
 	snprintf(out, cap, WAL_SEG_FMT, dir, seg);
 }
 
+/*
+ * Fail-stop the log, logging the first transition once on stderr with
+ * the segment and what failed: a client sees only "I/O error", and an
+ * operator needs the file and the cause (a full disk, EIO) at the moment
+ * it happens (REVIEW-phaseb N3).  The flag is set either way.
+ */
+static void
+wal_fail_now(wal_t *w, const char *what, int rc)
+{
+	char p[1100];
+
+	if (xtc_atomic_exchange_i32(&w->failed, 1, xtc_mo_acq_rel) != 0)
+		return;
+	if (w->dir != NULL)
+		wal_seg_path(w->dir, w->seg, p, sizeof p);
+	else
+		snprintf(p, sizeof p, "the one-file log");
+	fprintf(stderr, "sqlxtc: the write-ahead log fail-stopped: %s %s "
+	    "failed (%s): every later write is refused until restart\n",
+	    what, p, rc != 0 ? xtc_strerror(rc) : "short write");
+}
+
 /* The lowest and highest segment numbers in `dir` (both 0 if there is
  * none).  Only names exactly as wal_seg_path prints them count (8 to 10
  * digits); other files are ignored. */
@@ -1640,7 +1662,7 @@ wal_flush_locked(wal_t *w, uint64_t need)
 		w->s_commits += nrec;
 		if (nrec > w->s_maxbatch) w->s_maxbatch = nrec;
 	} else {
-		xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+		wal_fail_now(w, "a write or fdatasync of", 0);
 		w->s_failed += nrec;
 	}
 }
@@ -1903,7 +1925,7 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 		if (rc != XTC_OK || res != 0) {
 			/* The job closed what it opened; the old segment
 			 * stays open and full. */
-			xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+			wal_fail_now(w, "starting the segment after", rc);
 			rc = XTC_E_IO;
 		} else {
 			wal_roll_swap(w, &j);
@@ -2037,7 +2059,7 @@ wal_append_direct(wal_t *w, const void *record, uint32_t len, uint64_t *end,
 	} else {
 		/* fail-stop: the reserved range is never published, so no LSN
 		 * after it can become durable either */
-		xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+		wal_fail_now(w, "a write of", 0);
 		w->s_failed++;
 	}
 	w->flushing = 0;
