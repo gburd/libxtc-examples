@@ -723,6 +723,18 @@ place_stop(lob_book_t *b, lob_order_t *o, int stop_price)
 static void
 begin_op(lob_book_t *b)
 {
+	/*
+	 * Reclaim what the previous op's xtc_chash_remove calls retired.
+	 * A removed node is handed to xtc_rcu_retire and is not freed until
+	 * a writer advances the epoch past every reader that could still be
+	 * walking it, so an engine that never calls synchronize grows by one
+	 * node per cancelled order and per emptied price level for as long
+	 * as it runs.  Here that is free: the engine is single-threaded and
+	 * holds no read-side across an op, so the scan finds no reader and
+	 * returns at once.  Every public op passes through begin_op,
+	 * including the ones that return early without reaching end_op.
+	 */
+	xtc_rcu_synchronize();
 	b->executed_orders_count = 0;
 	b->avl_balance_count = 0;
 }
@@ -1030,6 +1042,14 @@ lob_book_destroy(lob_book_t *b)
 {
 	if (b == NULL)
 		return;
+	/*
+	 * Drain the last op's retirements.  xtc_chash_destroy frees the
+	 * nodes still IN each table, but a node already removed sits on an
+	 * RCU bucket that only an epoch advance empties; two synchronize
+	 * calls carry the epoch past every bucket holding one.
+	 */
+	xtc_rcu_synchronize();
+	xtc_rcu_synchronize();
 	/* Slab destroy reclaims all order/limit nodes wholesale; the
 	 * chash tables own only their own bookkeeping (caller-owned
 	 * key/value pointers, which live in the slabs). */

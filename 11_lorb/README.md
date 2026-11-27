@@ -178,6 +178,14 @@ stored inside each node (the map holds a pointer to that field).  Every
 even though the engine is single-threaded -- that is the price of using
 the concurrent map, and it is a deliberate demonstration of the API
 contract rather than the fastest possible choice for a single thread.
+The same contract has a second half that is easy to miss: a node
+`xtc_chash_remove` takes out is not freed on the spot but handed to
+`xtc_rcu_retire`, and only a writer's `xtc_rcu_synchronize` reclaims it.
+A cancelled order and an emptied price level each remove an entry, so an
+engine that never calls synchronize grows without bound.  `begin_op`
+calls it once per public op, which costs nothing here (no reader to wait
+for) and holds the live allocation count flat; `test_lob`'s
+`test_steady_allocation` asserts that.
 
 **Correct AVL delete + O(log M) edge recompute (a fix, not a port).**
 This is the one place lorb deliberately *diverges* from the original,

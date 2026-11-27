@@ -16,6 +16,8 @@
 
 #include "lob.h"
 #include "t_assert.h"
+#include "xtc_alloc_audit.h"
+#include "xtc_runtime.h"
 
 /* Helper: compare a traversal against an expected int array. */
 static void
@@ -555,6 +557,49 @@ test_stop_and_stop_limit_same_level(lob_book_t *b)
 
 typedef void (*case_fn)(lob_book_t *);
 
+/*
+ * Churn `rounds` orders through one price level, each added and then
+ * cancelled, and report the live allocation count afterwards.  Every
+ * cancel removes two chash entries (the order id and the emptied price
+ * level), and a removed node is reclaimed only when a writer advances
+ * the RCU epoch past it -- so if the engine stops doing that, this count
+ * climbs by a node per round for as long as the book runs.
+ */
+static size_t
+live_after_churn(lob_book_t *b, int rounds)
+{
+	size_t n = 0;
+	int i;
+
+	for (i = 0; i < rounds; i++) {
+		lob_add_limit_order(b, 1000 + i, true, 10, 50);
+		lob_cancel_limit_order(b, 1000 + i);
+	}
+	xtc_alloc_audit_stats(&n, NULL);
+	return n;
+}
+
+/*
+ * The engine's allocation high-water mark must not depend on how long
+ * it has been running.  Measure the live count after one batch of churn
+ * and after twenty more; the difference bounds what the run retained.
+ * Each round can leave at most the auditor's own per-round noise, so
+ * budget a few allocations per round rather than zero.
+ */
+static void
+test_steady_allocation(lob_book_t *b)
+{
+	size_t first, last;
+	int r;
+
+	ASSERT(xtc_runtime_set_alloc_audit(1) == 0);
+	first = live_after_churn(b, 200);
+	for (r = 0; r < 20; r++)
+		last = live_after_churn(b, 200);
+	ASSERT(xtc_runtime_set_alloc_audit(0) == 0);
+	ASSERT(last <= first + 20u * 4u);
+}
+
 static void
 run(const char *name, case_fn fn)
 {
@@ -605,6 +650,7 @@ main(void)
 	RUN(test_stop_limit_partial_to_market);
 	RUN(test_stop_limit_to_limit);
 	RUN(test_stop_and_stop_limit_same_level);
+	RUN(test_steady_allocation);
 	printf("all lorb tests passed\n");
 	return 0;
 }
