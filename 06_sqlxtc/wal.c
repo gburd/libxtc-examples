@@ -1031,23 +1031,120 @@ wal_walk_bad(const char *dir, uint32_t seg, const char *why)
 }
 
 /*
- * Is the newest segment's stop at `off` a TORN TAIL (what a crash or a
- * kill leaves) rather than damage in the middle of the log?
+ * The unit a storage device persists atomically, and the unit this file
+ * reasons about a torn write in: 512 bytes, the smallest sector any
+ * device we target writes.  A device whose real sector is larger still
+ * persists each 512-byte piece of it all-or-nothing, so the smaller unit
+ * is the safe one to use (etcd's minSectorSize, for the same reason).
+ */
+#define WAL_SECTOR 512u
+
+/*
+ * Does the failing frame's extent [off, next) carry the image of an
+ * INTERRUPTED WRITE rather than of damage at rest?
+ *
+ * The test is etcd's (decoder.isTornEntry): take the 512-byte sectors of
+ * the FILE that the extent falls in, and ask of each whether the extent's
+ * bytes inside it are all zero.  One such sector says the write that
+ * should have put the frame there did not reach it, which is a tear.  The
+ * intersection is what matters, not the whole sector: a tear can leave
+ * the whole of a short frame inside the zeroed tail of one sector while
+ * the next frame starts in the sector after it.
+ *
+ * 1 (a tear) or 0 (damage, including a read error, since bytes that
+ * cannot be read cannot be shown to be zero).
+ */
+static int
+wal_gap_has_zero_sector(int fd, off_t off, off_t next)
+{
+	uint8_t buf[WAL_SECTOR];
+	off_t s, a, b;
+	ssize_t n;
+	size_t i;
+
+	for (s = off - off % (off_t)WAL_SECTOR; s < next;
+	    s += (off_t)WAL_SECTOR) {
+		a = s > off ? s : off;
+		b = s + (off_t)WAL_SECTOR < next ? s + (off_t)WAL_SECTOR : next;
+		do {
+			n = pread(fd, buf, (size_t)(b - a), a);
+		} while (n < 0 && errno == EINTR);
+		if (n != b - a)
+			return 0;
+		for (i = 0; i < (size_t)n && buf[i] == 0; i++)
+			;
+		if (i == (size_t)n)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Is the newest segment's stop at `off` a TORN TAIL (what a crash, a kill
+ * or a power cut leaves) rather than damage in the middle of the log?
  *
  * The frame at `off` did not check, so the scan would end the log there
  * and every commit past it would be silently dropped.  That is right for
  * a torn tail: the writer's last write was interrupted, so what follows
- * is the preallocated zeros, or the prefix of one write whose own last
- * frame is incomplete.  It is wrong for damage at rest (a flipped byte,
- * a bad block): the frames after the damaged one are whole, and they
- * hold commits this store acknowledged.
+ * is the preallocated zeros, or the sectors of one write that the device
+ * did persist.  It is wrong for damage at rest (a flipped byte, a bad
+ * block): the frames after the damaged one are whole, and they hold
+ * commits this store acknowledged.
  *
- * The two are told apart by the log itself.  The damaged frame would
- * have carried LSN `last + 1`, so the next frame carries `last + 2`: if
- * a COMPLETE frame with that LSN is anywhere past `off`, the log goes on
- * and this is damage.  The LSN is the frame's first 8 bytes, so the
- * search is a memory scan for those bytes with a checksum check per hit,
- * and a hit by chance inside a body costs only that check.
+ * The two are told apart by the log itself, in two steps.  First, where
+ * does the failing frame end?  It would have carried LSN `last + 1`, so
+ * the frame after it carries `last + 2`: the search is for those 8 bytes
+ * (a frame's first field) with a checksum check per hit, so a hit by
+ * chance inside a body costs only that check.  Nothing but zeros past
+ * `off` ends it at once, which is the usual tail after a crash and after
+ * a clean close (the preallocated region).  With no complete `last + 2`
+ * frame anywhere past `off`, nothing acknowledged follows and the stop is
+ * a tail.
+ *
+ * Second, with a complete `last + 2` frame at `h`, the failing frame's
+ * true extent is [off, h), and the stop is a tear exactly when some
+ * 512-byte sector of the file has its bytes inside that extent all zero
+ * (wal_gap_has_zero_sector).  Otherwise it is damage and the caller
+ * refuses the log.
+ *
+ * That is sound here because of three properties of this writer:
+ *
+ *   1. A device persists a sector all or nothing, so a byte of the
+ *      failing frame that is wrong lies in a sector the write did not
+ *      reach.
+ *   2. Every byte of the log is written exactly once, and nothing past
+ *      the durable end is ever non-zero.  A segment file is created with
+ *      O_TRUNC and its header block zero-filled before it takes a frame;
+ *      the open truncates a torn tail away before appending; wal_prealloc
+ *      writes zeros ahead of the end; the direct-I/O paths zero the tail
+ *      of their last block (wal_write_dio, wal_write_big_dio,
+ *      wal_dio_setup); a big record's own writes (wal_write_big) only
+ *      extend the file, where unwritten bytes are a hole and read as
+ *      zeros.  The only rewrite is the direct-I/O path's first block,
+ *      written back with the same values its durable bytes already hold.
+ *      So a sector the write did not reach reads as zeros.
+ *   3. At most one write is in flight over the log's end: a flush runs
+ *      only as the leader (w->flushing, taken under fl_mu), and the
+ *      direct writer of a big record and a segment roll each take the
+ *      direct flag AND the leadership and make everything reserved
+ *      durable first.  On the O_DSYNC fd this writer uses, a write
+ *      returns only once it is durable, so the interrupted write is the
+ *      only one whose sectors can be missing.  (On a filesystem without
+ *      O_DSYNC the flush's own writes stay buffered until its fdatasync,
+ *      so more than one may be unpersisted; property 2 covers that, since
+ *      each of those bytes is still written once and was zero before.)
+ *
+ * So a power cut inside one group-commit write, whose several KB the
+ * device may persist out of order, leaves a zeroed sector in the frame
+ * that failed, and the open ends the log there -- none of those frames
+ * was acknowledged, because the write never returned.
+ *
+ * THE LIMIT: damage at rest that happens to zero a whole sector, or to
+ * flip a byte inside a sector-aligned run of zeros within a record's
+ * body, reads as a tear, so the log ends there and the acknowledged
+ * commits after it are dropped silently.  That is the behaviour this
+ * check replaced, now confined to those two shapes.  A device that tears
+ * INSIDE a sector breaks property 1 and so breaks the test.
  *
  * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
  * refuses the log).  A read error reads as damage, since an unreadable
@@ -1081,7 +1178,8 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize)
 				continue;
 			if (wal_frame_ok(fd, at + (off_t)i, fsize, &lsn, &len) &&
 			    lsn == next)
-				return 0;            /* the log goes on: damage */
+				return wal_gap_has_zero_sector(fd, off,
+				    at + (off_t)i);
 		}
 		/* Overlap, so a pattern across the window boundary is seen. */
 		at += n - (off_t)(sizeof pat - 1);
@@ -1152,7 +1250,8 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	k->end = off;
 	/* Only the newest segment may end before its last byte in anything
 	 * but zeros (a roll waits until the old segment is durable), and only
-	 * when nothing whole lies past the frame it ends at. */
+	 * when nothing whole lies past the frame it ends at, or that frame's
+	 * own bytes carry the image of an interrupted write. */
 	if (rc == XTC_OK && !k->stopped && !newest && !wal_zero_from(fd, off))
 		rc = wal_walk_bad(k->dir, seg, "a damaged frame before the "
 		    "end of an older segment");

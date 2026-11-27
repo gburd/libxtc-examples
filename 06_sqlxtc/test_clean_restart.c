@@ -32,6 +32,12 @@
  *	    this is damage at rest and not the torn tail a crash leaves; it
  *	    is refused, twice, with the segment unchanged, rather than the
  *	    log being cut there and the commits after it dropped;
+ *	  - zero one 512-byte file-aligned sector inside a frame, leaving
+ *	    the later frames whole: that is what a power cut inside one
+ *	    group-commit write leaves, none of it acknowledged, so the open
+ *	    succeeds and keeps exactly the commits before the hole, twice,
+ *	    both for a sector inside a long frame and for a short frame
+ *	    lying wholly in a sector's zeroed tail;
  *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace,
  *	    xstore_checkpoint_wal, xstore_fuzzy_checkpoint) refuses the
  *	    engine's store without writing the page file, and the store
@@ -326,6 +332,126 @@ mid_flip(const char *path, int pct)
 	t_store_rm(path);
 }
 
+/*
+ * The image a POWER CUT leaves (the lead's decision on REVIEW-phaseb
+ * S6(c)).  One group-commit flush is one write of several KB, and
+ * neither buffered writeback nor a multi-block direct write promises
+ * the device persists its sectors in order: a cut mid-write can leave a
+ * LATER sector of the batch durable and an earlier one not.  The frame
+ * in the sector that did not land stops checking, whole frames follow
+ * it, and nothing in the write was acknowledged, because the write
+ * never returned.  So this must NOT be refused as damage: the open
+ * keeps the commits before the hole, drops the rest, and a second open
+ * agrees.
+ *
+ * `tail` picks the shape.  0: a whole 512-byte file-aligned sector
+ * inside one long frame past the middle of the log.  1: the harder one,
+ * a short frame lying wholly inside a sector's zeroed tail, with the
+ * next frame starting in the sector after it, which only the
+ * intersection rule catches.  The commits are sized to make the
+ * alignment: `base` is one frame's overhead, measured from the log, so
+ * a value length can be chosen to land a frame's end exactly on a
+ * sector boundary.
+ */
+#define PC_ROWS 400
+
+static void
+power_cut(const char *path, int tail)
+{
+	static const uint8_t zeros[512];
+	char wal[300], seg[700], sql[1500], val[1300];
+	off_t ends[PC_ROWS], e = 0, stop = 0, next = 0, zat, s;
+	sx_db *h = NULL;
+	long base = 0, want;
+	int i, fd, rfd, keep = 0, tuned, len;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)", NULL) ==
+	    SX_OK);
+	snprintf(seg, sizeof seg, "%s/wal-%08u.log", wal, 1u);
+	CK((rfd = open(seg, O_RDONLY)) >= 0);
+	if (rfd < 0)
+		return;
+	for (i = 0; i < PC_ROWS; i++) {
+		len = tail ? 64 : 1100;
+		tuned = 0;
+		/* The next frame would end at e + base + len: pick len so
+		 * that lands on a sector boundary, leaving the frame inside
+		 * that sector's tail. */
+		if (tail && stop == 0 && i >= 2 && base > 0) {
+			want = 512 - (long)(e % 512);
+			if (want > base && want < 512) {
+				len = (int)(want - base);
+				tuned = 1;
+			}
+		}
+		memset(val, 'x', (size_t)len);
+		val[len] = '\0';
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%s')",
+		    i, val);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		ends[i] = e = live_end(rfd);
+		if (i == 1)
+			base = (long)(ends[1] - ends[0]) - 64;
+		if (tuned && e % 512 == 0 && e - ends[i - 1] < 512) {
+			stop = ends[i - 1];
+			next = e;
+		}
+	}
+	close(rfd);
+	sx_close(h);
+	/* A crash, so every frame of the log is a commit the open replays. */
+	sx_storage_abandon();
+
+	CK((fd = open(seg, O_RDWR)) >= 0);
+	if (fd < 0)
+		return;
+	if (tail) {
+		CK(stop != 0 && next - stop < 512);
+		zat = next - 512 > stop ? next - 512 : stop;
+	} else {
+		stop = ends[PC_ROWS / 2 - 1];
+		next = ends[PC_ROWS / 2];
+		s = stop + (512 - stop % 512) % 512;
+		CK(s + 512 <= next);     /* a whole sector inside the frame */
+		zat = s;
+		next = s + 512;
+	}
+	CK(pwrite(fd, zeros, (size_t)(next - zat), zat) ==
+	    (ssize_t)(next - zat));
+	close(fd);
+	for (i = 0; i < PC_ROWS; i++)
+		if (ends[i] <= stop)
+			keep++;
+
+	for (i = 0; i < 2; i++) {
+		char msg[1024];
+		int rc = open_msg(path, msg, sizeof msg);
+		/* The loss this guards against: a routine power cut reads as
+		 * damage and the whole store needs a backup. */
+		CK(rc == SX_OK);
+		if (rc != SX_OK) {
+			printf("  a power cut (%s): REFUSED: %s",
+			    tail ? "a frame in a sector's zeroed tail" :
+			    "a zeroed sector inside a frame", msg);
+			break;
+		}
+		CK(count_rows() == keep);
+		CK(sx_storage_close() == SX_OK);
+	}
+	if (i == 2)
+		printf("  a power cut (%s): opened twice, keeping the %d "
+		    "commits before the hole of %d\n",
+		    tail ? "a frame in a sector's zeroed tail" :
+		    "a zeroed sector inside a frame", keep, PC_ROWS);
+	t_store_rm(path);
+}
+
 /* Open `path` twice with its row log gone: both opens must refuse, and
  * neither may change the page file (size, mtime) or create the WAL
  * directory.  `what` names the case. */
@@ -578,6 +704,8 @@ main(void)
 	mid_flip(path, 25);
 	mid_flip(path, 50);
 	mid_flip(path, 75);
+	power_cut(path, 0);
+	power_cut(path, 1);
 	old_format(path);
 	run_missing(path);
 	old_page_file(path);
