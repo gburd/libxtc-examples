@@ -18,9 +18,8 @@
  *	           hot set claimed to be far larger than any pool (the cap,
  *	           through the same arithmetic the open uses).
  *	  warn     an explicit --storage-frames below the store's pages and
- *	           runs logs one line naming both sizes and the number of
- *	           frames that would hold the store, and only then: a pool
- *	           at or above the store says nothing.
+ *	           runs logs one line naming both sizes in pages, and only
+ *	           then: a pool at or above the store says nothing.
  *	  hot      the hot set is the page file plus the run files, not the
  *	           WAL segments: a store whose log holds much more than its
  *	           runs is sized from the runs.
@@ -200,8 +199,9 @@ check_warn(const char *path, unsigned int frames, int expect,
 	if (expect) {
 		char need[64];
 		CK(strstr(msg, "below this store's") != NULL);
-		/* It names the frames that would hold the whole store. */
-		snprintf(need, sizeof need, "%llu frames would hold",
+		/* It names the pages the store holds, so the operator can
+		 * size by them. */
+		snprintf(need, sizeof need, "%llu pages of rows and indexes",
 		    (unsigned long long)((hot + PAGE_SZ - 1) / PAGE_SZ));
 		CK(strstr(msg, need) != NULL);
 	} else {

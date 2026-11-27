@@ -797,18 +797,20 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * the store needs, so the operator can see the one from the other. */
 	g_pool_hot = sx_hot_set_bytes(dpath, g_xwal_path);
 	if (n_frames > 0) {
+		uint64_t need = (g_pool_hot + o.page_size - 1) / o.page_size;
 		o.n_frames = n_frames;
 		g_pool_auto = 0;
-		if ((uint64_t)n_frames * o.page_size < g_pool_hot)
-			fprintf(stderr, "sqlxtc: --storage-frames=%u is %llu MiB, "
-			    "below this store's %llu MiB of pages and runs: reads "
-			    "will evict; %llu frames would hold all of it\n",
-			    n_frames,
+		/* Named in pages, not MiB: a pool a little under a small store
+		 * rounds to the same MiB figure on both sides, and a warning
+		 * that reads "2 MiB, below this store's 2 MiB" tells the
+		 * operator nothing.  The KiB of each is there to size by. */
+		if ((uint64_t)n_frames < need)
+			fprintf(stderr, "sqlxtc: --storage-frames=%u (%llu KiB) is "
+			    "below this store's %llu pages of rows and indexes "
+			    "(%llu KiB): reads will evict\n", n_frames,
 			    (unsigned long long)((uint64_t)n_frames *
-			    o.page_size >> 20),
-			    (unsigned long long)(g_pool_hot >> 20),
-			    (unsigned long long)((g_pool_hot + o.page_size - 1) /
-			    o.page_size));
+			    o.page_size >> 10), (unsigned long long)need,
+			    (unsigned long long)(g_pool_hot >> 10));
 	} else {
 		o.n_frames = sx_pool_frames(g_pool_hot, o.page_size);
 		g_pool_auto = 1;
