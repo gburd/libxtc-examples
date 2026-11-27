@@ -729,10 +729,17 @@ begin_op(lob_book_t *b)
 	 * a writer advances the epoch past every reader that could still be
 	 * walking it, so an engine that never calls synchronize grows by one
 	 * node per cancelled order and per emptied price level for as long
-	 * as it runs.  Here that is free: the engine is single-threaded and
-	 * holds no read-side across an op, so the scan finds no reader and
-	 * returns at once.  Every public op passes through begin_op,
-	 * including the ones that return early without reaching end_op.
+	 * as it runs.  Every public op passes through begin_op, including
+	 * the ones that return early without reaching end_op.
+	 *
+	 * Here the call is cheap but not free.  The engine is
+	 * single-threaded and holds no read-side across an op, so the
+	 * registry scan finds no reader and returns at once -- which still
+	 * costs about 7% of throughput and 8% of the median op on one
+	 * pinned core, and buys a p999 about 39% better plus a flat
+	 * allocation profile.  The tail improves because the retirements
+	 * are what grow the allocator's and the hash buckets' working set.
+	 * driver.c reports both halves.
 	 */
 	xtc_rcu_synchronize();
 	b->executed_orders_count = 0;

@@ -183,9 +183,27 @@ The same contract has a second half that is easy to miss: a node
 `xtc_rcu_retire`, and only a writer's `xtc_rcu_synchronize` reclaims it.
 A cancelled order and an emptied price level each remove an entry, so an
 engine that never calls synchronize grows without bound.  `begin_op`
-calls it once per public op, which costs nothing here (no reader to wait
-for) and holds the live allocation count flat; `test_lob`'s
-`test_steady_allocation` asserts that.
+calls it once per public op, which holds the live allocation count flat;
+`test_lob`'s `test_steady_allocation` asserts that.
+
+That call is not free, and the trade is worth seeing.  Four interleaved
+1M-order runs on one pinned core (`taskset -c 8 ./lorb 1000000 11000 7`,
+medians of four):
+
+| | without the synchronize | with it |
+|---|---|---|
+| throughput | 1.94 M orders/s | 1.80 M orders/s (-7%) |
+| p50 | 364 ns | 394 ns (+8%) |
+| p99 | 1419 ns | 1368 ns (flat) |
+| p999 | 4563 ns | 2774 ns (-39%) |
+
+So the reclamation costs about 7% of throughput and 8% of the median op,
+and buys a p999 about 39% better.  The tail is where the retirements
+hurt: left unreclaimed they grow the allocator's and the hash buckets'
+working set, and the slow op is the one that pays for it.  For an engine
+that must bound its worst case rather than maximise its average, that
+is the right side of the trade; an engine tuned the other way would
+batch the synchronize across several ops instead of calling it on each.
 
 **Correct AVL delete + O(log M) edge recompute (a fix, not a port).**
 This is the one place lorb deliberately *diverges* from the original,
