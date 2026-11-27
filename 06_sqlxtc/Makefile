@@ -184,7 +184,7 @@ clean:
 	rm -f test_redo_page
 	rm -f test_inplace_redo
 	rm -f test_fuzzy_checkpoint
-	rm -f test_clean_restart test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_run_damage test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
+	rm -f test_clean_restart test_close_kill test_dw_fail test_page_checksum test_page_cksum_more test_page_eio test_page_enospc test_run_damage test_flush_fail test_open_bounded test_page_prealloc test_close_prune test_gc_index
 	rm -f test_steal
 	rm -f test_steal_page
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_wal_get_tail test_idx_trust test_crash_oracle
@@ -1579,6 +1579,16 @@ test_flush_fail: test_flush_fail.c $(ENGINE_NATIVE)
 
 test-flush-fail: test_flush_fail
 	TMPDIR=$${TMPDIR:-/tmp} ./test_flush_fail
+
+# A SIGKILL inside the clean close (REVIEW-phaseb S6): the store comes
+# back from every step of the close's flush with every acknowledged row,
+# and the log tail the close records is the end after its flush.
+test: test-close-kill
+test_close_kill: test_close_kill.c $(ENGINE_NATIVE)
+	$(CC) $(CFLAGS) -o $@ test_close_kill.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+test-close-kill: test_close_kill
+	TMPDIR=$${TMPDIR:-/tmp} ./test_close_kill
 
 # An open's memory is bounded by the row log's nursery, not the table.
 test: test-open-bounded

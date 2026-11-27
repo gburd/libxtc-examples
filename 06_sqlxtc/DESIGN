@@ -494,6 +494,9 @@ which the agent harness cannot drive safely):
     in-place physiological recovery.
   - test_clean_restart / test_steal -- the clean-restart fast path and
     a large transaction that spills to disk and is undone on crash.
+  - test_close_kill -- a SIGKILL at each step of the clean close's
+    nursery flush (every acknowledged row recovers), and the log tail
+    the close records being the end after that flush.
   - test_bufmgr / test_bufmgr_mt / test_scan_resist / test_persist /
     test_cursor_resume -- the buffer manager single- and
     multi-threaded, scan resistance, superblock persistence, and the
