@@ -359,6 +359,20 @@ void bm_seal_page(const bm_t *bm, void *page, bm_pid_t pid);
  * eviction). */
 void bm_unfix(bm_t *bm, bm_frame_t *frame, int mark_dirty);
 
+/*
+ * Release a frame the caller holds LATCHED and modified: take the dirty
+ * edge first, while the latch still keeps other writers out, then
+ * unlatch and unpin.  Equivalent to bm_unlatch + bm_unfix(..., 1)
+ * except for the order, which matters: the dirty edge writes the page's
+ * LSN field into the page bytes, so taking it after the unlatch races
+ * another writer who has by then latched the same page (the write is
+ * the same 8 bytes, so it is a torn LSN, harmless only while page LSNs
+ * go unread -- the server does not use the in-place recovery that reads
+ * them).  Every site that modified a latched page uses this; a site
+ * that modified nothing still uses bm_unlatch + bm_unfix(..., 0).
+ */
+void bm_unlatch_dirty(bm_t *bm, bm_frame_t *frame, int mark_dirty);
+
 /* Stamp a latched frame's page LSN with the current bm_set_lsn value
  * NOW (unconditionally, even if already dirty) and ensure it is marked
  * dirty, so a structure-modification can log the page's after-image

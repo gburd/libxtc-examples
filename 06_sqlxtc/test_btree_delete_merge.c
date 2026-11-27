@@ -638,6 +638,12 @@ test_concurrent_merge(void)
 	bo.page_size = 512;       /* tiny pages: many leaves, frequent merges */
 	bo.n_frames = 48;
 	bo.cool_pct = 25;
+	/* ARIES page LSNs on, as the engine configures them, so the
+	 * clean->dirty edge writes the page's LSN field into the page bytes:
+	 * a merge that takes that edge after unlatching a node writes them
+	 * while another writer holds the node latched (REVIEW-phaseb S5).
+	 * At lsn_off's default of -1 the edge touches no page byte. */
+	bo.lsn_off = 0;           /* btnode's page_lsn is its first field */
 	CHECK(bm_create(&bo, &g_cm_bm) == XTC_OK, "bm_create cmerge");
 	CHECK(bt_open(g_cm_bm, &g_cm_bt) == XTC_OK, "bt_open cmerge");
 	xtc_atomic_store_i32(&g_cm_dup, 0, xtc_mo_seq_cst);

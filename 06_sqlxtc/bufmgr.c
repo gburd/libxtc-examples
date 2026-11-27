@@ -2595,6 +2595,20 @@ bm_unfix(bm_t *bm, bm_frame_t *frame, int mark_dirty)
 }
 
 void
+bm_unlatch_dirty(bm_t *bm, bm_frame_t *frame, int mark_dirty)
+{
+	if (frame == NULL) return;
+	/* The edge under the latch: it stamps the page LSN into the page,
+	 * and the latch is what keeps another writer from stamping the same
+	 * field at the same moment. */
+	if (mark_dirty)
+		mark_dirty_edge(bm, frame);
+	bm_unlatch(frame);
+	xtc_atomic_store_i32(&frame->ref, 1, xtc_mo_relaxed);
+	unpin_frame(bm, frame);
+}
+
+void
 bm_predirty(bm_t *bm, bm_frame_t *frame)
 {
 	bm_pid_t pid;
@@ -2667,11 +2681,10 @@ bm_apply_page_image(bm_t *bm, bm_pid_t pid, const void *image, uint32_t image_le
 	memcpy(&in_image, (const uint8_t *)image + bm->lsn_off, sizeof in_image);
 	if (in_image > on_disk) {
 		memcpy(bm_page(f), image, bm->page_size);   /* redo this page */
-		/* bm_unfix stamps page_lsn = cur_lsn on the clean->dirty edge;
-		 * point it at the image's own LSN so the stamp preserves it. */
+		/* The dirty edge stamps page_lsn = cur_lsn; point it at the
+		 * image's own LSN so the stamp preserves it. */
 		xtc_atomic_store_u64(&bm->cur_lsn, in_image, xtc_mo_relaxed);
-		bm_unlatch(f);
-		bm_unfix(bm, f, 1);                          /* dirty: write it back */
+		bm_unlatch_dirty(bm, f, 1);                  /* dirty: write it back */
 		return 1;
 	}
 	bm_unlatch(f);
@@ -2698,13 +2711,12 @@ bm_apply_page_image_at(bm_t *bm, bm_pid_t pid, const void *image,
 		memcpy(bm_page(f), image, bm->page_size);   /* redo this page */
 		/* Stamp the page LSN field = the record's LSN so a re-run gates
 		 * to a no-op and the write-ahead hook flushes through a real,
-		 * durable WAL LSN.  Also point cur_lsn there so bm_unfix's
-		 * clean->dirty edge preserves it. */
+		 * durable WAL LSN.  Also point cur_lsn there so the dirty edge
+		 * preserves it. */
 		memcpy((uint8_t *)bm_page(f) + bm->lsn_off, &apply_lsn,
 		    sizeof apply_lsn);
 		xtc_atomic_store_u64(&bm->cur_lsn, apply_lsn, xtc_mo_relaxed);
-		bm_unlatch(f);
-		bm_unfix(bm, f, 1);                          /* dirty: write it back */
+		bm_unlatch_dirty(bm, f, 1);                  /* dirty: write it back */
 		return 1;
 	}
 	bm_unlatch(f);
