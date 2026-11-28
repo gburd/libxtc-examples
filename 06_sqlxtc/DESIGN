@@ -332,7 +332,31 @@ empty page file starts a new store.  A store from before the row log
 naming that format, changes nothing, and does not convert it.  A page
 file of that format put beside a row-log directory is refused as one
 (its superblock's word 4 is set), not taken for a log missing its
-segments.
+segments.  A frame of the newest segment that does not check with
+whole frames of the log behind it is refused too: the start separates a
+torn write from damage at rest by asking whether some 512-byte
+file-aligned sector of the failing frame's extent is all zero, which
+means the write never reached it (so nothing past it was acknowledged,
+and the log ends there), where an extent written whole and then
+changed is damage and refuses the store rather than drop the commits
+behind it.
+
+The limit of that rule, with the frequency measured: a frame whose row
+legitimately holds an all-zero sector reads as torn however it was
+damaged, so a single flipped bit there ends the log at that frame.  It
+covers 0 of 115,268 frames of text and short-row logs, and 81 to 99.5%
+of frames on rows holding a zero-padded fixed-width binary value or an
+all-zero BLOB over about a kilobyte, where one flipped bit after a
+crash drops every commit after that frame (49, 99 or 149 of 200 acked
+rows served, for a flip a quarter, half or three quarters in).  That
+is what the one-file log of v2026.11.23 and earlier does for EVERY
+payload; after a clean close this format refuses the store instead
+(the close records the log's tail), and the open logs the frames it
+discarded at WARN.  Closing it needs per-sector evidence in the frame
+(a frame-header checksum cannot: the torn image and the flipped-bit
+image have byte-identical valid headers), so phase (c)/(d) gives the
+writer a guaranteed non-zero marker byte per 512-byte sector, which
+makes an all-zero sector mean "unwritten" by construction.
 
 What an operator does after a refusal.  The refusal names its cause
 and leaves every file as it was, so each step below can be tried and
@@ -353,7 +377,10 @@ does not open, or a run page that fails its checksum, is named in the
 refusal or the error (DIR/rl-N.run): the run holds the only copy of
 its rows, no restart repairs it, and the step is to restore that file
 from a backup, or there is no salvage (as for a lost boundary
-segment).
+segment).  A frame refused as damage at rest in the newest segment:
+restore that segment from a backup; there is no supported step for
+accepting the loss of the commits from the damaged frame on, so the
+alternative is to move the store aside and start a new one.
 
 A failed or short log write or fdatasync fail-stops the log: every
 commit in that batch gets XTC_E_IO (the client sees an I/O error), and

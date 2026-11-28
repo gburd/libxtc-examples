@@ -1139,12 +1139,21 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  * that failed, and the open ends the log there -- none of those frames
  * was acknowledged, because the write never returned.
  *
- * THE LIMIT: damage at rest that happens to zero a whole sector, or to
- * flip a byte inside a sector-aligned run of zeros within a record's
- * body, reads as a tear, so the log ends there and the acknowledged
- * commits after it are dropped silently.  That is the behaviour this
- * check replaced, now confined to those two shapes.  A device that tears
- * INSIDE a sector breaks property 1 and so breaks the test.
+ * THE LIMIT: a frame whose extent legitimately holds an all-zero sector
+ * -- because the row it carries does -- reads as a tear however it was
+ * damaged, so one flipped bit in it ends the log there and the
+ * acknowledged commits after it are dropped silently.  That is the
+ * behaviour this check replaced, now confined to that shape.  It is not
+ * rare for every payload: measured over real logs, 0 of 115,268 frames
+ * of text and short rows hold such a sector, against 81 to 99.5% of
+ * frames on rows holding a zero-padded fixed-width binary value or an
+ * all-zero BLOB over about a kilobyte.  Closing it needs per-sector
+ * evidence in the frame, which a header checksum cannot give (the torn
+ * image and the flipped-bit image have byte-identical valid headers);
+ * storage phase (c)/(d) gives the writer a guaranteed non-zero marker
+ * byte per sector, which makes an all-zero sector mean "unwritten" by
+ * construction.  A device that tears INSIDE a sector breaks property 1
+ * and so breaks the test.
  *
  * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
  * refuses the log).  A read error reads as damage, since an unreadable
