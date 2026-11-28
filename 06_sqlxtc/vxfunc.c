@@ -10,7 +10,7 @@
  *	Meeus julian-day conversion, modifier grammar, strftime set); the
  *	printf and quote/hex/char/concat semantics follow SQLite's printf.c
  *	and func.c.  Every behaviour here is differential-tested against
- *	python's sqlite3 (3.46) by test/sqlxtc/test_sqlxtc_compat.py.
+ *	python's sqlite3 (3.46) by test/test_sqlxtc_compat.py.
  *
  *	random() and randomblob(N) draw from xtc_rand_u64, which replays
  *	from the run's seed under the simulator (its per-thread stream is

@@ -112,7 +112,7 @@ sqlxtc-server-plant: $(filter-out xstore.o,$(OBJS)) xstore.plant.o $(LIME_OBJ) $
 xstore.plant.o: xstore.c
 	$(CC) $(CFLAGS) -DSQLXTC_TEST_PLANT -c -o $@ xstore.c
 
-# The io soak (test/sqlxtc/test_sqlxtc_iosoak.sh), and its negative
+# The io soak (test/test_sqlxtc_iosoak.sh), and its negative
 # control: with the planted lost write armed the soak must FAIL.
 .PHONY: soak soak-plant
 soak: $(TARGET)

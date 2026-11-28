@@ -6847,7 +6847,7 @@ xstore_intent_deadlocks(void)
  * sqlxtc-server-plant (make sqlxtc-server-plant), never into the server:
  * SQLXTC_PLANT_DROP=N reports every Nth autocommit row write applied
  * without writing it (a lost acknowledged write).
- * test/sqlxtc/test_sqlxtc_iosoak.sh must fail on it. */
+ * test/test_sqlxtc_iosoak.sh must fail on it. */
 static unsigned long g_plant_drop_n;
 static int
 xs_plant_drop(void)

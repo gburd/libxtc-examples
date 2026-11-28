@@ -3,18 +3,18 @@ sqlxtc -- design
 ==============================================================================
 
 This is the in-depth design document for examples/06_sqlxtc, a
-networked, concurrent SQL database engine built on libxtc.  README is
-the operator's guide (build, run, flags, tests); this document explains
-why the pieces are shaped the way they are.
+networked, concurrent SQL database engine built on libxtc.  README
+holds the measured SQL-dialect and index material; `sqlxtc-server
+--help` is the flag reference.  This document explains why the pieces
+are shaped the way they are.
 
-Three companion deep-dives live in ../../docs/:
+Two companion documents ship in ../../docs/:
 
-    the design notes    the from-scratch storage engine
-    the design notes      the vectorized executor
-    the design notes   MVCC, isolation, and SSI
-    the design notes        the write-ahead log and ARIES recovery
-    the design notes the clean-slate direction this example took
-    M_SQLXTC_EXCISION_PLAN.md  the record of removing SQLite
+    examples/sqlxtc.md  the storage engine, the executor, MVCC and the
+                        on-disk format, with the measurement behind
+                        each design choice
+    KNOWN_ISSUES.md     this engine's deliberate trade-offs and what
+                        each one costs
 
 
 ------------------------------------------------------------------------------
@@ -117,6 +117,14 @@ is a hand-rolled encoder/decoder with no JSON-library dependency,
 because the protocol surface is small and a network-facing parser must
 be auditable.  Bound parameters of every value type are supported:
 integer, real, text, NULL, and blob (hex or base64 on the wire).
+
+Two requests are answered by the connection itself, before the SQL
+engine sees them (conn.c), because each reports on the server rather
+than on the data: "SHOW PROCESSES" lists the procs (admin.c), and
+"SHOW STORAGE" answers one row -- nursery_rows, runs, flushes -- from
+sx_storage_rowlog_stats, so a bench or an operator can state the row
+log's shape beside a number.  Both are matched case-insensitively on
+the trimmed request text.
 
 The protocol is intentionally minimal: it demonstrates the
 per-connection proc pattern and the engine facade without the weight of
@@ -226,10 +234,25 @@ Page reads and writes are submitted to xtc_aio (io_uring on Linux,
 kqueue file-AIO on the BSDs, the blocking pool elsewhere), so the
 reactor thread never blocks on disk: the calling fiber parks until the
 completion arrives and the loop keeps serving peers.  With adaptive
-writeback the trickler tunes its pacing with xtc_dio_sched.  A double-write
-buffer guards against torn pages: a page is written to the double-write
-area and fsynced before it overwrites its home location, so a crash
-mid-write can always be repaired during recovery.
+writeback the trickler tunes its pacing with xtc_dio_sched.
+
+The pool's size is chosen at the open: an explicit --storage-frames is
+used as given, and without one the engine takes a quarter of the bytes
+of the page file and the run files, bounded by a quarter of
+xtc_mem_max() and by 1 GiB of frames, floored at 256 pages (engine.c
+has the rule and the reason for each bound).
+
+The pool runs with its double-write ring OFF (bm_opts_t.double_write =
+0).  The ring writes a page into a separate area and fsyncs it before
+overwriting the page's home, so a crash mid-write can be repaired; but
+this engine trusts the page file only after a clean close and rebuilds
+it from the row log after a crash, so a torn page is never read, and
+the ring cost an fsync per page write-back to protect nothing.  It
+stays in bufmgr for the legacy in-place recovery path (6.3), which does
+trust the page file.  What guards a page the engine does read is the
+page's own checksum: a CRC32C of its bytes and its page id in the node
+header, checked on every read from disk before the page is used for
+anything.
 
 The per-frame content latch is an xtc_arwlock.
 
@@ -365,9 +388,13 @@ What an operator does after a refusal.  The refusal names its cause
 and leaves every file as it was, so each step below can be tried and
 undone.  A <store>-wal directory that is missing, or has no MANIFEST:
 put it back (from wherever it went, or a backup) and the store opens
-with every row.  To accept the loss instead, remove the page file: an
-absent page file starts a new, empty store, since the rows were in the
-directory.  A clean-closed store whose log ends short of the tail its
+with every row.  To accept the loss instead, move the page file AND
+the directory aside together, and start a new store.  Removing the
+page file alone is not enough when the directory is still there with
+run files in it: a directory whose MANIFEST no longer names its runs is
+refused in its own right ("MANIFEST is missing but the directory holds
+N run files"), because those runs hold rows that nothing can reach
+without it.  A clean-closed store whose log ends short of the tail its
 close recorded: restore the missing segments, or, to accept losing the
 commits in them, truncate the page file to 0 bytes; the open then
 rebuilds it from the row log that is left and runs with what that log
@@ -522,11 +549,23 @@ which the agent harness cannot drive safely):
   - test_recover_undo / test_redo_page / test_inplace_redo --
     the ARIES undo pass with CLRs, page-LSN-gated redo, and end-to-end
     in-place physiological recovery.
-  - test_clean_restart / test_steal -- the clean-restart fast path and
-    a large transaction that spills to disk and is undone on crash.
+  - test_clean_restart / test_steal -- the clean restart, each refusal
+    an open can raise (a log short of the tail the close recorded, an
+    older store's one-file log, damage at rest inside the newest
+    segment, a power cut's torn write), and a large transaction that
+    spills to disk and is undone on crash.
   - test_close_kill -- a SIGKILL at each step of the clean close's
     nursery flush (every acknowledged row recovers), and the log tail
     the close records being the end after that flush.
+  - test_rowlog / test_keydir / test_run / test_run_damage -- the row
+    log over its key directory, a run file written and read back, and a
+    run page that fails its checksum.
+  - test_open_bounded / test_pool_size -- an open's memory bounded by
+    the nursery rather than by the table, and the pool size the engine
+    chooses from the store and from the memory it may use.
+  - test_flush_fail / test_page_enospc -- a nursery flush that keeps
+    failing and a page write-back that cannot be written, each turning
+    the store read-only rather than growing without bound or wedging.
   - test_bufmgr / test_bufmgr_mt / test_scan_resist / test_persist /
     test_cursor_resume -- the buffer manager single- and
     multi-threaded, scan resistance, superblock persistence, and the
@@ -535,7 +574,9 @@ which the agent harness cannot drive safely):
     test_btree_delete_merge -- the slotted node and the B-link tree
     serially, on a loop with offloaded I/O, under parallel writers and
     readers, and with delete-driven merges.
-  - test_admin -- the SHOW PROCESSES introspection command.
+  - test_admin -- the SHOW PROCESSES introspection command.  (SHOW
+    STORAGE is covered by bench/run_concurrency.sh, which reads it
+    before and after every shape it times.)
 
 Under valgrind memcheck (make test-valgrind, test/test_valgrind.sh):
 every C test of make test runs once under memcheck and fails on any
@@ -557,10 +598,14 @@ can run for hours.  A full run takes about 30 minutes on 16 cores (about
 
 Outside the in-process suite:
 
-  - test/sqlxtc/test_sqlxtc_oracle.sh -- the differential oracle against
+  - test/test_sqlxtc_oracle.sh -- the differential oracle against
     python's sqlite3 (the authoritative correctness proof).
-  - test/sqlxtc/test_sqlxtc_mt.sh -- a multi-thread load test (many
+  - test/test_sqlxtc_mt.sh -- a multi-thread load test (many
     concurrent clients against a parallel server).
+  - test/test_sqlxtc_stop.sh -- a clean stop under load: every
+    connection is closed before the store, and no stop hangs.
+  - test/test_sqlxtc_kill.sh -- a storage proc killed under a running
+    server, and what the server does about each one.
 
 
 ------------------------------------------------------------------------------
@@ -572,7 +617,7 @@ Outside the in-process suite:
     conn.c          per-connection xtc_proc; read line, dispatch, reply
     quack.c/.h      Quack JSON codec (hand-rolled, no dependency)
     db.c/.h         connection lifecycle; Quack result streaming
-    admin.c/.h      SHOW PROCESSES and other introspection commands
+    admin.c/.h      SHOW PROCESSES (SHOW STORAGE is in conn.c, 3)
     metrics.c       periodic xtc_res / xtc_stats snapshot logger
 
   SQL front end
@@ -591,7 +636,8 @@ Outside the in-process suite:
     sqlrec.c/.h     the tuple record codec
     btree.c/.h      the B-link tree (latch crabbing)
     btnode.c/.h     the prefix-compressed slotted node
-    bufmgr.c/.h     the cooling buffer pool (async page I/O, double-write)
+    bufmgr.c/.h     the cooling buffer pool (async page I/O, page
+                    checksums; the double-write ring is off, 6.1)
     wal.c/.h        the write-ahead log and group-commit writer
     xlog.c/.h       the ARIES log-record codec
     rowlog.c/.h     the row log: every row's current version
