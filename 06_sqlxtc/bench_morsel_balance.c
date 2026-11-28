@@ -27,6 +27,7 @@
  *	usage: bench_morsel_balance [rows] [workers] [reps]
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,7 +163,7 @@ main(int argc, char **argv)
 	int workers = argc > 2 ? atoi(argv[2]) : 8;
 	int reps = argc > 3 ? atoi(argv[3]) : 5;
 	static const char *tabs[2] = { "skew", "dense" };
-	char path[64];
+	char path[PATH_MAX];
 	bm_opts_t bo = BM_OPTS_DEFAULT;
 	bm_t *bm = NULL;
 	bt_t *bt = NULL;

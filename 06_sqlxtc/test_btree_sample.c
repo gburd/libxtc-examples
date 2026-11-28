@@ -22,6 +22,7 @@
  *	     multi-loop executor never crashes and stays ascending.
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,7 +61,7 @@ mk(char *p, uint32_t nf)
 	bm_t *bm = NULL;
 	int fd;
 
-	t_tmpl(p, 64, "btsample");
+	t_tmpl(p, PATH_MAX, "btsample");   /* callers pass char[PATH_MAX] */
 	fd = mkstemp(p);
 	if (fd < 0) { perror("mkstemp"); exit(2); }
 	(void)close(fd);
@@ -157,7 +158,7 @@ chunk_ratio(const uint64_t *v, int n, const uint64_t *cuts, int nc,
 static void
 t_root_leaf(void)
 {
-	char p[64];
+	char p[PATH_MAX];
 	bm_t *bm = mk(p, 64);
 	bt_t *bt;
 	uint8_t k[8], keys[MAXS * KCAP], lo[8], hi[8];
@@ -204,7 +205,7 @@ skew_key(uint32_t i)
 static void
 t_skewed(void)
 {
-	char p[64];
+	char p[PATH_MAX];
 	bm_t *bm = mk(p, 4096);
 	bt_t *bt;
 	static uint64_t v[NKEYS];
@@ -382,7 +383,7 @@ sampler(void *arg)
 static void
 t_concurrent(void)
 {
-	char p[64];
+	char p[PATH_MAX];
 	xtc_exec_t *exec = NULL;
 	xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
 	long w;
