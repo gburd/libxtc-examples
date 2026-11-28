@@ -186,9 +186,10 @@ engine that never calls synchronize grows without bound.  `begin_op`
 calls it once per public op, which holds the live allocation count flat;
 `test_lob`'s `test_steady_allocation` asserts that.
 
-That call is not free, and the trade is worth seeing.  Four interleaved
-1M-order runs on one pinned core (`taskset -c 8 ./lorb 1000000 11000 7`,
-medians of four):
+That call is not free, and the trade is worth seeing.  Measured 2026-11
+on a 48-vCPU x86-64 host, four interleaved 1M-order runs of each build
+on one pinned core (`taskset -c 8 ./lorb 1000000 11000 7`, gcc -O2),
+medians of four:
 
 | | without the synchronize | with it |
 |---|---|---|
