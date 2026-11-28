@@ -569,20 +569,34 @@ conn_live_link(conn_state_t *st)
 	return ok;
 }
 
-/* Take this proc off the live list (a no-op if it never went on). */
+/*
+ * Take this proc off the live list (a no-op if it never went on).
+ *
+ * The lock covers BOTH tests.  A NULL g_live_mu means no proc ever
+ * linked, so there is nothing to unlink; conn_live_mu() would create a
+ * mutex to guard an empty list, and it can fail, which a teardown path
+ * cannot report.  The "did I link?" test needs the lock too, because a
+ * NEIGHBOUR's unlink writes this entry's next and prev: read outside
+ * the lock it can see a stale value and take the early return, leaving
+ * this proc on the list the drain waits for after its memory is freed.
+ * The test is still needed next to the NULL one, since one proc may
+ * link while another reaches teardown without linking (the drain's flag
+ * was already set).
+ */
 static void
 conn_live_unlink(conn_state_t *st)
 {
-	xtc_amutex_t *m;
+	xtc_amutex_t *m = xtc_atomic_load_ptr(&g_live_mu, xtc_mo_acquire);
 
-	if (st->live.next == NULL)
+	if (m == NULL)
 		return;
-	m = conn_live_mu();             /* non-NULL: the link created it */
 	(void)xtc_amutex_lock(m, -1);
-	st->live.prev->next = st->live.next;
-	st->live.next->prev = st->live.prev;
-	st->live.next = st->live.prev = NULL;
-	xtc_atomic_fetch_sub_i32(&g_nlive, 1, xtc_mo_seq_cst);
+	if (st->live.next != NULL) {
+		st->live.prev->next = st->live.next;
+		st->live.next->prev = st->live.prev;
+		st->live.next = st->live.prev = NULL;
+		xtc_atomic_fetch_sub_i32(&g_nlive, 1, xtc_mo_seq_cst);
+	}
 	(void)xtc_amutex_unlock(m);
 }
 
