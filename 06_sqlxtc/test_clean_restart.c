@@ -38,6 +38,10 @@
  *	    succeeds and keeps exactly the commits before the hole, twice,
  *	    both for a sector inside a long frame and for a short frame
  *	    lying wholly in a sector's zeroed tail;
+ *	  - that same image again: the open logs the frames and bytes it
+ *	    discarded, at WARN, so a truncated history does not look like
+ *	    a clean start; a plain crash tail (zeros past the stop) logs
+ *	    nothing;
  *	  - the legacy one-file-WAL recovery (xstore_recover, _inplace,
  *	    xstore_checkpoint_wal, xstore_fuzzy_checkpoint) refuses the
  *	    engine's store without writing the page file, and the store
@@ -64,6 +68,7 @@
 #include "wal.h"          /* WAL_SEG_HDR */
 #include "xstore.h"
 #include "xtc.h"
+#include "xtc_log.h"    /* the WARN the open writes for a discarded tail */
 #include "t_tmp.h"
 
 
@@ -328,6 +333,150 @@ mid_flip(const char *path, int pct)
 			printf("  a byte flipped %d%% into the newest segment's "
 			    "frames: refused twice, the segment unchanged\n",
 			    pct);
+	}
+	t_store_rm(path);
+}
+
+/*
+ * The WARN line a torn-tail stop writes (REREVIEW-phaseb SF-2): the
+ * number of complete frames and the byte span the open discarded.
+ *
+ * Capture it through a log sink rather than stderr, since it goes to the
+ * default logger.  g_cut_msg holds the first line naming a discarded
+ * tail; g_cut_lines counts every record, so a case that must stay silent
+ * can be told from one that logged something else.
+ */
+static char g_cut_msg[1024];
+static int  g_cut_lines;
+
+static int
+cut_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len)
+{
+	(void)user;
+	(void)lvl;
+	g_cut_lines++;
+	if (g_cut_msg[0] == '\0' && strstr(buf, "were discarded") != NULL)
+		snprintf(g_cut_msg, sizeof g_cut_msg, "%.*s", (int)len, buf);
+	return 0;
+}
+
+/* The logger the cut cases run under; NULL until cut_log_begin. */
+static xtc_log_t *g_cut_log;
+
+static void
+cut_log_begin(void)
+{
+	xtc_log_opts_t o = XTC_LOG_OPTS_INIT;
+
+	g_cut_msg[0] = '\0';
+	g_cut_lines = 0;
+	o.floor = XTC_LOG_WARN;
+	o.sink = cut_sink;
+	CK(xtc_log_create(&o, &g_cut_log) == XTC_OK);
+	CK(xtc_log_set_default(g_cut_log) == XTC_OK);
+}
+
+/* Drain what the open wrote and take the logger back down. */
+static void
+cut_log_end(void)
+{
+	(void)xtc_log_drain(g_cut_log);
+	(void)xtc_log_set_default(NULL);
+	xtc_log_destroy(g_cut_log);
+	g_cut_log = NULL;
+}
+
+/*
+ * A power cut leaves whole frames past the stop, so the open discards
+ * them and must SAY SO: an operator cannot otherwise tell a truncated
+ * history from a clean start, which matters because under the limit of
+ * wal_tail_is_torn those frames may have been acknowledged.  A plain
+ * crash leaves only zeros past the stop (the preallocated region), and
+ * that case must stay silent, or the line would appear at every start
+ * after a kill.
+ *
+ * `power` picks the image: 1 the power-cut shape (a whole sector zeroed
+ * inside a frame, built as power_cut does), 0 a plain crash tail.
+ */
+#define CUT_ROWS 200
+
+static void
+cut_logged(const char *path, int power)
+{
+	static const uint8_t zeros[512];
+	char wal[300], seg[700], sql[1500], val[1300];
+	off_t ends[CUT_ROWS], e = 0, stop, next, s;
+	sx_db *h = NULL;
+	int i, fd, rfd, keep = 0;
+
+	t_store_rm(path);
+	snprintf(wal, sizeof wal, "%s-wal", path);
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)", NULL) ==
+	    SX_OK);
+	snprintf(seg, sizeof seg, "%s/wal-%08u.log", wal, 1u);
+	CK((rfd = open(seg, O_RDONLY)) >= 0);
+	if (rfd < 0)
+		return;
+	memset(val, 'x', 1100);
+	val[1100] = '\0';
+	for (i = 0; i < CUT_ROWS; i++) {
+		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%s')",
+		    i, val);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		ends[i] = e = live_end(rfd);
+	}
+	close(rfd);
+	sx_close(h);
+	/* A crash, so every frame of the log is a commit the open replays. */
+	sx_storage_abandon();
+
+	stop = ends[CUT_ROWS - 1];
+	keep = CUT_ROWS;
+	if (power) {
+		/* Zero a whole file-aligned sector inside a middle frame:
+		 * the frames after it stay whole, so the open cuts them. */
+		CK((fd = open(seg, O_RDWR)) >= 0);
+		if (fd < 0)
+			return;
+		stop = ends[CUT_ROWS / 2 - 1];
+		next = ends[CUT_ROWS / 2];
+		s = stop + (512 - stop % 512) % 512;
+		CK(s + 512 <= next);
+		CK(pwrite(fd, zeros, 512, s) == 512);
+		close(fd);
+		keep = CUT_ROWS / 2;
+	}
+
+	cut_log_begin();
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == keep);
+	CK(sx_storage_close() == SX_OK);
+	cut_log_end();
+
+	if (power) {
+		char want[64];
+
+		CK(g_cut_msg[0] != '\0');
+		/* It names the frames it dropped, so the operator can
+		 * compare them with what the application committed.  The
+		 * damaged frame itself is not whole, so the count is one
+		 * below the rows the open loses. */
+		snprintf(want, sizeof want, "%d whole frames",
+		    CUT_ROWS - keep - 1);
+		CK(strstr(g_cut_msg, want) != NULL);
+		CK(strstr(g_cut_msg, "bytes) past it were discarded") != NULL);
+		printf("  a power cut: the open logged the cut (%d whole "
+		    "frames of the %d rows lost)\n", CUT_ROWS - keep - 1,
+		    CUT_ROWS - keep);
+	} else {
+		CK(g_cut_msg[0] == '\0');
+		CK(g_cut_lines == 0);
+		printf("  a plain crash tail: silent, as it must be (%d WARN "
+		    "lines)\n", g_cut_lines);
 	}
 	t_store_rm(path);
 }
@@ -706,6 +855,8 @@ main(void)
 	mid_flip(path, 75);
 	power_cut(path, 0);
 	power_cut(path, 1);
+	cut_logged(path, 1);
+	cut_logged(path, 0);
 	old_format(path);
 	run_missing(path);
 	old_page_file(path);

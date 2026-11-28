@@ -26,6 +26,7 @@
 #include "xtc_sim.h"      /* XTC_SIM_BUGGIFY -- DST pessimal batching (no-op in prod) */
 #include "sx_dst.h"       /* DST planted bugs (no-op in prod) */
 #include "xtc_io.h"       /* xtc_io_backend_name */
+#include "xtc_log.h"      /* XTC_LOG_WARN_F: the open names a discarded tail */
 #include "xtc_fs.h"       /* xtc_fs_dio_align */
 
 #include <dirent.h>     /* wal_seg_list */
@@ -1157,10 +1158,13 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  *
  * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
  * refuses the log).  A read error reads as damage, since an unreadable
- * tail cannot be shown to hold nothing.
+ * tail cannot be shown to hold nothing.  *gap_at, when non-NULL, takes
+ * the offset of the complete `last + 2` frame found past `off`, or 0
+ * when nothing whole follows (the all-zeros tail of every crash and
+ * clean close), so the caller can report what the stop discards.
  */
 static int
-wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize)
+wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
 {
 	uint8_t win[256 * 1024], pat[8];
 	uint64_t next = last + 2, lsn;
@@ -1169,6 +1173,8 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize)
 	ssize_t n;
 	size_t i;
 
+	if (gap_at != NULL)
+		*gap_at = 0;
 	/* Nothing but zeros past it: the usual tail, after a crash and after
 	 * a clean close (the preallocated region, which ends every scan). */
 	if (wal_zero_from(fd, off))
@@ -1186,14 +1192,60 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize)
 			if (memcmp(win + i, pat, sizeof pat) != 0)
 				continue;
 			if (wal_frame_ok(fd, at + (off_t)i, fsize, &lsn, &len) &&
-			    lsn == next)
+			    lsn == next) {
+				if (gap_at != NULL)
+					*gap_at = at + (off_t)i;
 				return wal_gap_has_zero_sector(fd, off,
 				    at + (off_t)i);
+			}
 		}
 		/* Overlap, so a pattern across the window boundary is seen. */
 		at += n - (off_t)(sizeof pat - 1);
 	}
 	return 1;
+}
+
+/*
+ * Say at WARN what a torn-tail stop discarded (REREVIEW-phaseb SF-2).
+ *
+ * A stop that cuts COMPLETE frames away deserves an operator's
+ * attention.  After a crash those frames were never acknowledged, since
+ * the write that would have put the failing frame there never returned.
+ * But under the limit of wal_tail_is_torn above they may have been, and
+ * then a part of the database has gone; without this line a truncated
+ * history looks exactly like a clean start.
+ *
+ * `stop` is where the log ends and `gap` the offset of the first complete
+ * frame past it.  A `gap` of 0 means nothing whole follows, which is
+ * every crash and every clean close, and those stay SILENT: there is
+ * nothing to report, and the line must not become noise at each start.
+ * Counts the complete frames from `gap` to the end of the file, so the
+ * line names frames and bytes and not just an offset.  The failing frame
+ * itself is not among them (its own bytes are the hole the stop is
+ * about), so the count is the whole frames the log loses.  The message
+ * stays short enough for the default record_max of 256 bytes with a long
+ * directory; what the cut can mean is in sqlxtc.md, not here.
+ */
+static void
+wal_warn_discarded(const char *dir, uint32_t seg, int fd, off_t stop,
+    off_t gap, off_t fsize)
+{
+	off_t at = gap, last = gap;
+	uint64_t lsn;
+	uint32_t len;
+	unsigned long n = 0;
+
+	if (gap == 0)
+		return;
+	while (at < fsize && wal_frame_ok(fd, at, fsize, &lsn, &len)) {
+		at += (off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC;
+		last = at;
+		n++;
+	}
+	XTC_LOG_WARN_F("sqlxtc wal: " WAL_SEG_FMT " ends at %#llx: %lu whole "
+	    "frame%s (%llu bytes) past it were discarded as an interrupted "
+	    "write", dir, seg, (unsigned long long)stop, n, n == 1 ? "" : "s",
+	    (unsigned long long)(last - gap));
 }
 
 /* Walk one segment (fd) of the chain: see wal_walk. */
@@ -1264,11 +1316,16 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	if (rc == XTC_OK && !k->stopped && !newest && !wal_zero_from(fd, off))
 		rc = wal_walk_bad(k->dir, seg, "a damaged frame before the "
 		    "end of an older segment");
-	if (rc == XTC_OK && !k->stopped && newest &&
-	    !wal_tail_is_torn(fd, off, k->last, r.fsize))
-		rc = wal_walk_bad(k->dir, seg, "a frame that does not check "
-		    "with whole frames of the log after it: the damage is "
-		    "inside the log, not a torn tail");
+	if (rc == XTC_OK && !k->stopped && newest) {
+		off_t gap = 0;
+
+		if (!wal_tail_is_torn(fd, off, k->last, r.fsize, &gap))
+			rc = wal_walk_bad(k->dir, seg, "a frame that does not "
+			    "check with whole frames of the log after it: the "
+			    "damage is inside the log, not a torn tail");
+		else
+			wal_warn_discarded(k->dir, seg, fd, off, gap, r.fsize);
+	}
 	return rc;
 }
 
