@@ -13,7 +13,7 @@
  *	tombstone.  The next CREATE then took the dropped id and read the
  *	dropped table's rows as its own.
  *
- *	Seven cases, each on a fresh store: a clean close and reopen; a
+ *	Eight cases, each on a fresh store: a clean close and reopen; a
  *	crash after a log compaction (the rebuild replays the dump); a
  *	crash with the whole log (the rebuild replays the DROP itself);
  *	and a store that already lost a dropped table's tombstone while
@@ -21,8 +21,9 @@
  *	must still get a fresh id; and a tombstone written without the
  *	high-water row (a DROP by an older release), which neither a crash
  *	rebuild nor GC may forget, with and without index entries in the
- *	store; and a scan of a transaction that began before the DROP,
- *	which GC must leave whole.  The first three also check that the
+ *	store; a catalog tombstone above the mark, which GC keeps; and a
+ *	scan of a transaction that began before the DROP, which GC must
+ *	leave whole.  The first three also check that the
  *	dropped table's rows are gone once the store has closed cleanly.
  *	Off a loop.
  */
@@ -35,6 +36,7 @@
 
 #include "btree.h"
 #include "engine.h"
+#include "rowlog.h"
 #include "xstore.h"
 #include "xtc.h"
 #include "t_tmp.h"
@@ -88,27 +90,35 @@ index_id(const char *table, const char *name)
 	return 0;
 }
 
-/* Whether the tree holds any version of catalog row (`cat`, `rid`).  A
- * version key starts with the table id and the rowid with its sign bit
- * flipped, both big-endian (xstore.c enc_vkey). */
+/* Whether catalog row (`cat`, `rid`) is live: its current version, in
+ * the store's row log, is not a tombstone.  -1 if the row log cannot
+ * be read. */
 static int
 cat_has(uint32_t cat, int64_t rid)
 {
-	uint8_t pre[12];
-	uint64_t r = (uint64_t)rid ^ ((uint64_t)1 << 63);
-	bt_cursor_t *c = NULL;
-	const void *k, *v;
-	uint16_t kl, vl;
-	int i, found = 0;
-	for (i = 0; i < 4; i++) pre[i] = (uint8_t)(cat >> (24 - 8 * i));
-	for (i = 0; i < 8; i++) pre[4 + i] = (uint8_t)(r >> (56 - 8 * i));
-	if (bt_cursor_open(sx_storage_bt(), pre, sizeof pre, &c) != 0)
+	rowlog_t *rl = bt_user(sx_storage_bt());
+	rl_ver_t v;
+	int rc;
+
+	if (rl == NULL)
 		return -1;
-	if (bt_cursor_next(c, &k, &kl, &v, &vl) == 0 && kl >= sizeof pre &&
-	    memcmp(k, pre, sizeof pre) == 0)
-		found = 1;
-	bt_cursor_close(c);
-	return found;
+	rc = rl_get(rl, cat, rid, &v, NULL, 0);
+	return rc == 1 ? !(v.flags & RL_F_DELETED) : rc;
+}
+
+/* 1 if catalog `cat` row `rid`'s current version is a tombstone, 0 if
+ * it is live or absent, or a read's negative code. */
+static int
+cat_tomb(uint32_t cat, int64_t rid)
+{
+	rowlog_t *rl = bt_user(sx_storage_bt());
+	rl_ver_t v;
+	int rc;
+
+	if (rl == NULL)
+		return -1;
+	rc = rl_get(rl, cat, rid, &v, NULL, 0);
+	return rc == 1 ? (v.flags & RL_F_DELETED) != 0 : rc;
 }
 
 /* Close the store the way `mode` names, then open it again. */
@@ -131,7 +141,7 @@ unlink_store(const char *path)
 {
 	char p[320];
 	unlink(path);
-	snprintf(p, sizeof p, "%s-wal", path); unlink(p);
+	t_store_rm(path);
 	snprintf(p, sizeof p, "%s.dwb", path); unlink(p);
 }
 
@@ -184,10 +194,13 @@ drop_case(int mode)
 	CK(one(h, "SELECT count(*) FROM a") == 1);
 	sx_close(h);
 	/* Space: once the store has closed cleanly, the dropped table's
-	 * rows are gone with its catalog row (GC), and so are they from the
-	 * log the close compacted.  The live table keeps its row.  Both
-	 * tombstones are gone too, which only a high-water row covering them
-	 * allows. */
+	 * rows are gone (GC).  The live table keeps its row.  The dropped
+	 * catalog rows are not live, and the new index's is.  NB: their
+	 * tombstones are NOT gone, unlike before the row log: they sit in a
+	 * run, and the row log forgets nothing a run holds (rl_forget)
+	 * until phase (d)'s merge rewrites the runs.  A leak of two catalog
+	 * rows per DROP, never a wrong answer; cat_tomb() pins it so that
+	 * phase (d) turns the check around. */
 	CK(sx_storage_close() == SX_OK);
 	CK(sx_storage_open(path, 256) == SX_OK);
 	CK(max_rowid(tb) == 0);
@@ -195,6 +208,8 @@ drop_case(int mode)
 	CK(cat_has(0, tb) == 0);
 	CK(cat_has(IDXCAT, ix) == 0);
 	CK(cat_has(IDXCAT, inew) == 1);
+	CK(cat_tomb(0, tb) == 1);
+	CK(cat_tomb(IDXCAT, ix) == 1);
 	CK(sx_storage_close() == SX_OK);
 	unlink_store(path);
 }
@@ -300,6 +315,44 @@ unmarked_case(int live_a)
 }
 
 /*
+ * A catalog tombstone above the high-water mark (an older release's DROP
+ * of an id the mark never recorded, here written directly) is the only
+ * record that its id was handed out, so GC must keep it in the row log
+ * (xs_gc_interim_forget's mark clause) and the next CREATE must take an
+ * id past it.  Unlike unmarked_case, no CREATE runs between the
+ * tombstone and the GC to raise the mark over it first.
+ */
+static void
+above_mark_case(void)
+{
+	char path[256];
+	sx_db *h = NULL;
+	uint32_t ta, gone, tn;
+	int fd;
+
+	t_tmpl(path, sizeof path, "sqlxtc-dropid");
+	if ((fd = mkstemp(path)) < 0) { CK(0); return; }
+	close(fd);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(sx_exec(h, "CREATE TABLE a(k INTEGER PRIMARY KEY, v TEXT)", NULL) == SX_OK);
+	ta = table_id("a");
+	gone = ta + 5;
+	CK(xstore_delete_rec(sx_storage_bt(), 0, (int64_t)gone) == 0);
+	CK(cat_tomb(0, gone) == 1);
+	CK(xstore_gc_run(h) >= 0);
+	CK(cat_tomb(0, gone) == 1);
+	CK(sx_exec(h, "CREATE TABLE n(k INTEGER PRIMARY KEY)", NULL) == SX_OK);
+	tn = table_id("n");
+	printf("  %-24s a tombstone for id %u above the mark (%u); new table %u\n",
+	    "above the mark", gone, ta, tn);
+	CK(tn > gone);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	unlink_store(path);
+}
+
+/*
  * The reclaim must not take rows a live snapshot still reads: a
  * transaction scans b, another connection drops b and runs GC, and the
  * scan must still see every row.  Once the transaction ends, GC takes
@@ -361,6 +414,7 @@ main(void)
 	orphan_case();
 	unmarked_case(1);
 	unmarked_case(0);
+	above_mark_case();
 	snapshot_case();
 	if (g_fail) { fprintf(stderr, "FAIL: test_drop_id\n"); return 1; }
 	printf("  ok   a dropped table's or index's id is never reused\n");

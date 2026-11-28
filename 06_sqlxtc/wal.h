@@ -81,6 +81,14 @@ typedef struct wal_opts {
 	                            * An append open checks the segment
 	                            * chain and refuses a damaged one
 	                            * (XTC_E_IO, as wal_scan_segs). */
+	uint64_t    check_from;    /* segmented append only: a WAL address;
+	                            * the chain is checked from the segment
+	                            * holding it, as wal_scan_segs(dir,
+	                            * check_from) reads it.  The segments below
+	                            * are kept (retention deletes them) but
+	                            * not read: no replay from check_from
+	                            * reads them, so their damage can hide no
+	                            * commit.  0: from the oldest. */
 } wal_opts_t;
 
 typedef struct wal_stats {
@@ -218,36 +226,6 @@ typedef void (*wal_emit_fn)(void *emit_ctx, const void *payload, uint32_t len);
 int wal_checkpoint(wal_t *w, const char *path,
     int (*dump)(wal_emit_fn emit, void *emit_ctx, void *user), void *user);
 
-/*
- * Online checkpoint: compact the log WITHOUT holding commits for the
- * whole rewrite.  wal_checkpoint must run quiesced from start to end;
- * this splits it so only the two ends need the quiesce:
- *
- *   wal_ockpt_begin   (quiesced)  open path.ocompact; note the live log's
- *                                 durable end -- the copy start point.
- *   emit via wal_ockpt_emitter    write the compacted image (the caller's
- *                                 dump, as of a snapshot taken at begin);
- *                                 commits continue meanwhile.
- *   wal_ockpt_catchup (any time)  append the live log's durable frames
- *                                 past the start point, re-numbered;
- *                                 *left = durable bytes still uncopied.
- *   wal_ockpt_finish  (quiesced)  copy the rest, fsync, rename over path,
- *                                 rebind; frees the handle.  On XTC_OK
- *                                 *frames (optional) = live-log frames
- *                                 copied, by catchup and finish both.
- *   wal_ockpt_abort               drop it (old log untouched).
- *
- * The caller owns correctness of the image (it must be the state as of
- * the start point).  A quiesced rewrite or truncate of the log between
- * begin and finish makes catchup/finish return XTC_E_AGAIN (and finish
- * frees the handle).  LSNs keep rising across it (see wal_checkpoint).
- */
-typedef struct wal_ock wal_ock_t;
-int  wal_ockpt_begin(wal_t *w, const char *path, wal_ock_t **out);
-void wal_ockpt_emitter(wal_ock_t *k, wal_emit_fn *fn, void **ctx);
-int  wal_ockpt_catchup(wal_ock_t *k, uint64_t *left);
-int  wal_ockpt_finish(wal_ock_t *k, uint64_t *frames);
-void wal_ockpt_abort(wal_ock_t *k);
 
 /*
  * Segments (wal_opts_t.segment_bytes != 0).  The log is a sequence of
@@ -270,7 +248,7 @@ void wal_ockpt_abort(wal_ock_t *k);
  * longer needed (the caller owns the rule: STORAGE_DESIGN 6.4); a
  * segment roll then unlinks, oldest first, every segment whose number
  * is below WAL_WA_SEG(wa), never the current one.  The boundary only
- * rises.  wal_checkpoint, the online checkpoint and wal_truncate refuse
+ * rises.  wal_checkpoint and wal_truncate refuse
  * a segmented log (XTC_E_INVAL): it is bounded by deletion instead.
  *
  * Limits: 2^32 - 1 segments of 64 MiB is 256 EiB of log, far beyond any
@@ -328,7 +306,8 @@ int  wal_roll(wal_t *w);
  * consecutive segments, each with an intact header that names it, LSNs
  * without a gap, and every segment but the newest complete to its end.
  * Only the newest may end in a torn frame (the end of the log).
- * XTC_E_NOTFOUND if from_wa's segment is gone (deleted by retention);
+ * XTC_E_NOTFOUND if from_wa's segment is gone (below the oldest on disk:
+ * deleted by retention; past the newest: the newest segments are lost);
  * XTC_E_IO, naming the segment on stderr, if the chain breaks before
  * the newest segment's end (a missing or damaged older segment: the
  * open refuses such a log too, so no commit is acknowledged past a
@@ -340,6 +319,22 @@ typedef int (*wal_replay_wa_cb)(uint64_t lsn, uint64_t wa, const void *rec,
     uint32_t len, void *user);
 int  wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
          void *user);
+/* wal_scan_segs that also sets *end_wa to the address where the next
+ * frame would go (what wal_end_wa says after an append open of the same
+ * log), on XTC_OK when the walk reached the end; else 0.  0 also for a
+ * log with no segment. */
+int  wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
+         void *user, uint64_t *end_wa);
+
+/* The lowest and highest segment numbers of the segmented log in `dir`
+ * (both 0 if it holds none, or does not exist).  Only lists the
+ * directory: no segment is opened or checked. */
+void wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi);
+
+/* fsync the directory holding `path` (its parent), so a rename into it,
+ * or a file or directory created in it, is durable.  Best effort: an
+ * error is ignored. */
+void wal_sync_dir(const char *path);
 
 /* Ask the writer to flush any pending batch and exit.  Call once all
  * committers are done so the loop can drain. */

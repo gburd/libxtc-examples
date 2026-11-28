@@ -79,6 +79,7 @@
 #include "xstore.h"
 #include "xtc.h"
 #include "wal.h"
+#include "rowlog.h"
 #include "t_tmp.h"
 
 #define PAGE_SZ 4096
@@ -434,7 +435,9 @@ case_autorowid(sx_db *db)
 	}
 	CK(n < 1000 && errs > 0 && rc == SX_OK);
 	CK(one_int(db, "SELECT count(*) FROM a") == 3);
-	CK(one_int(db, "SELECT v FROM a WHERE k = 3") == 9);
+	/* A failed attempt may have used up an auto-rowid (as SQLite's
+	 * may), so the row is found by its value, past the two others. */
+	CK(one_int(db, "SELECT count(*) FROM a WHERE v = 9 AND k > 2") == 1);
 	/* The morsel-parallel scan bounds its rowid span by the same read:
 	 * failed, it is an error, never an empty table. */
 	xstore_row_read_fail_at(1);
@@ -846,11 +849,124 @@ case_gc(sx_db *db)
 	    "counts the error, loses nothing\n", errs);
 }
 
+/* 8, the engine: GC of deleted rows in 1-key batches with the n-th read
+ * failing, then a clean restart.  A GC stopped by the error must leave
+ * each deleted row's tombstone while any older version stays under it:
+ * the restart reloads the rows from the tree's newest versions, and a
+ * version left without its tombstone comes back as a live row. */
+static void
+case_gc_restart(void)
+{
+	char path[256], walp[300], sql[64];
+	sx_db *h = NULL;
+	int n, i, errs = 0, faults, fd;
+	t_tmpl(path, sizeof path, "sqlxtc-read-errors-gc");
+	fd = mkstemp(path);
+	if (fd < 0) { g_fail = 1; return; }
+	close(fd);
+	snprintf(walp, sizeof walp, "%s-wal", path);
+	for (n = 1; n < 1000; n++) {
+		t_store_rm(path);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(sx_exec(h, "CREATE TABLE d(k INTEGER PRIMARY KEY, v INTEGER)",
+		    NULL) == SX_OK);
+		for (i = 1; i <= 6; i++) {
+			snprintf(sql, sizeof sql, "INSERT INTO d VALUES(%d, %d)",
+			    i, i);
+			CK(sx_exec(h, sql, NULL) == SX_OK);
+		}
+		CK(sx_exec(h, "UPDATE d SET v = v + 100", NULL) == SX_OK);
+		CK(sx_exec(h, "DELETE FROM d", NULL) == SX_OK);
+		xstore_gc_set_batch(1);
+		faults = xstore_row_read_faults();
+		xstore_row_read_fail_at(n);
+		CK(xstore_gc_run((struct xsql *)h) >= 0);
+		xstore_row_read_fail_at(0);
+		xstore_gc_set_batch(0);
+		CK(one_int(h, "SELECT count(*) FROM d") == 0);
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		if (one_int(h, "SELECT count(*) FROM d") != 0) {
+			fprintf(stderr, "  GC read %d failed: %lld deleted rows "
+			    "back after a restart\n", n,
+			    (long long)one_int(h, "SELECT count(*) FROM d"));
+			g_fail = 1;
+		}
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+		if (xstore_row_read_faults() == faults)
+			break;
+		errs++;
+	}
+	CK(n < 1000 && errs > 0);
+	t_store_rm(path);
+	printf("  ok   read errors: GC with each of %d reads failing leaves no "
+	    "deleted row to come back at a restart\n", errs);
+}
+
+/* 9, the engine: a row-log install that fails (out of memory) after the
+ * commit's log record is durable.  The commit has happened: it reports
+ * success, the store fail-stops (writes refused), and after a crash the
+ * next open has the row, through its index too.  Once for an autocommit
+ * INSERT, once for a COMMIT. */
+static void
+case_install(void)
+{
+	static const char *const how[2] = { "INSERT INTO i VALUES(2, 20)",
+		"COMMIT" };
+	char path[256], walp[300];
+	sx_db *h = NULL;
+	int t, fd;
+	t_tmpl(path, sizeof path, "sqlxtc-read-errors-install");
+	fd = mkstemp(path);
+	if (fd < 0) { g_fail = 1; return; }
+	close(fd);
+	snprintf(walp, sizeof walp, "%s-wal", path);
+	for (t = 0; t < 2; t++) {
+		t_store_rm(path);
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(sx_exec(h, "CREATE TABLE i(k INTEGER PRIMARY KEY, v INTEGER)",
+		    NULL) == SX_OK);
+		CK(sx_exec(h, "CREATE INDEX i_v ON i(v)", NULL) == SX_OK);
+		CK(sx_exec(h, "INSERT INTO i VALUES(1, 10)", NULL) == SX_OK);
+		if (t == 1) {
+			CK(sx_exec(h, "BEGIN", NULL) == SX_OK);
+			CK(sx_exec(h, "INSERT INTO i VALUES(2, 20)", NULL) ==
+			    SX_OK);
+		}
+		(void)rl_install_fail_at(1);
+		if (sx_exec(h, how[t], NULL) != SX_OK) {
+			fprintf(stderr, "  %s: a durable commit reported \"%s\"\n",
+			    how[t], sx_errmsg(h));
+			g_fail = 1;
+		}
+		(void)rl_install_fail_at(0);
+		CK(xstore_wal_failed() == 1);
+		CK(sx_exec(h, "INSERT INTO i VALUES(3, 30)", NULL) != SX_OK);
+		sx_close(h);
+		sx_storage_abandon();
+		CK(sx_storage_open(path, 256) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		CK(one_int(h, "SELECT count(*) FROM i") == 2);
+		CK(one_int(h, "SELECT count(*) FROM i WHERE v = 20") == 1);
+		CK(one_int(h, "SELECT count(*) FROM i WHERE v + 0 = 20") == 1);
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+	}
+	t_store_rm(path);
+	printf("  ok   read errors: a failed row-log install after a durable "
+	    "commit reports it, fail-stops, and the next open has it\n");
+}
+
 /* 7, the engine: sx_storage_open with the n-th catalog read failing. */
 static void
 case_open(void)
 {
-	char path[256], walp[300], sql[64];
+	char path[256], sql[64];
 	sx_db *h = NULL;
 	xstore_index_info_t ix[4];
 	int n, rc, errs = 0, faults, fd;
@@ -858,7 +974,6 @@ case_open(void)
 	fd = mkstemp(path);
 	if (fd < 0) { g_fail = 1; return; }
 	close(fd);
-	snprintf(walp, sizeof walp, "%s-wal", path);
 	CK(sx_storage_open(path, 256) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE o(k INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
@@ -889,7 +1004,7 @@ case_open(void)
 	CK(sx_exec(h, sql, NULL) == SX_CONSTRAINT);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path); unlink(walp);
+	t_store_rm(path);
 	printf("  ok   read errors: an open with each of %d catalog reads "
 	    "failing fails; the next has every index\n", errs);
 }
@@ -939,6 +1054,8 @@ main(void)
 	wal_close(wal);
 	unlink(path); unlink(logp);
 	case_open();
+	case_gc_restart();
+	case_install();
 	if (g_fail) return 1;
 	printf("test_read_errors: OK\n");
 	return 0;

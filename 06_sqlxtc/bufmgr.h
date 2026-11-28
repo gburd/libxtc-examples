@@ -180,6 +180,15 @@ typedef struct bm_opts {
 /* Lifecycle. */
 int  bm_create(const bm_opts_t *opts, bm_t **out);
 void bm_destroy(bm_t *bm);
+/* Empty the page file (file 0) of a manager created with reopen != 0,
+ * as bm_create with reopen 0 would have: the file is truncated to zero
+ * bytes, page-id allocation starts again at 1 with no saved free ids,
+ * and the checksum-failure count (a refused superblock) is reset.  Attached files (bm_file_attach) are untouched.  It lets an
+ * owner read a store's other files through the manager before deciding
+ * the page file is to be discarded.  NB: no page of file 0 may be fixed
+ * or dirty (nothing has read the tree).  XTC_OK, or XTC_E_IO if the
+ * truncate fails. */
+int  bm_truncate(bm_t *bm);
 
 /* ARIES page-LSN support (active only when bm_opts.lsn_off >= 0).
  * bm_set_lsn records the LSN stamped onto pages dirtied from here on
@@ -266,6 +275,23 @@ void bm_set_cksum_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid),
     void *ctx);
 uint64_t bm_cksum_failures(bm_t *bm, bm_pid_t *bad_pid);
 
+/*
+ * Page write-back failures.  The first page write (or double-write
+ * slot write) that fails calls hook(ctx, pid) once, on the writing
+ * thread (the engine fail-stops its log there, as for a checksum
+ * failure), and bm_write_failed() is 1 from then on.  The page stays
+ * dirty and no dirty page is written back again (a write error may
+ * have lost data the kernel could not write, and a full disk does not
+ * drain by retrying), so dirty pages are never evicted and an
+ * allocation that finds no clean victim fails (bm_fix_pid and
+ * bm_alloc_pid return XTC_E_RESOURCE) instead of waiting forever.
+ * bm_checkpoint reports the pages it could not write (XTC_E_AGAIN), so
+ * a close does not trust the page file.
+ */
+void bm_set_write_fail_hook(bm_t *bm, void (*hook)(void *ctx, bm_pid_t pid),
+    void *ctx);
+int  bm_write_failed(const bm_t *bm);
+
 /* Reclaim a page id.  The caller guarantees the page is no longer
  * reachable from any live page (its parent separator and any sibling
  * right-link have been rewired away) and holds no other reference to
@@ -298,8 +324,9 @@ int  bm_prefetch_pid(bm_t *bm, bm_pid_t pid);
  * (STORAGE_DESIGN 3.4: run pages are written once by their writer,
  * sealed with bm_seal_page): bm_unfix(..., 1) or bm_predirty on such a
  * frame is refused and counted (bm_ro_dirty_refused), so it is never
- * double-written or written back.  XTC_E_INVAL for file 0, a file
- * already attached, or a path that does not open.  bm_file_detach drops every
+ * double-written or written back.  XTC_E_INVAL for file 0 or a file
+ * already attached; XTC_E_SYS(errno) for a path that does not open
+ * (XTC_E_IO when the open's errno is lost).  bm_file_detach drops every
  * resident frame of the file WITHOUT writing it and closes it.  NB: the
  * caller guarantees no fix of the file is in flight or will be issued
  * (the row log retires a run through RCU before it detaches it); a
@@ -331,6 +358,20 @@ void bm_seal_page(const bm_t *bm, void *page, bm_pid_t pid);
  * records that the page was modified (so it is written before
  * eviction). */
 void bm_unfix(bm_t *bm, bm_frame_t *frame, int mark_dirty);
+
+/*
+ * Release a frame the caller holds LATCHED and modified: take the dirty
+ * edge first, while the latch still keeps other writers out, then
+ * unlatch and unpin.  Equivalent to bm_unlatch + bm_unfix(..., 1)
+ * except for the order, which matters: the dirty edge writes the page's
+ * LSN field into the page bytes, so taking it after the unlatch races
+ * another writer who has by then latched the same page (the write is
+ * the same 8 bytes, so it is a torn LSN, harmless only while page LSNs
+ * go unread -- the server does not use the in-place recovery that reads
+ * them).  Every site that modified a latched page uses this; a site
+ * that modified nothing still uses bm_unlatch + bm_unfix(..., 0).
+ */
+void bm_unlatch_dirty(bm_t *bm, bm_frame_t *frame, int mark_dirty);
 
 /* Stamp a latched frame's page LSN with the current bm_set_lsn value
  * NOW (unconditionally, even if already dirty) and ensure it is marked

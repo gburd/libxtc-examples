@@ -61,14 +61,51 @@ struct xtc_loop;                 /* fwd: background storage procs run here */
 int  sx_init(void);
 int  sx_shutdown(void);
 
-/* Open the libxtc-native storage engine (an on-disk B-tree over the
- * cooling buffer pool) at `path` with `n_frames` resident pages (0 =
- * default).  Reopens an existing store from its superblock and replays
- * its write-ahead log; otherwise creates a fresh one.  Once open,
+/*
+ * Open the libxtc-native storage engine (an on-disk B-tree over the
+ * cooling buffer pool) at `path`.  `n_frames` is the buffer pool's size
+ * in pages; 0 SIZES IT FROM THE STORE AND THE HOST: a quarter of the
+ * page file and run files it finds, but never more than a quarter of
+ * xtc_mem_max() (the cgroup v2 memory.max of this process's cgroup, or
+ * the host's physical memory) nor more than 1 GiB of frames, and never
+ * fewer than 256 pages (KNOWN_ISSUES KI-009; the bufmgr's own default of
+ * 256 pages is 1 MiB, which costs a store of any size several times its
+ * throughput, while a pool sized from the store alone can be one a small
+ * cgroup is OOM-killed for).  A non-zero `n_frames` is used as given,
+ * with a warning on stderr when it is below the store's pages and runs.
+ * sx_storage_pool reports what the open chose and sx_storage_pool_bound
+ * which bound decided.  The size does not change while the store is
+ * open.
+ *
+ * Reopens an existing store (its page file, and the row log in the
+ * directory `path`-wal: the MANIFEST's runs plus the WAL replayed from
+ * the flush boundary); otherwise creates a fresh one.  A store from
+ * before the row log (sqlxtc 2.2 and earlier: `path`-wal is one file)
+ * is refused with SX_ERROR and an error on stderr naming that format;
+ * nothing is changed or converted.  Once open,
  * every connection exposes it as the "xstore" virtual table: SQL
  * against an xstore table runs on this engine, larger-than-RAM and
- * durable, instead of SQLite's built-in B-tree.  Needs no loop. */
+ * durable, instead of SQLite's built-in B-tree.  Needs no loop.
+ */
 int  sx_storage_open(const char *path, unsigned int n_frames);
+
+/* What the last sx_storage_open chose for the buffer pool: its size in
+ * pages, the bytes of page file and run files it measured, and 1 when it
+ * sized the pool itself (0 when the caller named a size).  Any output
+ * pointer may be NULL. */
+void sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes,
+    int *automatic);
+
+/* Which bound decided the last automatic size: 0 the store's hot set,
+ * 1 the memory cap (xtc_mem_max), 2 the 1 GiB frame cap, 3 the 256-page
+ * floor.  Undefined when the caller named a size. */
+int sx_storage_pool_bound(void);
+
+/* Use `bytes` as the memory cap the next automatic pool size is measured
+ * against, instead of asking xtc_mem_max(); 0 restores asking.  For
+ * tests, which cannot lower the host's memory and may not have a cgroup
+ * to run under. */
+void sx_storage_set_mem_max(int64_t bytes);
 
 /* Configure the page store's I/O for the next sx_storage_open:
  * direct = cache-bypass (direct I/O), adaptive = GA-tuned writeback. */
@@ -78,14 +115,24 @@ void sx_storage_set_claim(uint32_t threshold);
 /* Start the background storage procs (WAL group-commit writer, page
  * provider, trickler) on `loop`.  Call after the loop exists. */
 int  sx_storage_run(struct xtc_loop *loop);
-/* Checkpoint now: compact the log to a CHECKPOINT record + the live rows
- * (commits are held back while it runs).  The server also does this
- * automatically from a background proc whenever the log passes
- * max(min_bytes, 2 x its post-checkpoint size); set the floor with
- * sx_storage_set_checkpoint before sx_storage_run (default 64 MiB). */
+/* Checkpoint now: flush the row log's nursery into a run, so recovery
+ * replays the WAL from there (commits keep running).  The server also
+ * does this from a background proc whenever the WAL written since the
+ * last flush passes min_bytes or the nursery passes 2^16 rows; set the
+ * floor with sx_storage_set_checkpoint before sx_storage_run (default
+ * 64 MiB). */
 int  sx_storage_checkpoint(void);
 #define SX_HAVE_PERIODIC_CHECKPOINT 1
 void sx_storage_set_checkpoint(uint64_t min_bytes);
+/* The nursery's bound (default 65536 rows, 32 MiB of records; 0 keeps a
+ * default): past it a flush runs, from the checkpoint proc or from the
+ * statement that committed (see engine.c).  A flush that fails with the
+ * nursery at twice the bound (a full disk) makes the store read-only
+ * until restart (every write gets an I/O error), so the nursery's
+ * memory stays bounded. */
+void sx_storage_set_nursery(uint64_t rows, uint64_t bytes);
+/* WAL segment size for the next sx_storage_open (default 64 MiB). */
+void sx_storage_set_segment(uint64_t bytes);
 uint64_t sx_storage_checkpoints(void);   /* checkpoints completed */
 /* The checkpoint proc's pid in *out: 1, or 0 when none is running.
  * For tests that kill it. */
@@ -102,21 +149,38 @@ int  sx_storage_proc_pid(int which, struct xtc_pid *out);
 void sx_storage_on_failure(void (*fn)(const char *what, void *arg),
     void *arg);
 void sx_storage_quiesce(void);
-/* Clean shutdown: flush, compact the log, mark the base clean.  Returns
- * SX_OK, or SX_ERROR if any flush/sync/compaction failed -- the base is
- * then NOT marked clean and the next open replays the log. */
+/* Clean shutdown: write the page file's dirty pages, sync it, record
+ * the log's end and mark the page file clean.  The row log's runs are
+ * durable and the log holds its nursery; the close flushes the nursery
+ * into a run when the next open's replay would be long (a sixteenth of
+ * the nursery's bound, or 4 MiB of log to walk), so a clean restart
+ * replays little.  A failed flush leaves the nursery to that replay.
+ * Returns SX_OK, or SX_ERROR if any write or sync failed, or the log
+ * had fail-stopped -- the page file is then NOT marked clean and the
+ * next open discards it and rebuilds the indexes from the row log. */
 int  sx_storage_close(void);
-/* Drop all in-memory engine state WITHOUT a checkpoint or clean marker,
- * simulating a crash (dirty pages lost, the log left intact and
- * durable).  The next sx_storage_open rebuilds the tree from the full
- * log.  Intended for crash-recovery tests. */
+/* Drop all in-memory engine state WITHOUT a flush or clean marker,
+ * simulating a crash (dirty pages lost, the log and the runs left as
+ * they are on disk).  The next sx_storage_open replays the nursery from
+ * the log, discards the page file and rebuilds the indexes from the row
+ * log.  Intended for
+ * crash-recovery tests. */
 void sx_storage_abandon(void);
+/* Opens that found the cleanly closed base failing a page checksum (the
+ * open's one descent to the first index leaf reads it) and rebuilt it
+ * from the row log instead. */
+uint64_t sx_storage_cksum_rebuilds(void);
 /* Buffer-pool statistics of the open store (zeroed when closed). */
 struct bm_stats;
 void sx_storage_bm_stats(struct bm_stats *out);
 /* WAL records made durable and fsyncs so far (commits/fsyncs is the
  * group-commit factor); 0 / 0 without a log. */
 void sx_storage_wal_counts(uint64_t *commits, uint64_t *fsyncs);
+/* The row log's shape now: the rows in its nursery (the active delta),
+ * the runs on disk, and the nursery flushes done since the open; all 0
+ * when the store is closed.  SHOW STORAGE reports them. */
+void sx_storage_rowlog_stats(uint64_t *nursery, uint64_t *runs,
+         uint64_t *flushes);
 
 /* 1 if the libxtc-native storage engine is open (so plain CREATE TABLE
  * is routed to it).  0 otherwise. */

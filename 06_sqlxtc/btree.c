@@ -289,6 +289,7 @@ struct bt {
 	                               * replaces an 8 KiB stack array that made
 	                               * every internal split fail on > 8 KiB
 	                               * pages */
+	void             *user;        /* bt_set_user */
 	xtc_arwlock_t    *smo;         /* serializes structure-modification (splits
 	                               * and root growth).  Parking-safe so a
 	                               * splitter may park on page I/O without
@@ -858,8 +859,8 @@ int
 bt_open(bm_t *bm, bt_t **out)
 {
 	bt_t *bt;
-	bm_frame_t *rf = NULL, *sf = NULL;
-	bm_pid_t rpid = BM_PID_NONE, spid = BM_PID_NONE;
+	bm_frame_t *rf = NULL;
+	bm_pid_t rpid = BM_PID_NONE;
 	uint32_t ps;
 	int rc;
 
@@ -872,32 +873,10 @@ bt_open(bm_t *bm, bt_t **out)
 	bt->bm = bm;
 	if (xtc_arwlock_create(&bt->smo) != XTC_OK) { free(bt); return XTC_E_NOMEM; }
 
-	/*
-	 * The buffer manager exposes no page-size accessor and its
-	 * struct is opaque, so discover the page size from the geometry
-	 * of the (contiguous) frame pool: two freshly allocated frames
-	 * are adjacent, so their page pointers differ by exactly one
-	 * page.  The scratch page is left as a never-referenced orphan
-	 * (cheap, and freed with the pool at bm_destroy).
-	 */
 	rc = bt_alloc_node(bm, &rf, &rpid);
 	if (rc != XTC_OK)
 		goto fail;
-	rc = bm_alloc_pid(bm, &sf, &spid);
-	if (rc != XTC_OK) {
-		bm_unfix(bm, rf, 0);
-		goto fail;
-	}
-	{
-		uintptr_t a = (uintptr_t)bm_page(rf);
-		uintptr_t b = (uintptr_t)bm_page(sf);
-		uintptr_t d = a > b ? a - b : b - a;
-
-		ps = (uint32_t)d;
-		if (ps < 64 || ps > 65535)
-			ps = 4096;   /* fall back to the common default */
-	}
-	bm_unfix(bm, sf, 0);             /* scratch becomes an orphan page */
+	ps = bm_page_size(bm);
 	bt->page_size = ps;
 	if ((bt->smo_scratch = calloc(3u, ps)) == NULL) {
 		bm_unfix(bm, rf, 0);
@@ -1003,6 +982,24 @@ void
 bt_set_close_hook(void (*fn)(bt_t *))
 {
 	xtc_atomic_store_ptr(&bt_close_hook, fn, xtc_mo_release);
+}
+
+void
+bt_set_user(bt_t *bt, void *p)
+{
+	xtc_atomic_store_ptr(&bt->user, p, xtc_mo_release);
+}
+
+bm_t *
+bt_bm(const bt_t *bt)
+{
+	return bt->bm;
+}
+
+void *
+bt_user(const bt_t *bt)
+{
+	return xtc_atomic_load_ptr(&((bt_t *)bt)->user, xtc_mo_acquire);
 }
 
 void
@@ -1300,7 +1297,7 @@ bt_insert_fast(bt_t *bt, const void *key, uint16_t klen, const void *val,
 		 * page.  bm_predirty stamps the leaf LSN now so the image and the
 		 * on-disk page agree.  No-op unless the leaf hook is installed. */
 		bm_predirty(bm, f); smo_log_leaf(bt, bm_frame_pid(f), pg);
-		bm_unlatch(f); bm_unfix(bm, f, 1);   /* modified -> dirty */
+		bm_unlatch_dirty(bm, f, 1);   /* modified -> dirty */
 		return 1;
 	}
 	bm_unlatch(f); bm_unfix(bm, f, 0);   /* full: no change made */
@@ -1359,7 +1356,7 @@ post_separator(bt_t *bt, bm_pid_t *path, int level,
 		if (r == 0) {
 			BT_CHECK_NODE(pp);
 			bm_predirty(bm, pf); smo_log_page(bt, path[level], bm_page(pf));
-			bm_unlatch(pf); bm_unfix(bm, pf, 1);   /* absorbed */
+			bm_unlatch_dirty(bm, pf, 1);   /* absorbed */
 			return XTC_OK;
 		}
 		/* Parent full: split it, link the new right internal, carry
@@ -1378,7 +1375,7 @@ post_separator(bt_t *bt, bm_pid_t *path, int level,
 		}
 		if (bt_split_internal(bt, pp, bm_page(rf), (uint32_t)rpid,
 		    pushup, &pushuplen, append) != XTC_OK) {
-			bm_unlatch(rf); bm_unfix(bm, rf, 1);
+			bm_unlatch_dirty(bm, rf, 1);
 			bm_unlatch(pf); bm_unfix(bm, pf, 0);
 			return XTC_E_INTERNAL;
 		}
@@ -1390,8 +1387,8 @@ post_separator(bt_t *bt, bm_pid_t *path, int level,
 		BT_CHECK_NODE(pp);
 		bm_predirty(bm, rf); smo_log_page(bt, rpid, bm_page(rf));
 		bm_predirty(bm, pf); smo_log_page(bt, path[level], bm_page(pf));
-		bm_unlatch(rf); bm_unfix(bm, rf, 1);
-		bm_unlatch(pf); bm_unfix(bm, pf, 1);
+		bm_unlatch_dirty(bm, rf, 1);
+		bm_unlatch_dirty(bm, pf, 1);
 		if (r != 0)
 			return XTC_E_INTERNAL;
 		xtc_atomic_fetch_add_u64(&bt->st_splits, 1, xtc_mo_seq_cst);
@@ -1420,12 +1417,12 @@ post_separator(bt_t *bt, bm_pid_t *path, int level,
 		btnode_set_fences(bm_page(nf), NULL, 0, NULL, 0);
 		if (internal_insert(bm_page(nf), &empty, 0, oldroot) != 0 ||
 		    internal_insert(bm_page(nf), cur_sep, cur_seplen, cur_right) != 0) {
-			bm_unlatch(nf); bm_unfix(bm, nf, 1);
+			bm_unlatch_dirty(bm, nf, 1);
 			return XTC_E_INTERNAL;
 		}
 		BT_CHECK_NODE(bm_page(nf));
 		bm_predirty(bm, nf); smo_log_page(bt, npid, bm_page(nf));
-		bm_unlatch(nf); bm_unfix(bm, nf, 1);
+		bm_unlatch_dirty(bm, nf, 1);
 		xtc_atomic_store_u64(&bt->root_pid, npid, xtc_mo_seq_cst);
 		xtc_atomic_fetch_add_u64(&bt->st_height, 1, xtc_mo_seq_cst);
 		(void)bt_write_super(bt);   /* root pid changed: persist it */
@@ -1588,7 +1585,7 @@ bt_shift(bt_t *bt, bm_pid_t ppid, bm_frame_t **fp, const void *key,
 		 * leave the leaves as they were. */
 		(void)internal_insert(pp, osep, oseplen, opid);
 		bm_unlatch(sf); bm_unfix(bm, sf, 0);
-		bm_unlatch(pf); bm_unfix(bm, pf, 1);
+		bm_unlatch_dirty(bm, pf, 1);
 		*fp = f;
 		return 0;
 	}
@@ -1606,14 +1603,14 @@ bt_shift(bt_t *bt, bm_pid_t ppid, bm_frame_t **fp, const void *key,
 	if (side < 0)
 		xtc_atomic_fetch_add_u64(&bt->st_shifts_left, 1,
 		    xtc_mo_seq_cst);
-	bm_unlatch(pf); bm_unfix(bm, pf, 1);
+	bm_unlatch_dirty(bm, pf, 1);
 	/* Keep the side the entry goes to (keys <= sep go left). */
 	i = key_cmp(key, klen, sep, seplen) <= 0;
 	if (i) {
-		bm_unlatch(rf); bm_unfix(bm, rf, 1);
+		bm_unlatch_dirty(bm, rf, 1);
 		*fp = lf;
 	} else {
-		bm_unlatch(lf); bm_unfix(bm, lf, 1);
+		bm_unlatch_dirty(bm, lf, 1);
 		*fp = rf;
 	}
 	return 1;
@@ -1770,7 +1767,7 @@ bt_insert_leaf(bt_t *bt, const void *key, uint16_t klen, const void *val,
 		 * fast-path miss re-run under the lock): log the leaf image too,
 		 * same physiological-redo reason as the fast path above. */
 		bm_predirty(bm, f); smo_log_leaf(bt, bm_frame_pid(f), pg);
-		bm_unlatch(f); bm_unfix(bm, f, 1);
+		bm_unlatch_dirty(bm, f, 1);
 		rc = XTC_OK; goto unlock;
 	}
 
@@ -1800,7 +1797,7 @@ bt_insert_leaf(bt_t *bt, const void *key, uint16_t klen, const void *val,
 			xtc_atomic_fetch_add_u64(&bt->st_inserts, 1,
 			    xtc_mo_seq_cst);
 			bm_predirty(bm, f); smo_log_leaf(bt, bm_frame_pid(f), pg);
-			bm_unlatch(f); bm_unfix(bm, f, 1);
+			bm_unlatch_dirty(bm, f, 1);
 			rc = XTC_OK; goto unlock;
 		}
 	}
@@ -1843,8 +1840,8 @@ bt_insert_leaf(bt_t *bt, const void *key, uint16_t klen, const void *val,
 	nta = smo_begin();
 	bm_predirty(bm, rf); smo_log_page(bt, rpid, bm_page(rf));
 	bm_predirty(bm, f);  smo_log_page(bt, bm_frame_pid(f), bm_page(f));
-	bm_unlatch(rf); bm_unfix(bm, rf, 1);
-	bm_unlatch(f); bm_unfix(bm, f, 1);   /* left leaf modified */
+	bm_unlatch_dirty(bm, rf, 1);
+	bm_unlatch_dirty(bm, f, 1);   /* left leaf modified */
 	if (r != 0) { smo_end(nta); rc = XTC_E_INTERNAL; goto unlock; }
 	xtc_atomic_fetch_add_u64(&bt->st_inserts, 1, xtc_mo_seq_cst);
 	xtc_atomic_fetch_add_u64(&bt->st_splits, 1, xtc_mo_seq_cst);
@@ -2913,7 +2910,7 @@ merge_level(bt_t *bt, bm_pid_t *path, int level, const void *key,
 	(void)btnode_remove(pp, rslot);
 	BT_CHECK_NODE(lp);
 	BT_CHECK_NODE(pp);
-	bm_unlatch(lf); bm_unfix(bm, lf, 1);   /* merged node: dirty */
+	bm_unlatch_dirty(bm, lf, 1);   /* merged node: dirty */
 	lf = NULL;
 	btnode_mark_dead(rp);
 	bm_unlatch(rf); bm_unfix(bm, rf, 0);   /* R is dead: do not dirty */
@@ -2924,8 +2921,10 @@ merge_level(bt_t *bt, bm_pid_t *path, int level, const void *key,
 	merged = 1;
 
  done:
-	if (rf != NULL) { bm_unlatch(rf); bm_unfix(bm, rf, merged); }
-	if (lf != NULL) { bm_unlatch(lf); bm_unfix(bm, lf, merged); }
+	if (rf != NULL)
+		bm_unlatch_dirty(bm, rf, merged);
+	if (lf != NULL)
+		bm_unlatch_dirty(bm, lf, merged);
 
  check_parent:
 	/*
@@ -2941,7 +2940,7 @@ merge_level(bt_t *bt, bm_pid_t *path, int level, const void *key,
 		    ((uint32_t)btnode_used_bytes(pp) * BT_MERGE_DEN
 		    < cap * BT_MERGE_NUM);
 	}
-	bm_unlatch(pf); bm_unfix(bm, pf, merged);   /* dirty iff we changed it */
+	bm_unlatch_dirty(bm, pf, merged);   /* dirty iff we changed it */
 	if (punder) {
 		if (level == 0)
 			collapse_root(bt);     /* root may now have one child */
@@ -3215,8 +3214,7 @@ bt_delete(bt_t *bt, const void *key, uint16_t klen)
 			uint16_t cnt = btnode_count(pg);
 			int underflow = (cnt == 0) ||
 			    ((uint32_t)used * BT_MERGE_DEN < cap * BT_MERGE_NUM);
-			bm_unlatch(f);
-			bm_unfix(bm, f, 1);
+			bm_unlatch_dirty(bm, f, 1);
 			if (oldlen > 0)
 				ovf_free(bt, oldref, oldlen);   /* ref is gone */
 			/* Merge/reclaim on underflow is always on: the merge SMO
@@ -3281,7 +3279,7 @@ bt_delete(bt_t *bt, const void *key, uint16_t klen)
 	oldlen = take_ovf_ref(pg, s, oldref);
 	(void)btnode_remove(pg, s);
 	BT_CHECK_NODE(pg);
-	bm_unlatch(f); bm_unfix(bm, f, 1);
+	bm_unlatch_dirty(bm, f, 1);
 	(void)xtc_arwlock_unlock(bt->smo);
 	if (oldlen > 0)
 		ovf_free(bt, oldref, oldlen);

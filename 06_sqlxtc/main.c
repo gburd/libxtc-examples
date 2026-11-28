@@ -29,7 +29,9 @@
 
 #include "xtc.h"
 #include "xtc_app.h"
+#include "xtc_blocking.h"
 #include "xtc_exec.h"
+#include "xtc_fs.h"
 #include "xtc_io.h"
 #include "xtc_log.h"
 #include "xtc_loop.h"
@@ -217,6 +219,54 @@ stop_accepting(server_t *srv)
 	}
 }
 
+/*
+ * The drain's bounds (docs/examples/sqlxtc.md, "Stopping the server").
+ * A connection still running a statement DRAIN_GRACE_NS after SIGTERM is
+ * cancelled (conn_drain).  If connections are still running at
+ * DRAIN_BOUND_NS, the process exits 1 without closing the store
+ * (drain_abandon).
+ */
+#define DRAIN_GRACE_NS (5LL * 1000 * 1000 * 1000)
+#define DRAIN_BOUND_NS (10LL * 1000 * 1000 * 1000)
+
+/*
+ * End the process without closing the store, because connection procs
+ * that never finished their teardown may hold engine locks the close
+ * would wait on forever.  The store is as a crash leaves it: every
+ * acknowledged commit is in the WAL, and the next start recovers it
+ * (replays the nursery, rebuilds the indexes).  Writes to stderr
+ * directly: the log ring may never be drained again.
+ */
+static void
+drain_abandon(const char *why)
+{
+	fprintf(stderr, "sqlxtc: %s: %d connection(s) still running; exiting "
+	    "without closing the store (the next start recovers it as after "
+	    "a crash)\n", why, conn_live());
+	_exit(1);
+}
+
+/*
+ * The drain's watchdog, on a blocking-pool thread: a statement that never
+ * returns can hold the loop the listener runs on, and a loop thread that
+ * never yields keeps xtc_app_run from returning, so neither can end the
+ * process.  Returns once every connection proc is gone, else exits at
+ * DRAIN_BOUND_NS.
+ */
+static int
+drain_watch(void *arg)
+{
+	int64_t t0 = xtc_clock_mono();
+
+	(void)arg;
+	while (conn_live() > 0) {
+		if (xtc_clock_mono() - t0 >= DRAIN_BOUND_NS)
+			drain_abandon("the drain timed out");
+		(void)xtc_thrd_sleep_ns(10LL * 1000 * 1000);
+	}
+	return 0;
+}
+
 static void
 listener_proc(void *arg)
 {
@@ -315,18 +365,28 @@ listener_proc(void *arg)
 
 	/*
 	 * Drain requested (SIGTERM / SIGINT, via xtc_app_drain_on_signal).
-	 * Every loop is still running, so stop the storage procs HERE, from
-	 * a proc: the checkpointer finishes any checkpoint and exits,
-	 * commits already in flight finish (the WAL writer is still up), new
-	 * ones wait at the checkpoint gate and are never acknowledged, then
-	 * the WAL writer, trickler and provider stop.  Then return; the
-	 * drain halts the loops and main() flushes and closes the store.
-	 * Stopping them after the loops were halted is what used to hang
-	 * shutdown for 20 s.
+	 * Every loop is still running.  First close every connection
+	 * (conn_drain): a statement running finishes and is answered, a
+	 * request not started is refused, an open transaction is rolled back,
+	 * and the wait ends only when every connection proc has finished its
+	 * teardown.  A connection proc still parked when the loops halt keeps
+	 * what it held for good (a row-log stripe lock, a page latch, an RCU
+	 * read side), and the close in main() would wait on it forever.  The
+	 * watchdog bounds the whole wait (drain_watch).  Then stop the storage
+	 * procs HERE, from a proc: the checkpointer finishes any checkpoint
+	 * and exits, then the WAL writer, trickler and provider stop.  Then
+	 * return; the drain halts the loops and main() flushes and closes the
+	 * store.  Stopping them after the loops were halted is what used to
+	 * hang shutdown for 20 s.
 	 */
-	XTC_LOG_INFO_F("sqlxtc draining: no new connections; stopping the "
-	    "storage procs");
+	XTC_LOG_INFO_F("sqlxtc draining: no new connections; closing %d "
+	    "connection(s)", conn_live());
 	stop_accepting(srv);
+	if (xtc_blocking_submit(drain_watch, NULL) != XTC_OK)
+		XTC_LOG_WARN_F("sqlxtc draining: no watchdog thread; the drain "
+		    "is not bounded");
+	conn_drain(DRAIN_GRACE_NS);
+	XTC_LOG_INFO_F("sqlxtc connections closed; stopping the storage procs");
 	metrics_stop();                  /* no log drain left on the pool */
 	sx_storage_quiesce();            /* no-op if the store is not running */
 	XTC_LOG_INFO_F("sqlxtc storage quiesced");
@@ -342,7 +402,8 @@ usage(FILE *fp, const char *prog)
 	    "  -h, --host=ADDR       bind addr (default 0.0.0.0)\n"
 	    "  -p, --port=PORT       bind port (default 15432)\n"
 	    "  -d, --db=PATH         database path (default :memory:); the\n"
-	    "                        xstore engine file is derived as PATH.xstore\n"
+	    "                        store is PATH.xstore (the page file) and\n"
+	    "                        PATH.xstore-wal (the log and the rows)\n"
 	    "  -c, --cores=N         pin to N cores\n"
 	    "  -m, --max-memory=N    cap on connection buffer memory, bytes\n"
 	    "                        (a result past it gets {\"err\":\"OOM\"})\n"
@@ -351,14 +412,20 @@ usage(FILE *fp, const char *prog)
 	    "  -D, --max-databases=N max ATTACHed dbs (default 16)\n"
 	    "      --storage=PATH    libxtc-native durable engine file\n"
 	    "                        (default: derived from --db)\n"
-	    "      --storage-frames=N  xstore buffer-pool pages (0=default)\n"
-	    "      --storage-direct    open the store with O_DIRECT\n"
+	    "      --storage-frames=N  xstore buffer-pool pages (4 KiB each;\n"
+	    "                        0, the default, sizes it from the store\n"
+	    "                        and this host: a quarter of the store's\n"
+	    "                        page file and run files, at most a quarter\n"
+	    "                        of the memory this process may use and\n"
+	    "                        1 GiB of frames, at least 256 pages)\n"
+	    "      --storage-direct    open the page file with O_DIRECT (the\n"
+	    "                        log segments and run files are not)\n"
 	    "      --storage-adaptive  adaptive writeback pacing\n"
 	    "      --storage-claim=N   CLOCK sweep bound: after N passed-over\n"
 	    "                        frames, take the next idle one\n"
 	    "                        (default 128; 0 = unbounded)\n"
-	    "      --checkpoint-mb=N   compact the log once it passes\n"
-	    "                        max(N MiB, 2 x its last checkpoint size)\n"
+	    "      --checkpoint-mb=N   flush the row log's nursery once the log\n"
+	    "                        written since the last flush passes N MiB\n"
 	    "                        (default 64)\n"
 	    "      --no-shared       accepted for compatibility (every connection\n"
 	    "                        always has its own handle and transaction)\n"
@@ -429,6 +496,38 @@ parse_args(int argc, char **argv, server_cfg_t *cfg)
 	return 0;
 }
 
+/*
+ * Remove an in-memory database's store at a clean exit: the page file,
+ * its lock and double-write files, and the -wal directory with its
+ * segments, MANIFEST and run files.  Nothing else ever opens it (its
+ * name carries the pid), and nothing in it outlives the process's
+ * ":memory:" contract.  A crash leaves it, as any store.
+ */
+static void
+mem_store_rm(const char *path)
+{
+	char d[1100], p[1400];
+	xtc_fs_dir_t *dh;
+	const char *name;
+
+	snprintf(d, sizeof d, "%s-wal", path);
+	if (xtc_fs_dir_open(d, &dh) == XTC_OK) {
+		while (xtc_fs_dir_next(dh, &name) == XTC_OK && name != NULL) {
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+				continue;
+			snprintf(p, sizeof p, "%s/%s", d, name);
+			(void)xtc_fs_unlink(p);
+		}
+		xtc_fs_dir_close(dh);
+		(void)xtc_fs_rmdir(d);
+	}
+	(void)xtc_fs_unlink(path);
+	snprintf(p, sizeof p, "%s.dwb", path);
+	(void)xtc_fs_unlink(p);
+	snprintf(p, sizeof p, "%s.lock", path);
+	(void)xtc_fs_unlink(p);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -491,9 +590,13 @@ main(int argc, char **argv)
 			snprintf(storage_derived, sizeof storage_derived,
 			    "%s.xstore", cfg.db_path);
 		} else {
-			/* in-memory db: a unique per-process store file */
+			/* in-memory db: a unique per-process store under
+			 * $TMPDIR (else /tmp), removed at exit (mem_store_rm) */
+			char td[900];
+			if (xtc_fs_tmpdir(td, sizeof td) != XTC_OK)
+				snprintf(td, sizeof td, "/tmp");
 			snprintf(storage_derived, sizeof storage_derived,
-			    "/tmp/sqlxtc-mem-%ld.xstore", (long)getpid());
+			    "%s/sqlxtc-mem-%ld.xstore", td, (long)getpid());
 			mem_store = 1;
 		}
 		cfg.storage_path = storage_derived;
@@ -516,6 +619,30 @@ main(int argc, char **argv)
 		}
 		XTC_LOG_INFO_F("xstore engine open: %s (direct=%d adaptive=%d)",
 		    cfg.storage_path, cfg.storage_direct, cfg.storage_adaptive);
+		{
+			/* The pool's size decides whether reads come from memory
+			 * or from disk, so log what it is, what the store needs,
+			 * and which bound decided; without --storage-frames the
+			 * engine sized it from the store AND the host's memory
+			 * (engine.c, KNOWN_ISSUES KI-009). */
+			static const char *bound[] = {
+				"a quarter of the store",
+				"a quarter of this host's memory",
+				"the 1 GiB cap",
+				"the 256-page floor"
+			};
+			unsigned int frames = 0;
+			uint64_t hot = 0;
+			int autosized = 0, b;
+			sx_storage_pool(&frames, &hot, &autosized);
+			b = sx_storage_pool_bound();
+			XTC_LOG_INFO_F("xstore buffer pool: %u pages (%llu MiB), "
+			    "%s; store pages and runs %llu MiB", frames,
+			    (unsigned long long)((uint64_t)frames * 4096 >> 20),
+			    autosized ? bound[b >= 0 && b <= 3 ? b : 0] :
+			    "from --storage-frames",
+			    (unsigned long long)(hot >> 20));
+		}
 	}
 
 	/* xtc_res. */
@@ -633,6 +760,11 @@ main(int argc, char **argv)
 
 	XTC_LOG_INFO_F("sqlxtc shutting down");
 	xtc_log_drain(log);
+	/* The app stopped without the drain (a listener past its restart
+	 * budget), or the drain was cut short: a connection left parked may
+	 * hold what the close takes. */
+	if (conn_live() > 0)
+		drain_abandon("the server stopped before its connections");
 	stop_accepting(srv);
 	db_destroy(srv->db);
 	if (cfg.storage_path != NULL &&
@@ -647,5 +779,7 @@ main(int argc, char **argv)
 	free(srv->res);
 	xtc_log_destroy(log);
 	(void)sx_shutdown();
+	if (mem_store)
+		mem_store_rm(cfg.storage_path);
 	return exit_rc;
 }

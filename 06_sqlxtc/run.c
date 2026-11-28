@@ -632,6 +632,7 @@ struct run {
 	uint64_t  fbytes;
 	uint8_t  *tbl;               /* ntbl x RUN_TBL_ENT */
 	uint8_t  *chk;               /* nchk x RUN_CHK_ENT */
+	uint8_t  *chk_ok;            /* nchk: chunk passed ef_chunk_valid */
 };
 
 struct run_iter {
@@ -755,7 +756,7 @@ run_open(bm_t *bm, const char *path, const run_meta_t *meta, run_t **out)
 	r->runid = meta->runid;
 	if ((rc = bm_file_attach(bm, r->file, path)) != XTC_OK) {
 		xtc_free(r);
-		return rc;
+		return rc;              /* XTC_E_SYS(errno): it does not open */
 	}
 	/* The header: it must be the run the manifest names. */
 	if ((rc = rr_fix(r, 0, RUN_K_HDR, &f)) != XTC_OK)
@@ -782,7 +783,8 @@ run_open(bm_t *bm, const char *path, const run_meta_t *meta, run_t **out)
 		goto fail;
 	/* The resident part: the table and chunk directories. */
 	if ((r->tbl = xtc_malloc((size_t)r->ntbl * RUN_TBL_ENT)) == NULL ||
-	    (r->chk = xtc_malloc((size_t)r->nchk * RUN_CHK_ENT)) == NULL) {
+	    (r->chk = xtc_malloc((size_t)r->nchk * RUN_CHK_ENT)) == NULL ||
+	    (r->chk_ok = xtc_calloc(r->nchk, 1)) == NULL) {
 		rc = XTC_E_NOMEM;
 		goto fail;
 	}
@@ -801,6 +803,7 @@ fail:
 	(void)bm_file_detach(bm, r->file);
 	xtc_free(r->tbl);
 	xtc_free(r->chk);
+	xtc_free(r->chk_ok);
 	xtc_free(r);
 	return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
 }
@@ -813,6 +816,7 @@ run_close(run_t *r)
 	(void)bm_file_detach(r->bm, r->file);
 	xtc_free(r->tbl);
 	xtc_free(r->chk);
+	xtc_free(r->chk_ok);
 	xtc_free(r);
 }
 
@@ -844,13 +848,24 @@ run_may_hold(const run_t *r, uint32_t tableid, int64_t rowid)
 	    rowid <= (int64_t)g64(e + 32);
 }
 
+static int rr_chunk(run_t *r, uint32_t ci, uint8_t *chunk);
+
+int
+run_may_span(const run_t *r, uint32_t tableid, int64_t lo, int64_t hi)
+{
+	const uint8_t *e = rr_table(r, tableid);
+
+	return e != NULL && lo <= (int64_t)g64(e + 32) &&
+	    hi >= (int64_t)g64(e + 24);
+}
+
 int
 run_find(run_t *r, uint32_t tableid, int64_t rowid, uint64_t *rank,
     uint32_t *page)
 {
 	uint8_t chunk[RUN_CHUNK_MAX];
-	const uint8_t *e = rr_table(r, tableid), *c;
-	uint32_t lo, hi, c0, nc, len, k, pg;
+	const uint8_t *e = rr_table(r, tableid);
+	uint32_t lo, hi, c0, nc, k, pg;
 	int rc;
 
 	if (e == NULL || rowid < (int64_t)g64(e + 24) ||
@@ -869,15 +884,8 @@ run_find(run_t *r, uint32_t tableid, int64_t rowid, uint64_t *rank,
 		else
 			hi = m;
 	}
-	c = r->chk + (size_t)(c0 + lo) * RUN_CHK_ENT;
-	len = g16(c + 12);
-	if (len > sizeof chunk)
-		return XTC_E_IO;
-	if ((rc = rr_ftr(r, g32(c + 8), chunk, len)) != XTC_OK)
+	if ((rc = rr_chunk(r, c0 + lo, chunk)) != XTC_OK)
 		return rc;
-	if (!ef_chunk_valid(chunk, len) ||
-	    ef_chunk_first(chunk) != (int64_t)g64(c))
-		return XTC_E_IO;
 	if (!ef_chunk_find(chunk, rowid, &k, &pg))
 		return XTC_E_NOTFOUND;
 	if (pg == 0 || pg > r->ndata)
@@ -887,6 +895,115 @@ run_find(run_t *r, uint32_t tableid, int64_t rowid, uint64_t *rank,
 	if (page != NULL)
 		*page = pg;
 	return XTC_OK;
+}
+
+/* Load chunk ci (absolute index) of the run into chunk: XTC_OK or
+ * XTC_E_IO. */
+static int
+rr_chunk(run_t *r, uint32_t ci, uint8_t *chunk)
+{
+	const uint8_t *c = r->chk + (size_t)ci * RUN_CHK_ENT;
+	uint32_t len = g16(c + 12);
+	int rc;
+
+	if (len > RUN_CHUNK_MAX)
+		return XTC_E_IO;
+	if ((rc = rr_ftr(r, g32(c + 8), chunk, len)) != XTC_OK)
+		return rc;
+	/* A chunk's bytes are checked once per open: a run never changes,
+	 * and every footer page it is read from passed its checksum, so the
+	 * bytes read again are the bytes checked.  The memo is a relaxed
+	 * byte: two readers may both check a chunk. */
+	if (xtc_atomic_load_u8(&r->chk_ok[ci], xtc_mo_relaxed))
+		return XTC_OK;
+	if (!ef_chunk_valid(chunk, len) ||
+	    ef_chunk_first(chunk) != (int64_t)g64(c))
+		return XTC_E_IO;
+	xtc_atomic_store_u8(&r->chk_ok[ci], 1, xtc_mo_relaxed);
+	return XTC_OK;
+}
+
+int
+run_seek(run_t *r, uint32_t tableid, int64_t rowid, int dir, int64_t *found)
+{
+	uint8_t chunk[RUN_CHUNK_MAX];
+	const uint8_t *e = rr_table(r, tableid);
+	int64_t lo, hi;
+	uint32_t c0, nc, a, b, m, n, k, ci;
+	int rc;
+
+	if (e == NULL)
+		return XTC_E_NOTFOUND;
+	lo = (int64_t)g64(e + 24);
+	hi = (int64_t)g64(e + 32);
+	if (dir > 0 ? rowid > hi : rowid < lo)
+		return XTC_E_NOTFOUND;
+	if (dir > 0 ? rowid <= lo : rowid >= hi) {
+		*found = dir > 0 ? lo : hi;
+		return XTC_OK;
+	}
+	/* Here lo < rowid < hi.  The last chunk whose first rowid is <=
+	 * rowid holds the predecessor or the place of the successor. */
+	c0 = g32(e + 16);
+	nc = g32(e + 20);
+	a = 0;
+	b = nc;
+	while (b - a > 1) {
+		m = a + (b - a) / 2;
+		if ((int64_t)g64(r->chk + (size_t)(c0 + m) * RUN_CHK_ENT) <= rowid)
+			a = m;
+		else
+			b = m;
+	}
+	ci = a;
+	if ((rc = rr_chunk(r, c0 + ci, chunk)) != XTC_OK)
+		return rc;
+	n = ef_chunk_count(chunk);
+	/* Binary search the chunk's rowids (ef_chunk_get is a select). */
+	a = 0;
+	b = n;
+	while (a < b) {                   /* first rank with rowid >= target */
+		m = a + (b - a) / 2;
+		if (ef_chunk_get(chunk, m) < rowid)
+			a = m + 1;
+		else
+			b = m;
+	}
+	k = a;
+	if (dir < 0) {
+		if (k < n && ef_chunk_get(chunk, k) == rowid) {
+			*found = rowid;
+			return XTC_OK;
+		}
+		/* k > 0: the chunk's first rowid is <= rowid. */
+		*found = ef_chunk_get(chunk, k - 1u);
+		return XTC_OK;
+	}
+	if (k < n) {
+		*found = ef_chunk_get(chunk, k);
+		return XTC_OK;
+	}
+	/* Past this chunk: the next one's first rowid (rowid < hi, so the
+	 * table has a next chunk). */
+	if (ci + 1u >= nc)
+		return XTC_E_IO;
+	*found = (int64_t)g64(r->chk + (size_t)(c0 + ci + 1u) * RUN_CHK_ENT);
+	return XTC_OK;
+}
+
+int
+run_max_tid(const run_t *r, uint32_t below, uint32_t *tid)
+{
+	uint32_t i, t;
+
+	for (i = r->ntbl; i > 0; i--) {
+		t = g32(r->tbl + (size_t)(i - 1u) * RUN_TBL_ENT);
+		if (t < below) {
+			*tid = t;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* 1 if the n-slot array of data page p is well formed: it fits, and
@@ -1078,4 +1195,198 @@ void
 run_iter_close(run_iter_t *it)
 {
 	xtc_free(it);
+}
+
+/* ---- one table's cursor (the scan iterator's source) ---- */
+
+struct run_cur {
+	run_t    *r;
+	uint32_t  tid;
+	uint32_t  page;              /* the data page copied into pg */
+	uint32_t  slot, n;           /* the row at the cursor, the page's rows */
+	int       have;              /* 1: at a row */
+	int64_t   rid;               /* its rowid */
+	uint8_t  *pg;                /* a copy of the page, cap bytes */
+	uint32_t  cap;
+};
+
+int
+run_cur_create(run_cur_t **out)
+{
+	if ((*out = xtc_calloc(1, sizeof **out)) == NULL)
+		return XTC_E_NOMEM;
+	return XTC_OK;
+}
+
+void
+run_cur_free(run_cur_t *c)
+{
+	if (c == NULL)
+		return;
+	xtc_free(c->pg);
+	xtc_free(c);
+}
+
+/* The rowid of slot i of the copied page (the slots were checked by
+ * rr_slots_ok when it was copied). */
+static int64_t
+rc_rid(const run_cur_t *c, uint32_t i)
+{
+	return (int64_t)g64(c->pg + g16(c->pg + RUN_PG_HDR + 2u * i));
+}
+
+/*
+ * Copy the first data page at or after pg into the cursor: XTC_OK with
+ * c->page and c->n set, XTC_E_NOTFOUND past the table's pages (past the
+ * last data page, or at a page of another table), XTC_E_IO.  Overflow
+ * pages (a long row's continuation) are skipped.
+ */
+static int
+rc_load(run_cur_t *c, uint32_t pg)
+{
+	run_t *r = c->r;
+	const uint8_t *p;
+	bm_frame_t *f;
+	uint32_t kind, n;
+	int rc;
+
+	for (;; pg++) {
+		if (pg == 0 || pg > r->ndata)
+			return XTC_E_NOTFOUND;
+		if ((rc = rr_fix_k(r, pg, 0, &f, &kind)) != XTC_OK)
+			return XTC_E_IO;
+		if (kind == RUN_K_OVF) {
+			bm_unfix(r->bm, f, 0);
+			continue;
+		}
+		p = bm_page(f);
+		n = g16(p + 28);
+		rc = kind != RUN_K_DATA || !rr_slots_ok(p, n, r->ps) ? XTC_E_IO :
+		    g32(p + 24) != c->tid ? XTC_E_NOTFOUND : XTC_OK;
+		if (rc == XTC_OK)
+			memcpy(c->pg, p, r->ps);
+		bm_unfix(r->bm, f, 0);
+		if (rc == XTC_OK) {
+			c->page = pg;
+			c->n = n;
+		}
+		return rc;
+	}
+}
+
+int
+run_cur_seek(run_cur_t *c, run_t *r, uint32_t tableid, int64_t from)
+{
+	uint8_t chunk[RUN_CHUNK_MAX];
+	const uint8_t *e = rr_table(r, tableid);
+	uint32_t c0, nc, a, b, m, k, page, lo, hi;
+	int64_t at;
+	int rc;
+
+	c->have = 0;
+	c->r = r;
+	c->tid = tableid;
+	if (c->cap < r->ps) {
+		xtc_free(c->pg);
+		c->cap = 0;
+		if ((c->pg = xtc_malloc(r->ps)) == NULL)
+			return XTC_E_NOMEM;
+		c->cap = r->ps;
+	}
+	if (e == NULL || from > (int64_t)g64(e + 32))
+		return XTC_E_NOTFOUND;
+	/* The row the cursor starts at and its data page, from one chunk:
+	 * the last chunk whose first rowid is <= from holds the first rowid
+	 * >= from, or it is the next chunk's first. */
+	c0 = g32(e + 16);
+	nc = g32(e + 20);
+	a = 0;
+	b = nc;
+	while (b - a > 1) {
+		m = a + (b - a) / 2u;
+		if ((int64_t)g64(r->chk + (size_t)(c0 + m) * RUN_CHK_ENT) <= from)
+			a = m;
+		else
+			b = m;
+	}
+	if ((rc = rr_chunk(r, c0 + a, chunk)) != XTC_OK)
+		return XTC_E_IO;
+	if (!ef_chunk_lower(chunk, from, &k, &at)) {
+		/* Past this chunk (from < the table's last rowid, so a next
+		 * chunk exists): its first rowid. */
+		if (a + 1u >= nc ||
+		    (rc = rr_chunk(r, c0 + a + 1u, chunk)) != XTC_OK)
+			return XTC_E_IO;
+		k = 0;
+		at = ef_chunk_first(chunk);
+	}
+	page = ef_chunk_page(chunk, k);
+	if (page == 0 || page > r->ndata || rc_load(c, page) != XTC_OK)
+		return XTC_E_IO;            /* the chunk named this page */
+	lo = 0;
+	hi = c->n;
+	while (lo < hi) {
+		m = lo + (hi - lo) / 2u;
+		if (rc_rid(c, m) < at)
+			lo = m + 1u;
+		else
+			hi = m;
+	}
+	if (lo == c->n || rc_rid(c, lo) != at)
+		return XTC_E_IO;
+	c->slot = lo;
+	c->rid = at;
+	c->have = 1;
+	return XTC_OK;
+}
+
+void
+run_cur_clear(run_cur_t *c)
+{
+	c->have = 0;
+}
+
+int
+run_cur_head(const run_cur_t *c, int64_t *rowid)
+{
+	if (!c->have)
+		return 0;
+	*rowid = c->rid;
+	return 1;
+}
+
+int
+run_cur_read(run_cur_t *c, run_row_t *out, uint8_t *buf, size_t cap)
+{
+	static uint8_t none[1];
+
+	if (!c->have)
+		return XTC_E_INVAL;
+	return rr_row(c->r, c->page, c->pg, c->slot, out,
+	    buf != NULL ? buf : none, buf != NULL ? cap : 0);
+}
+
+int
+run_cur_step(run_cur_t *c)
+{
+	int64_t prev = c->rid;
+	int rc;
+
+	if (!c->have)
+		return XTC_E_NOTFOUND;
+	if (++c->slot >= c->n) {
+		/* The table's next data page, past any continuation pages. */
+		if ((rc = rc_load(c, c->page + 1u)) != XTC_OK) {
+			c->have = 0;
+			return rc;
+		}
+		c->slot = 0;
+	}
+	c->rid = rc_rid(c, c->slot);
+	/* Rowids rise strictly within a table: anything else is damage. */
+	if (c->rid <= prev) {
+		c->have = 0;
+		return XTC_E_IO;
+	}
+	return XTC_OK;
 }

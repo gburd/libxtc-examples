@@ -26,6 +26,7 @@
 #include "xtc_sim.h"      /* XTC_SIM_BUGGIFY -- DST pessimal batching (no-op in prod) */
 #include "sx_dst.h"       /* DST planted bugs (no-op in prod) */
 #include "xtc_io.h"       /* xtc_io_backend_name */
+#include "xtc_log.h"      /* XTC_LOG_WARN_F: the open names a discarded tail */
 #include "xtc_fs.h"       /* xtc_fs_dio_align */
 
 #include <dirent.h>     /* wal_seg_list */
@@ -562,12 +563,8 @@ struct wal {
 
 	uint64_t durable_lsn;
 	/* Byte offset of the durable end of the file (always a frame
-	 * boundary), published with durable_lsn so an online checkpoint can
-	 * copy the durable tail from another thread; and a generation bumped
-	 * whenever the handle is rebound to a new file or truncated, so one
-	 * that raced a quiesced rewrite aborts instead of renaming over it. */
+	 * boundary), published with durable_lsn. */
 	uint64_t durable_off;
-	uint64_t gen;
 	/* Fail-stop latch.  Set on the first failed or short log write or
 	 * fdatasync; once set, nothing more is written and every commit
 	 * fails with XTC_E_IO until the log is reopened (process restart).
@@ -766,8 +763,6 @@ wal_dio_job(void *arg)
 
 /* ---- segments (wal_opts_t.segment_bytes) ---- */
 
-static void wal_sync_dir(const char *path);
-
 #define WAL_SEG_FMT "%s/wal-%08u.log"
 
 /* The path of segment `seg` of the log in `dir`. */
@@ -775,6 +770,28 @@ static void
 wal_seg_path(const char *dir, uint32_t seg, char *out, size_t cap)
 {
 	snprintf(out, cap, WAL_SEG_FMT, dir, seg);
+}
+
+/*
+ * Fail-stop the log, logging the first transition once on stderr with
+ * the segment and what failed: a client sees only "I/O error", and an
+ * operator needs the file and the cause (a full disk, EIO) at the moment
+ * it happens (REVIEW-phaseb N3).  The flag is set either way.
+ */
+static void
+wal_fail_now(wal_t *w, const char *what, int rc)
+{
+	char p[1100];
+
+	if (xtc_atomic_exchange_i32(&w->failed, 1, xtc_mo_acq_rel) != 0)
+		return;
+	if (w->dir != NULL)
+		wal_seg_path(w->dir, w->seg, p, sizeof p);
+	else
+		snprintf(p, sizeof p, "the one-file log");
+	fprintf(stderr, "sqlxtc: the write-ahead log fail-stopped: %s %s "
+	    "failed (%s): every later write is refused until restart\n",
+	    what, p, rc != 0 ? xtc_strerror(rc) : "short write");
 }
 
 /* The lowest and highest segment numbers in `dir` (both 0 if there is
@@ -982,9 +999,10 @@ wal_seg_create(wal_t *w, uint32_t seg, uint64_t first_lsn, uint64_t base)
  * LSNs run on without a gap from frame to frame and from one segment's
  * last frame to the next one's header, and every segment but the newest
  * holds complete frames to its end (zeros past them).  Only the newest
- * may end in a torn frame, and a newest segment with no header is a
- * roll's create that crashed before it took a frame (the end of the
- * log).  Each frame at or past from_wa goes to cb (NULL: none).
+ * may end in a torn frame, and only when nothing acknowledged lies past
+ * it (wal_tail_is_torn); a newest segment with no header is a roll's
+ * create that crashed before it took a frame (the end of the log).  Each
+ * frame at or past from_wa goes to cb (NULL: none).
  *
  * XTC_OK when the walk reached the end of the newest segment or cb
  * stopped it; XTC_E_IO, with the failing segment named on stderr, when
@@ -1011,6 +1029,223 @@ wal_walk_bad(const char *dir, uint32_t seg, const char *why)
 	fprintf(stderr, "sqlxtc wal: " WAL_SEG_FMT ": %s: the log is "
 	    "damaged\n", dir, seg, why);
 	return XTC_E_IO;
+}
+
+/*
+ * The unit a storage device persists atomically, and the unit this file
+ * reasons about a torn write in: 512 bytes, the smallest sector any
+ * device we target writes.  A device whose real sector is larger still
+ * persists each 512-byte piece of it all-or-nothing, so the smaller unit
+ * is the safe one to use (etcd's minSectorSize, for the same reason).
+ */
+#define WAL_SECTOR 512u
+
+/*
+ * Does the failing frame's extent [off, next) carry the image of an
+ * INTERRUPTED WRITE rather than of damage at rest?
+ *
+ * The test is etcd's (decoder.isTornEntry): take the 512-byte sectors of
+ * the FILE that the extent falls in, and ask of each whether the extent's
+ * bytes inside it are all zero.  One such sector says the write that
+ * should have put the frame there did not reach it, which is a tear.  The
+ * intersection is what matters, not the whole sector: a tear can leave
+ * the whole of a short frame inside the zeroed tail of one sector while
+ * the next frame starts in the sector after it.
+ *
+ * 1 (a tear) or 0 (damage, including a read error, since bytes that
+ * cannot be read cannot be shown to be zero).
+ */
+static int
+wal_gap_has_zero_sector(int fd, off_t off, off_t next)
+{
+	uint8_t buf[WAL_SECTOR];
+	off_t s, a, b;
+	ssize_t n;
+	size_t i;
+
+	for (s = off - off % (off_t)WAL_SECTOR; s < next;
+	    s += (off_t)WAL_SECTOR) {
+		a = s > off ? s : off;
+		b = s + (off_t)WAL_SECTOR < next ? s + (off_t)WAL_SECTOR : next;
+		do {
+			n = pread(fd, buf, (size_t)(b - a), a);
+		} while (n < 0 && errno == EINTR);
+		if (n != b - a)
+			return 0;
+		for (i = 0; i < (size_t)n && buf[i] == 0; i++)
+			;
+		if (i == (size_t)n)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Is the newest segment's stop at `off` a TORN TAIL (what a crash, a kill
+ * or a power cut leaves) rather than damage in the middle of the log?
+ *
+ * The frame at `off` did not check, so the scan would end the log there
+ * and every commit past it would be silently dropped.  That is right for
+ * a torn tail: the writer's last write was interrupted, so what follows
+ * is the preallocated zeros, or the sectors of one write that the device
+ * did persist.  It is wrong for damage at rest (a flipped byte, a bad
+ * block): the frames after the damaged one are whole, and they hold
+ * commits this store acknowledged.
+ *
+ * The two are told apart by the log itself, in two steps.  First, where
+ * does the failing frame end?  It would have carried LSN `last + 1`, so
+ * the frame after it carries `last + 2`: the search is for those 8 bytes
+ * (a frame's first field) with a checksum check per hit, so a hit by
+ * chance inside a body costs only that check.  Nothing but zeros past
+ * `off` ends it at once, which is the usual tail after a crash and after
+ * a clean close (the preallocated region).  With no complete `last + 2`
+ * frame anywhere past `off`, nothing acknowledged follows and the stop is
+ * a tail.
+ *
+ * Second, with a complete `last + 2` frame at `h`, the failing frame's
+ * true extent is [off, h), and the stop is a tear exactly when some
+ * 512-byte sector of the file has its bytes inside that extent all zero
+ * (wal_gap_has_zero_sector).  Otherwise it is damage and the caller
+ * refuses the log.
+ *
+ * That is sound here because of three properties of this writer:
+ *
+ *   1. A device persists a sector all or nothing, so a byte of the
+ *      failing frame that is wrong lies in a sector the write did not
+ *      reach.
+ *   2. Every byte of the log is written exactly once, and nothing past
+ *      the durable end is ever non-zero.  A segment file is created with
+ *      O_TRUNC and its header block zero-filled before it takes a frame;
+ *      the open truncates a torn tail away before appending; wal_prealloc
+ *      writes zeros ahead of the end; the direct-I/O paths zero the tail
+ *      of their last block (wal_write_dio, wal_write_big_dio,
+ *      wal_dio_setup); a big record's own writes (wal_write_big) only
+ *      extend the file, where unwritten bytes are a hole and read as
+ *      zeros.  The only rewrite is the direct-I/O path's first block,
+ *      written back with the same values its durable bytes already hold.
+ *      So a sector the write did not reach reads as zeros.
+ *   3. At most one write is in flight over the log's end: a flush runs
+ *      only as the leader (w->flushing, taken under fl_mu), and the
+ *      direct writer of a big record and a segment roll each take the
+ *      direct flag AND the leadership and make everything reserved
+ *      durable first.  On the O_DSYNC fd this writer uses, a write
+ *      returns only once it is durable, so the interrupted write is the
+ *      only one whose sectors can be missing.  (On a filesystem without
+ *      O_DSYNC the flush's own writes stay buffered until its fdatasync,
+ *      so more than one may be unpersisted; property 2 covers that, since
+ *      each of those bytes is still written once and was zero before.)
+ *
+ * So a power cut inside one group-commit write, whose several KB the
+ * device may persist out of order, leaves a zeroed sector in the frame
+ * that failed, and the open ends the log there -- none of those frames
+ * was acknowledged, because the write never returned.
+ *
+ * THE LIMIT: a frame whose extent legitimately holds an all-zero sector
+ * -- because the row it carries does -- reads as a tear however it was
+ * damaged, so one flipped bit in it ends the log there and the
+ * acknowledged commits after it are dropped silently.  That is the
+ * behaviour this check replaced, now confined to that shape.  It is not
+ * rare for every payload: measured over real logs, 0 of 115,268 frames
+ * of text and short rows hold such a sector, against 81 to 99.5% of
+ * frames on rows holding a zero-padded fixed-width binary value or an
+ * all-zero BLOB over about a kilobyte.  Closing it needs per-sector
+ * evidence in the frame, which a header checksum cannot give (the torn
+ * image and the flipped-bit image have byte-identical valid headers);
+ * storage phase (c)/(d) gives the writer a guaranteed non-zero marker
+ * byte per sector, which makes an all-zero sector mean "unwritten" by
+ * construction.  A device that tears INSIDE a sector breaks property 1
+ * and so breaks the test.
+ *
+ * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
+ * refuses the log).  A read error reads as damage, since an unreadable
+ * tail cannot be shown to hold nothing.  *gap_at, when non-NULL, takes
+ * the offset of the complete `last + 2` frame found past `off`, or 0
+ * when nothing whole follows (the all-zeros tail of every crash and
+ * clean close), so the caller can report what the stop discards.
+ */
+static int
+wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
+{
+	uint8_t win[256 * 1024], pat[8];
+	uint64_t next = last + 2, lsn;
+	uint32_t len;
+	off_t at = off;
+	ssize_t n;
+	size_t i;
+
+	if (gap_at != NULL)
+		*gap_at = 0;
+	/* Nothing but zeros past it: the usual tail, after a crash and after
+	 * a clean close (the preallocated region, which ends every scan). */
+	if (wal_zero_from(fd, off))
+		return 1;
+	memcpy(pat, &next, sizeof pat);
+	while (at < fsize) {
+		n = pread(fd, win, sizeof win, at);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return n == 0;       /* end of file: torn; error: damage */
+		if ((size_t)n < sizeof pat)
+			return 1;            /* no frame can start in what is left */
+		for (i = 0; i + sizeof pat <= (size_t)n; i++) {
+			if (memcmp(win + i, pat, sizeof pat) != 0)
+				continue;
+			if (wal_frame_ok(fd, at + (off_t)i, fsize, &lsn, &len) &&
+			    lsn == next) {
+				if (gap_at != NULL)
+					*gap_at = at + (off_t)i;
+				return wal_gap_has_zero_sector(fd, off,
+				    at + (off_t)i);
+			}
+		}
+		/* Overlap, so a pattern across the window boundary is seen. */
+		at += n - (off_t)(sizeof pat - 1);
+	}
+	return 1;
+}
+
+/*
+ * Say at WARN what a torn-tail stop discarded (REREVIEW-phaseb SF-2).
+ *
+ * A stop that cuts COMPLETE frames away deserves an operator's
+ * attention.  After a crash those frames were never acknowledged, since
+ * the write that would have put the failing frame there never returned.
+ * But under the limit of wal_tail_is_torn above they may have been, and
+ * then a part of the database has gone; without this line a truncated
+ * history looks exactly like a clean start.
+ *
+ * `stop` is where the log ends and `gap` the offset of the first complete
+ * frame past it.  A `gap` of 0 means nothing whole follows, which is
+ * every crash and every clean close, and those stay SILENT: there is
+ * nothing to report, and the line must not become noise at each start.
+ * Counts the complete frames from `gap` to the end of the file, so the
+ * line names frames and bytes and not just an offset.  The failing frame
+ * itself is not among them (its own bytes are the hole the stop is
+ * about), so the count is the whole frames the log loses.  The message
+ * stays short enough for the default record_max of 256 bytes with a long
+ * directory; what the cut can mean is in sqlxtc.md, not here.
+ */
+static void
+wal_warn_discarded(const char *dir, uint32_t seg, int fd, off_t stop,
+    off_t gap, off_t fsize)
+{
+	off_t at = gap, last = gap;
+	uint64_t lsn;
+	uint32_t len;
+	unsigned long n = 0;
+
+	if (gap == 0)
+		return;
+	while (at < fsize && wal_frame_ok(fd, at, fsize, &lsn, &len)) {
+		at += (off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC;
+		last = at;
+		n++;
+	}
+	XTC_LOG_WARN_F("sqlxtc wal: " WAL_SEG_FMT " ends at %#llx: %lu whole "
+	    "frame%s (%llu bytes) past it were discarded as an interrupted "
+	    "write", dir, seg, (unsigned long long)stop, n, n == 1 ? "" : "s",
+	    (unsigned long long)(last - gap));
 }
 
 /* Walk one segment (fd) of the chain: see wal_walk. */
@@ -1075,10 +1310,22 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	free(buf);
 	k->end = off;
 	/* Only the newest segment may end before its last byte in anything
-	 * but zeros (a roll waits until the old segment is durable). */
+	 * but zeros (a roll waits until the old segment is durable), and only
+	 * when nothing whole lies past the frame it ends at, or that frame's
+	 * own bytes carry the image of an interrupted write. */
 	if (rc == XTC_OK && !k->stopped && !newest && !wal_zero_from(fd, off))
 		rc = wal_walk_bad(k->dir, seg, "a damaged frame before the "
 		    "end of an older segment");
+	if (rc == XTC_OK && !k->stopped && newest) {
+		off_t gap = 0;
+
+		if (!wal_tail_is_torn(fd, off, k->last, r.fsize, &gap))
+			rc = wal_walk_bad(k->dir, seg, "a frame that does not "
+			    "check with whole frames of the log after it: the "
+			    "damage is inside the log, not a torn tail");
+		else
+			wal_warn_discarded(k->dir, seg, fd, off, gap, r.fsize);
+	}
 	return rc;
 }
 
@@ -1109,10 +1356,11 @@ wal_seg_walk(struct wal_walk *k, uint32_t first, uint32_t hi)
  * Open the segment log for wal_open: create the directory, then either
  * start segment 1 (no segment, or not append: an existing log is
  * removed) or append to the newest segment after its last complete
- * frame.  The whole chain is checked first, the way wal_scan_segs reads
- * it (wal_seg_walk): appending past a point recovery stops at would make
- * every later commit invisible to it, so a lost or damaged older
- * segment refuses the open (XTC_E_IO).  Sets w->fd, seg, seg_lo and
+ * frame.  The chain from opts->check_from's segment (the oldest when it
+ * is 0, or below the oldest) is checked first, the way wal_scan_segs
+ * reads it (wal_seg_walk): appending past a point recovery stops at
+ * would make every later commit invisible to it, so a lost or damaged
+ * segment there refuses the open (XTC_E_IO).  Sets w->fd, seg, seg_lo and
  * seg_base; *o is the log position of the append point and *maxlsn the
  * last LSN issued: the highest one on disk, or the newest header's first
  * LSN - 1 when no frame is left (retention deleted every segment that
@@ -1127,7 +1375,7 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	struct wal_seg_hdr h;
 	struct stat sb;
 	char p[1200];
-	uint32_t lo, hi;
+	uint32_t lo, hi, first;
 	uint64_t s;
 	int rc;
 
@@ -1155,7 +1403,14 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	}
 	memset(&k, 0, sizeof k);
 	k.dir = w->dir;
-	if (hi != 0 && (rc = wal_seg_walk(&k, lo, hi)) != XTC_OK)
+	/* A check_from past the newest segment is left to the replay, which
+	 * refuses it (wal_scan_segs_end): here the newest is walked. */
+	first = WAL_WA_SEG(opts->check_from);
+	if (first < lo)
+		first = lo;
+	if (first > hi)
+		first = hi;
+	if (hi != 0 && (rc = wal_seg_walk(&k, first, hi)) != XTC_OK)
 		return rc;
 	if (hi != 0 && k.nohdr) {
 		/* The roll's create that crashed: drop it, and append to the
@@ -1638,7 +1893,7 @@ wal_flush_locked(wal_t *w, uint64_t need)
 		w->s_commits += nrec;
 		if (nrec > w->s_maxbatch) w->s_maxbatch = nrec;
 	} else {
-		xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+		wal_fail_now(w, "a write or fdatasync of", 0);
 		w->s_failed += nrec;
 	}
 }
@@ -1828,7 +2083,6 @@ wal_roll_swap(wal_t *w, const struct wal_roll_job *j)
 		w->seg_lo = j->del_upto;
 	w->seg_base = j->base;
 	wal_reset_marks(w, j->base + WAL_SEG_HDR, w->next_lsn);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	wal_unlock(&w->fl_mu);
 	wal_unlock(&w->res_mu);
 }
@@ -1902,7 +2156,7 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 		if (rc != XTC_OK || res != 0) {
 			/* The job closed what it opened; the old segment
 			 * stays open and full. */
-			xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+			wal_fail_now(w, "starting the segment after", rc);
 			rc = XTC_E_IO;
 		} else {
 			wal_roll_swap(w, &j);
@@ -2036,7 +2290,7 @@ wal_append_direct(wal_t *w, const void *record, uint32_t len, uint64_t *end,
 	} else {
 		/* fail-stop: the reserved range is never published, so no LSN
 		 * after it can become durable either */
-		xtc_atomic_store_i32(&w->failed, 1, xtc_mo_release);
+		wal_fail_now(w, "a write of", 0);
 		w->s_failed++;
 	}
 	w->flushing = 0;
@@ -2356,12 +2610,10 @@ wal_rebind_at(wal_t *w, const char *path, off_t off, uint64_t lsn)
 	w->dsync = dsync;
 	wal_reset_marks(w, (uint64_t)off, lsn);
 	wal_dio_setup(w);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	return XTC_OK;
 }
 
-/* fsync the directory holding `path`, so a rename into it is durable. */
-static void
+void
 wal_sync_dir(const char *path)
 {
 	char dir[1100];
@@ -2539,215 +2791,6 @@ wal_checkpoint(wal_t *w, const char *path,
 	return XTC_OK;
 }
 
-/*
- * Online checkpoint (see wal.h).  The compacted file is written exactly
- * as wal_checkpoint writes it (wal_cmp_emit), then the live log's
- * durable frames after the begin point are appended to it, re-numbered
- * so the new file's LSNs keep rising past every LSN the old file handed
- * out (each copied frame takes one new LSN, and the dump adds at least
- * one, so the final next_lsn exceeds the old one).
- */
-struct wal_ock {
-	wal_t   *w;
-	char     path[1100], tmp[1100];
-	int      src_fd;              /* the live log, read side */
-	off_t    src_off;             /* next live-log byte to copy */
-	uint64_t gen;                 /* w->gen at begin */
-	uint64_t frames;              /* live-log frames copied */
-	uint8_t *rbuf;
-	size_t   rcap;
-	struct wal_cmp_ctx c;
-};
-
-int
-wal_ockpt_begin(wal_t *w, const char *path, wal_ock_t **out)
-{
-	wal_ock_t *k;
-	if (w == NULL || path == NULL || out == NULL ||
-	    (int)strlen(path) + 9 >= (int)sizeof k->tmp || w->seg_bytes != 0)
-		return XTC_E_INVAL;
-	if (xtc_atomic_load_i32(&w->failed, xtc_mo_acquire))
-		return XTC_E_IO;
-	if ((k = calloc(1, sizeof *k)) == NULL)
-		return XTC_E_NOMEM;
-	k->w = w;
-	k->src_fd = -1;
-	k->c.fd = -1;
-	snprintf(k->path, sizeof k->path, "%s", path);
-	snprintf(k->tmp, sizeof k->tmp, "%s.ocompact", path);
-	k->rcap = WAL_CMP_BUF;
-	k->rbuf = malloc(k->rcap);
-	k->c.buf = malloc(WAL_CMP_BUF);
-	k->src_fd = open(path, O_RDONLY);
-	if (k->src_fd >= 0)
-		wal_rd_seq(k->src_fd);
-	k->c.fd = open(k->tmp, O_RDWR | O_CREAT | O_TRUNC, 0600);
-	if (k->rbuf == NULL || k->c.buf == NULL || k->src_fd < 0 || k->c.fd < 0) {
-		wal_ockpt_abort(k);
-		return XTC_E_INTERNAL;
-	}
-	/* Quiesced: every logged record is durable, so the durable end is
-	 * the append end and the durable LSN the last one handed out. */
-	k->src_off =
-	    (off_t)xtc_atomic_load_u64(&w->durable_off, xtc_mo_acquire);
-	k->c.lsn = xtc_atomic_load_u64(&w->durable_lsn, xtc_mo_acquire);
-	k->gen = xtc_atomic_load_u64(&w->gen, xtc_mo_acquire);
-	*out = k;
-	return XTC_OK;
-}
-
-void
-wal_ockpt_emitter(wal_ock_t *k, wal_emit_fn *fn, void **ctx)
-{
-	*fn = wal_cmp_emit;
-	*ctx = &k->c;
-}
-
-/* Copy the live log's frames in [src_off, end) to the compacted file,
- * re-numbered.  `end` is a durable frame boundary.  Stops after about
- * `max` bytes (0 = no limit) so a caller can check for cancellation
- * between slices. */
-static int
-wal_ock_copy(wal_ock_t *k, off_t end, off_t max)
-{
-	off_t start = k->src_off;
-	while (k->src_off < end && !k->c.err &&
-	    (max == 0 || k->src_off - start < max)) {
-		size_t want = (size_t)(end - k->src_off), pos = 0;
-		ssize_t n;
-		if (want > k->rcap)
-			want = k->rcap;
-		n = pread(k->src_fd, k->rbuf, want, k->src_off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n < (ssize_t)WAL_REC_HDR)
-			return XTC_E_INTERNAL;    /* end is not a frame boundary */
-		for (;;) {
-			uint64_t lsn, crc;
-			uint32_t len;
-			size_t fl;
-			if (pos + WAL_REC_HDR > (size_t)n)
-				break;
-			memcpy(&lsn, k->rbuf + pos, 8);
-			memcpy(&len, k->rbuf + pos + 8, 4);
-			/* durable frames below `end`: a length past it is corrupt */
-			if ((off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC >
-			    end - (k->src_off + (off_t)pos))
-				return XTC_E_INTERNAL;
-			fl = WAL_REC_HDR + len + WAL_REC_CRC;
-			if (pos + fl > (size_t)n) {
-				if (pos == 0) {       /* one frame larger than the buffer */
-					uint8_t *nb;
-					if ((off_t)fl > end - k->src_off)
-						return XTC_E_INTERNAL;
-					if ((nb = realloc(k->rbuf, fl)) == NULL)
-						return XTC_E_NOMEM;
-					k->rbuf = nb;
-					k->rcap = fl;
-				}
-				break;
-			}
-			memcpy(&crc, k->rbuf + pos + WAL_REC_HDR + len, WAL_REC_CRC);
-			if (!wal_sum_ok(crc, k->rbuf + pos, len))
-				return XTC_E_INTERNAL;   /* never launder a bad frame */
-#if XTC_DST_BUG(XTC_DST_BUG_OCKDROP)
-			/* planted: a copy round drops its last frame */
-			if (k->src_off + (off_t)(pos + fl) == end) {
-				pos += fl;
-				continue;
-			}
-#endif
-			wal_cmp_emit(&k->c, k->rbuf + pos + WAL_REC_HDR, len);
-			k->frames++;
-			pos += fl;
-		}
-		k->src_off += (off_t)pos;
-	}
-	return k->c.err ? XTC_E_INTERNAL : XTC_OK;
-}
-
-int
-wal_ockpt_catchup(wal_ock_t *k, uint64_t *left)
-{
-	off_t end;
-	int rc;
-	if (xtc_atomic_load_u64(&k->w->gen, xtc_mo_acquire) != k->gen)
-		return XTC_E_AGAIN;           /* the log was rewritten under us */
-	end = (off_t)xtc_atomic_load_u64(&k->w->durable_off, xtc_mo_acquire);
-	rc = wal_ock_copy(k, end, (off_t)(64u << 20));   /* bounded slice */
-	wal_cmp_flush(&k->c);
-	/*
-	 * Write the new log back now, while commits run: wal_ockpt_finish's
-	 * fsync runs with commits quiesced, and with the whole dump still
-	 * dirty it took 109-175 ms on a 100k-account ledger and 455-506 ms on
-	 * a TPC-C W=10 store -- every commit waited for it.  After this it
-	 * flushes only the last slice.  Correctness does not depend on it
-	 * (finish still fsyncs); a failure here is left for finish to see.
-	 */
-	if (rc == XTC_OK && !k->c.err)
-		(void)fdatasync(k->c.fd);
-	if (left != NULL)
-		*left = (uint64_t)xtc_atomic_load_u64(&k->w->durable_off,
-		            xtc_mo_acquire) -
-		    (uint64_t)k->src_off;
-	return rc != XTC_OK ? rc : (k->c.err ? XTC_E_INTERNAL : XTC_OK);
-}
-
-int
-wal_ockpt_finish(wal_ock_t *k, uint64_t *frames)
-{
-	wal_t *w = k->w;
-	int rc;
-	if (xtc_atomic_load_u64(&w->gen, xtc_mo_acquire) != k->gen) {
-		wal_ockpt_abort(k);
-		return XTC_E_AGAIN;
-	}
-	if (xtc_atomic_load_i32(&w->failed, xtc_mo_acquire)) {
-		wal_ockpt_abort(k);
-		return XTC_E_IO;
-	}
-	/* Quiesced: the durable end is the append end, so after this copy
-	 * the new file holds every record the old one does past the dump. */
-	rc = wal_ock_copy(k,
-	    (off_t)xtc_atomic_load_u64(&w->durable_off, xtc_mo_acquire), 0);
-	wal_cmp_flush(&k->c);
-	if (rc != XTC_OK || k->c.err || k->c.off == 0 || fsync(k->c.fd) != 0) {
-		wal_ockpt_abort(k);
-		return rc != XTC_OK ? rc : XTC_E_INTERNAL;
-	}
-	(void)close(k->c.fd);
-	k->c.fd = -1;
-	if (rename(k->tmp, k->path) != 0) {
-		wal_ockpt_abort(k);
-		return XTC_E_INTERNAL;
-	}
-	wal_sync_dir(k->path);
-	rc = wal_rebind_at(w, k->path, k->c.off, k->c.lsn);
-	if (rc == XTC_OK)
-		w->last_pos = (uint64_t)k->c.last;
-	if (rc == XTC_OK && frames != NULL)
-		*frames = k->frames;
-	k->tmp[0] = '\0';                /* renamed: nothing to unlink */
-	wal_ockpt_abort(k);              /* release the rest */
-	return rc;
-}
-
-void
-wal_ockpt_abort(wal_ock_t *k)
-{
-	if (k == NULL)
-		return;
-	if (k->c.fd >= 0)
-		(void)close(k->c.fd);
-	if (k->src_fd >= 0)
-		(void)close(k->src_fd);
-	if (k->tmp[0] != '\0')
-		(void)unlink(k->tmp);
-	free(k->c.buf);
-	free(k->rbuf);
-	free(k);
-}
-
 int
 wal_scan_ex(const char *path, wal_replay_cb cb, void *user, wal_tail_t *tail)
 {
@@ -2817,23 +2860,51 @@ int
 wal_scan_segs(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
     void *user)
 {
+	return wal_scan_segs_end(dir, from_wa, cb, user, NULL);
+}
+
+int
+wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
+    void *user, uint64_t *end_wa)
+{
 	struct wal_walk k;
 	uint32_t lo, hi, first;
+	int rc;
 
+	if (end_wa != NULL)
+		*end_wa = 0;
 	if (dir == NULL || cb == NULL)
 		return XTC_E_INVAL;
 	wal_seg_list(dir, &lo, &hi);
 	if (hi == 0)
 		return from_wa == 0 ? XTC_OK : XTC_E_NOTFOUND;
 	first = from_wa == 0 ? lo : WAL_WA_SEG(from_wa);
-	if (first < lo)
-		return XTC_E_NOTFOUND;       /* deleted by retention */
+	/* Below the oldest: deleted by retention.  Past the newest: the
+	 * segment that held from_wa is gone, and with it every frame from
+	 * there on (only damage removes the newest segment). */
+	if (first < lo || first > hi)
+		return XTC_E_NOTFOUND;
 	memset(&k, 0, sizeof k);
 	k.dir = dir;
 	k.from_wa = from_wa;
 	k.cb = cb;
 	k.user = user;
-	return wal_seg_walk(&k, first, hi);
+	rc = wal_seg_walk(&k, first, hi);
+	/* The end: the newest segment's append point, or, when it is a
+	 * roll's header-less create, the one before it (if walked). */
+	if (rc == XTC_OK && !k.stopped && end_wa != NULL) {
+		if (!k.nohdr)
+			*end_wa = WAL_WA(hi, (uint64_t)k.end);
+		else if (hi > first)
+			*end_wa = WAL_WA(hi - 1u, (uint64_t)k.end);
+	}
+	return rc;
+}
+
+void
+wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi)
+{
+	wal_seg_list(dir, lo, hi);
 }
 
 int
@@ -2850,7 +2921,6 @@ wal_truncate(wal_t *w)
 	}
 	/* next append at offset 0; next_lsn keeps rising */
 	wal_reset_marks(w, 0, w->next_lsn);
-	xtc_atomic_fetch_add_u64(&w->gen, 1, xtc_mo_acq_rel);
 	wal_unlock(&w->fl_mu);
 	wal_unlock(&w->res_mu);
 	return XTC_OK;

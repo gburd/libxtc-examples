@@ -253,7 +253,7 @@ main(void)
 	CK(sx_storage_close() == SX_OK);
 
 	(void)sx_shutdown();
-	unlink(path); unlink(wal);
+	t_store_rm(path);
 	if (g_fail) {
 		fprintf(stderr, "FAIL: test_idx_trust\n");
 		return 1;

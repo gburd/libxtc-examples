@@ -43,4 +43,24 @@ typedef struct conn_opts {
 
 int conn_spawn(xtc_loop_t *loop, const conn_opts_t *opts, xtc_pid_t *out_pid);
 
+/*
+ * Close every connection, for the server's drain.  Call from a proc (the
+ * listener) while the loops run, after the listener stopped accepting.
+ * Each connection finishes the statement it is running and sends its
+ * reply, answers every request it has not started with the error "server
+ * shutting down", and closes; its teardown rolls back an open
+ * transaction.  An idle connection closes at once.  A connection still
+ * there grace_ns after the call is killed: the kill lands when the
+ * statement it runs returns, and a write that has not reached its
+ * commit by then commits nothing.  Returns once every connection proc has finished its
+ * teardown, so that none holds an engine resource; a statement that
+ * never returns keeps it waiting (the caller bounds the wait).  NB: one
+ * drain per process; a connection proc that starts after it closes
+ * without opening a handle.
+ */
+void conn_drain(int64_t grace_ns);
+
+/* Connection procs that have not finished their teardown. */
+int conn_live(void);
+
 #endif /* SQLXTC_CONN_H */

@@ -134,12 +134,19 @@ run(int trickler, int doomed, int fail_io)
 		close(bm->fd);
 		bm->fd = saved_fd;
 		saved_fd = -1;
-		CHECK(flush_frame(bm, f) == 1, "failed write can be retried");
-		CHECK(xtc_atomic_load_i32(&f->dirty, xtc_mo_seq_cst) == 0,
-		    "retry cleans frame");
+		/* No retry after a write error (bm_set_write_fail_hook): the
+		 * failure is latched, the frame stays dirty, and nothing is
+		 * written even with the file writable again. */
+		CHECK(bm_write_failed(bm), "failed write is latched");
+		CHECK(flush_frame(bm, f) == 0, "failed write is not retried");
+		CHECK(xtc_atomic_load_i32(&f->dirty, xtc_mo_seq_cst) == 1,
+		    "failed frame stays dirty");
+		CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) != 1 ||
+		    got != 0x72, "failed image never reaches the file");
+	} else {
+		CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) == 1 &&
+		    got == 0x72, "writeback persists image");
 	}
-	CHECK(pread(bm->fd, &got, 1, (off_t)pid * bm->page_size) == 1 &&
-	    got == 0x72, "writeback persists image");
 	xtc_aligned_free(snap);
 	bm_destroy(bm);
 	unlink(path);

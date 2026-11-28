@@ -267,7 +267,7 @@ run_sql(void)
 	}
 	sx_close(h);
 	(void)sx_storage_close();
-	unlink(path);
+	t_store_rm(path);
 	unlink(wal);
 	return fail;
 }

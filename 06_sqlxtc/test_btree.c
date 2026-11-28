@@ -23,6 +23,7 @@
  *	    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 /tmp/test_btree'
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,7 +114,7 @@ make_bm(char *path_out, uint32_t page_size, uint32_t n_frames)
 	bm_t *bm = NULL;
 	int fd;
 
-	t_tmpl(path_out, 64, "sqlxtc-btree");   /* callers pass char[64] */
+	t_tmpl(path_out, PATH_MAX, "sqlxtc-btree");   /* callers pass char[PATH_MAX] */
 	fd = mkstemp(path_out);
 	CHECK(fd >= 0, "mkstemp");
 	(void)close(fd);
@@ -139,7 +140,7 @@ make_bm(char *path_out, uint32_t page_size, uint32_t n_frames)
 static void
 test_routing(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	bm_t *bm = make_bm(path, 512, 8);
 	bt_t *bt = NULL;
 	bt_stats_t st;
@@ -259,7 +260,7 @@ test_routing(void)
 static void
 test_big(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	const uint32_t PAGE_SZ = 4096;
 	const uint32_t N_FRAMES = 24;
 	const int N = 5000;
@@ -404,7 +405,7 @@ test_big(void)
 static void
 test_binary(void)
 {
-	char path[64];
+	char path[PATH_MAX];
 	bm_t *bm = make_bm(path, 1024, 8);
 	bt_t *bt = NULL;
 	const int NB = 300;

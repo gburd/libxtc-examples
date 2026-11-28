@@ -128,7 +128,7 @@ main(void)
 	TCK(nodes > 10, "the workload built only %ld node pages", nodes);
 	TCK(bad_pages == 0, "%ld node pages carry %ld bytes of memory outside "
 	    "their live header, slots and cells", bad_pages, dirty);
-	unlink(path);
+	t_store_rm(path);
 	unlink(wal);
 	printf("test_page_bytes: %s\n", g_fail ? "FAILED" : "ok");
 	return g_fail;

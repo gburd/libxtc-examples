@@ -5,8 +5,11 @@
  * SPDX-License-Identifier: ISC
  *
  * examples/06_sqlxtc/test_close_prune.c
- *	A clean close leaves one version per live row (sx_storage_close
- *	runs the version GC before the final flush).
+ *	A clean close leaves no superseded version in the tree
+ *	(sx_storage_close runs the version GC before the final flush).  The
+ *	current versions live in the row log; the tree holds only the
+ *	superseded ones (the MVCC interim), which no snapshot needs once no
+ *	connection is open.
  *
  *	Autovacuum prunes a row's old versions inline only while prunes
  *	keep paying (it backs off to 1 write in 256 when they do not), so
@@ -14,11 +17,11 @@
  *	versions; the ledger load left ~5 per account row on disk.  With no
  *	connection open there is no snapshot to keep them for.
  *	(1) 2000 rows updated 6 times each in their own transactions, an
- *	    open/close cycle: the reopened tree holds exactly 2000 version
- *	    entries for the table (was ~2000 x 7 less what autovacuum
- *	    took), and every row reads back its last value.
- *	(2) 500 deleted rows leave no version entry (their tombstones go
- *	    too), and a count still sees 1500 rows.
+ *	    open/close cycle: the tree holds superseded versions before the
+ *	    close and none after it, and every row reads back its last
+ *	    value.
+ *	(2) 500 deleted rows: still no version entry after a close, and a
+ *	    count sees 1500 rows.
  *	(3) An index whose entry keys are exactly 20 bytes long, the
  *	    length of a version key ([0xFE][index id:4][one 6-byte number
  *	    element:7][rowid:8]), keeps every entry: the GC stops at the
@@ -116,6 +119,7 @@ main(void)
 		}
 	nv = versions();
 	printf("  before close: %ld version entries for %d rows\n", nv, NROW);
+	CK(nv > 0);                   /* superseded versions are in the tree */
 	sx_close(db);
 	CK(sx_storage_close() == SX_OK);
 
@@ -124,7 +128,7 @@ main(void)
 	nv = versions();
 	printf("  after a clean close: %ld version entries for %d rows\n",
 	    nv, NROW);
-	CK(nv == NROW);
+	CK(nv == 0);
 	CK(sx_open(":memory:", &db) == SX_OK);
 	if (db == NULL)
 		return 1;
@@ -142,7 +146,7 @@ main(void)
 	nv = versions();
 	printf("  after deleting 500 and a clean close: %ld version entries\n",
 	    nv);
-	CK(nv == NROW - 500);
+	CK(nv == 0);
 	CK(sx_open(":memory:", &db) == SX_OK);
 	if (db != NULL) {
 		(void)sx_exec(db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT)",
@@ -196,10 +200,7 @@ main(void)
 	for (j = 0; j < 4; j++) {
 		long live;
 		uint64_t miss = 0, stale = 0;
-		for (i = 0; i < 5; i++) {   /* a fresh store: no log to recover */
-			snprintf(side, sizeof side, "%s%s", path, sfx[i]);
-			unlink(side);
-		}
+		t_store_rm(path);           /* a fresh store: no log to recover */
 		CK(sx_storage_open(path, 4096) == SX_OK);
 		CK(sx_open(":memory:", &db) == SX_OK);
 		if (db == NULL)
@@ -237,6 +238,7 @@ main(void)
 		CK(sx_storage_close() == SX_OK);
 	}
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 5; i++) {
 		snprintf(side, sizeof side, "%s%s", path, sfx[i]);
 		unlink(side);
@@ -245,6 +247,6 @@ main(void)
 		fprintf(stderr, "FAIL: test_close_prune\n");
 		return 1;
 	}
-	printf("  ok   a clean close keeps one version per live row\n");
+	printf("  ok   a clean close keeps no superseded version\n");
 	return 0;
 }

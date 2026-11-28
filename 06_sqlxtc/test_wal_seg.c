@@ -27,9 +27,21 @@
  *	  chain      a damaged frame in an older segment, or a missing
  *	             middle segment, refuses both the append open and the
  *	             scan (XTC_E_IO): no commit is acknowledged past a point
- *	             recovery cannot read;
- *	  refuse     wal_checkpoint, the online checkpoint and wal_truncate
+ *	             recovery cannot read; a segment below the open's
+ *	             check_from is not read;
+ *	  refuse     wal_checkpoint and wal_truncate
  *	             refuse a segmented log; a one-file log reports wa 0.
+ *
+ *	Under valgrind it needs --fair-sched=yes, as test/test_valgrind.sh
+ *	runs it (with XTC_UNDER_VALGRIND=1).  While a roll writes the new
+ *	segment on a blocking-pool thread, every committer on the loop naps
+ *	in 20 us steps (wal_nap), so the loop thread never blocks in a
+ *	system call; valgrind's default scheduler lock is not fair and the
+ *	loop thread keeps taking it, so the pool thread whose pwrite has
+ *	returned never runs again and the test hangs.  The kernel's
+ *	scheduler has no such starvation (400 native runs pass).  So a
+ *	valgrind run without the harness's marker is refused with that
+ *	reason, rather than left to hang.
  */
 
 #include <assert.h>
@@ -494,8 +506,20 @@ t_chain(void)
 	close(fd);
 	CK(wal_open(&wo, &w) == XTC_E_IO);
 	CK(wal_scan_segs(g_dir, 0, count_cb, &n) == XTC_E_IO);
+	/* check_from in segment 3: the damage in segment 2 is below what
+	 * a replay from there reads, so the open does not read it either;
+	 * damage at or past check_from still refuses it. */
+	wo.check_from = WAL_WA(3, 0);
+	w = NULL;
+	CK(wal_open(&wo, &w) == XTC_OK);
+	if (w != NULL)
+		wal_close(w);
+	wo.check_from = mid;                 /* in segment 2 */
+	CK(wal_open(&wo, &w) == XTC_E_IO);
+	wo.check_from = 0;
 	printf("  chain: a damaged, short or dirty older segment, or a missing "
-	    "middle one, refuses the open and the scan\n");
+	    "middle one, refuses the open and the scan; one below check_from "
+	    "is not read\n");
 }
 
 static int
@@ -511,7 +535,6 @@ t_refuse(void)
 {
 	char one[300];
 	wal_opts_t wo = { 0 };
-	wal_ock_t *k = NULL;
 	uint64_t lsn, wa = 99;
 	wal_t *w;
 	int fd;
@@ -520,7 +543,6 @@ t_refuse(void)
 	if (w == NULL)
 		return;
 	CK(wal_checkpoint(w, g_dir, dump_one, NULL) == XTC_E_INVAL);
-	CK(wal_ockpt_begin(w, g_dir, &k) == XTC_E_INVAL);
 	CK(wal_truncate(w) == XTC_E_INVAL);
 	wal_close(w);
 	t_tmpl(one, sizeof one, "walseg-one");
@@ -549,9 +571,27 @@ cleanup(void)
 	(void)rmdir(g_dir);
 }
 
+/* 1 when valgrind runs this process: it preloads its vgpreload_*.so. */
+static int
+under_valgrind(void)
+{
+	const char *p = getenv("LD_PRELOAD");
+
+	return p != NULL && strstr(p, "vgpreload") != NULL;
+}
+
 int
 main(void)
 {
+	if (under_valgrind() && getenv("XTC_UNDER_VALGRIND") == NULL) {
+		fprintf(stderr, "test_wal_seg: under valgrind this test needs "
+		    "--fair-sched=yes (the default scheduler starves the "
+		    "blocking-pool thread writing a new segment while the "
+		    "committers nap on the loop); run it as test/test_valgrind.sh "
+		    "does: XTC_UNDER_VALGRIND=1 valgrind --fair-sched=yes "
+		    "./test_wal_seg\n");
+		return 2;
+	}
 	t_tmpl(g_dir, sizeof g_dir, "walseg");
 	if (mkdtemp(g_dir) == NULL) {
 		perror("mkdtemp");

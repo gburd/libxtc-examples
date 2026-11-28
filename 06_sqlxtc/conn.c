@@ -29,6 +29,7 @@
 #include "xtc_net.h"
 #include "xtc_log.h"
 #include "xtc_stats.h"
+#include "xtc_sync.h"
 
 /* Query instrumentation; defined in metrics.c.  NULL-checked
  * before use so the connection path runs even if registration
@@ -66,6 +67,28 @@ sql_text_is(const char *q, size_t n, const char *kw)
 #define DEFAULT_WRITE_CAP  (64 * 1024)
 #define DEFAULT_MAX_LINE   (1024 * 1024)
 #define CONN_OUT_SOFT      (256 * 1024)  /* stop running requests past this */
+
+/* The reply to a request read after the server's drain began. */
+#define CONN_MSG_DRAIN     "server shutting down"
+
+/*
+ * The live connection procs, for the server's drain (conn_drain).  A proc
+ * is linked when it starts and unlinked at the END of its teardown, after
+ * its engine handle is closed, so an empty list means no connection holds
+ * a lock, a pin, a snapshot or an RCU read side: the store can close.  The
+ * server's conn_count cannot say that, because the teardown gives the
+ * --max-clients slot back first.  g_drain is set once, by the drain; a
+ * proc that starts after it closes without opening a handle.
+ */
+typedef struct conn_live {
+	struct conn_live *prev, *next;
+	xtc_pid_t         pid;
+} conn_live_t;
+
+static xtc_amutex_t *g_live_mu;
+static conn_live_t   g_live = { &g_live, &g_live, { 0 } };
+static int           g_nlive;
+static int           g_drain;
 
 typedef struct conn_state {
 	int        fd;
@@ -112,6 +135,8 @@ typedef struct conn_state {
 	 * handle (connection-per-proc), 0 when it is the shared handle. */
 	sx_db     *h_conn;
 	int        h_owned;
+
+	conn_live_t live;        /* on the live list from start to teardown */
 } conn_state_t;
 
 /* Forward declared in main.c */
@@ -363,6 +388,31 @@ conn_test_kill(conn_state_t *st, const quack_msg_t *msg)
 	return 1;
 }
 
+/*
+ * "SHOW STORAGE": one row with the row log's nursery rows, its runs on
+ * disk and the nursery flushes since the open (sx_storage_rowlog_stats).
+ * A bench reads it to state the store's shape next to its numbers.
+ */
+static void
+conn_show_storage(conn_state_t *st)
+{
+	uint64_t nursery, runs, flushes;
+
+	sx_storage_rowlog_stats(&nursery, &runs, &flushes);
+	if (quack_emit_cols_begin(&st->wbuf) < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 0, "nursery_rows") < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 1, "runs") < 0 ||
+	    quack_emit_cols_name(&st->wbuf, 2, "flushes") < 0 ||
+	    quack_emit_cols_end(&st->wbuf) < 0 ||
+	    quack_emit_row_begin(&st->wbuf) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 0, (int64_t)nursery) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 1, (int64_t)runs) < 0 ||
+	    quack_emit_row_int(&st->wbuf, 2, (int64_t)flushes) < 0 ||
+	    quack_emit_row_end(&st->wbuf) < 0 ||
+	    quack_emit_done(&st->wbuf, 1) < 0)
+		quack_emit_err(&st->wbuf, "oom");
+}
+
 /* Process as many full lines as available in rbuf.  Returns 0
  * on success.  Stops early if the write buffer grows large; the
  * conn loop will flush before continuing. */
@@ -379,6 +429,14 @@ process_lines(conn_state_t *st)
 		nl = (char *)memchr(st->rbuf, '\n', st->rlen);
 		if (!nl) break;
 		line_len = (size_t)(nl - st->rbuf);
+
+		/* The server is draining (conn_drain): a request not started
+		 * yet is refused, and the caller closes the connection once
+		 * the buffered lines are answered. */
+		if (xtc_atomic_load_i32(&g_drain, xtc_mo_acquire)) {
+			quack_emit_err(&st->wbuf, CONN_MSG_DRAIN);
+			goto consume;
+		}
 
 		/* Parse */
 		if (quack_parse(st->rbuf, line_len, &msg) < 0) {
@@ -400,6 +458,10 @@ process_lines(conn_state_t *st)
 			if (sql_text_is(msg.q, msg.q_len,
 			                "SHOW PROCESSES")) {
 				admin_show_processes(&st->wbuf);
+				break;
+			}
+			if (sql_text_is(msg.q, msg.q_len, "SHOW STORAGE")) {
+				conn_show_storage(st);
 				break;
 			}
 			if (conn_test_kill(st, &msg))
@@ -458,6 +520,87 @@ process_lines(conn_state_t *st)
 }
 
 /*
+ * The live list's lock, created on first use.  Two first users at once
+ * each create one and the CAS keeps a single winner.
+ */
+static xtc_amutex_t *
+conn_live_mu(void)
+{
+	xtc_amutex_t *m = xtc_atomic_load_ptr(&g_live_mu, xtc_mo_acquire), *mine;
+
+	if (m != NULL)
+		return m;
+	if (xtc_amutex_create(&mine) != XTC_OK)
+		return NULL;
+	if (!xtc_atomic_cas_ptr(&g_live_mu, &m, mine, xtc_mo_acq_rel,
+	    xtc_mo_acquire)) {
+		xtc_amutex_destroy(mine);
+		return m;
+	}
+	return mine;
+}
+
+/*
+ * Put this proc on the live list, unless the server's drain has begun:
+ * 1 linked, 0 draining or out of memory (the proc then closes without
+ * opening a handle).  The check and the link share the drain's lock, so
+ * a proc either is on the list the drain waits for or never touches the
+ * engine.
+ */
+static int
+conn_live_link(conn_state_t *st)
+{
+	xtc_amutex_t *m = conn_live_mu();
+	int ok;
+
+	if (m == NULL)
+		return 0;
+	(void)xtc_amutex_lock(m, -1);
+	ok = !xtc_atomic_load_i32(&g_drain, xtc_mo_acquire);
+	if (ok) {
+		st->live.pid = xtc_self();
+		st->live.next = g_live.next;
+		st->live.prev = &g_live;
+		g_live.next->prev = &st->live;
+		g_live.next = &st->live;
+		xtc_atomic_fetch_add_i32(&g_nlive, 1, xtc_mo_seq_cst);
+	}
+	(void)xtc_amutex_unlock(m);
+	return ok;
+}
+
+/*
+ * Take this proc off the live list (a no-op if it never went on).
+ *
+ * The lock covers BOTH tests.  A NULL g_live_mu means no proc ever
+ * linked, so there is nothing to unlink; conn_live_mu() would create a
+ * mutex to guard an empty list, and it can fail, which a teardown path
+ * cannot report.  The "did I link?" test needs the lock too, because a
+ * NEIGHBOUR's unlink writes this entry's next and prev: read outside
+ * the lock it can see a stale value and take the early return, leaving
+ * this proc on the list the drain waits for after its memory is freed.
+ * The test is still needed next to the NULL one, since one proc may
+ * link while another reaches teardown without linking (the drain's flag
+ * was already set).
+ */
+static void
+conn_live_unlink(conn_state_t *st)
+{
+	xtc_amutex_t *m = xtc_atomic_load_ptr(&g_live_mu, xtc_mo_acquire);
+
+	if (m == NULL)
+		return;
+	(void)xtc_amutex_lock(m, -1);
+	if (st->live.next != NULL) {
+		st->live.prev->next = st->live.next;
+		st->live.next->prev = st->live.prev;
+		st->live.next = st->live.prev = NULL;
+		xtc_atomic_fetch_sub_i32(&g_nlive, 1, xtc_mo_seq_cst);
+	}
+	(void)xtc_amutex_unlock(m);
+}
+
+/*
  * Connection teardown: finalize the cached statements, close the engine
  * handle (sx_close discards an open transaction's write set and frees
  * its snapshot slot and row intents, as a client disconnect does), give
@@ -495,6 +638,7 @@ conn_teardown(void *arg)
 	free(st->rbuf);
 	quack_buf_free(&st->wbuf);
 	xtc_net_close(st->fd);   /* pairs with xtc_net_accept (fd accounting) */
+	conn_live_unlink(st);    /* last: the handle is closed */
 	free(st);
 }
 
@@ -509,6 +653,13 @@ conn_proc(void *arg)
 	/* First, so a kill anywhere below still tears down (see
 	 * conn_teardown); without the hook, tear down on return. */
 	hooked = xtc_proc_at_exit(conn_teardown, st) == XTC_OK;
+
+	/* A connection the drain will not wait for must not open a handle. */
+	if (!conn_live_link(st)) {
+		if (!hooked)
+			conn_teardown(st);
+		return;
+	}
 
 	/* Open this connection's engine handle once, for its whole life.
 	 * In connection-per-proc mode this is a private handle on the loop
@@ -534,6 +685,12 @@ conn_proc(void *arg)
 		if (st->closed) break;
 
 		process_lines(st);
+
+		/* The server is draining: the requests buffered are answered
+		 * (refused, past the one running when it began), then the
+		 * connection closes once its replies are sent. */
+		if (xtc_atomic_load_i32(&g_drain, xtc_mo_acquire))
+			st->quit = 1;
 
 		try_write(st);
 
@@ -637,4 +794,54 @@ conn_spawn(xtc_loop_t *loop, const conn_opts_t *opts, xtc_pid_t *out_pid)
 		free(st);
 	}
 	return rc;
+}
+
+int
+conn_live(void)
+{
+	return xtc_atomic_load_i32(&g_nlive, xtc_mo_seq_cst);
+}
+
+/* Wake (kill = 0) or kill (kill = 1) every live connection proc. */
+static void
+conn_live_poke(int kill)
+{
+	xtc_amutex_t *m = conn_live_mu();
+	conn_live_t *e;
+
+	if (m == NULL)
+		return;
+	(void)xtc_amutex_lock(m, -1);
+	for (e = g_live.next; e != &g_live; e = e->next)
+		(void)(kill ? xtc_exit_pid(e->pid, 1) : xtc_proc_wake(e->pid));
+	(void)xtc_amutex_unlock(m);
+}
+
+void
+conn_drain(int64_t grace_ns)
+{
+	xtc_amutex_t *m = conn_live_mu();
+	int64_t t0 = xtc_clock_mono();
+	int killed = 0;
+
+	/* Under the list's lock: a proc that links after this sees the flag
+	 * and never opens a handle. */
+	if (m != NULL)
+		(void)xtc_amutex_lock(m, -1);
+	xtc_atomic_store_i32(&g_drain, 1, xtc_mo_release);
+	if (m != NULL)
+		(void)xtc_amutex_unlock(m);
+	/* Every pass wakes the parked procs again: one that read the flag
+	 * clear and then parked missed the earlier wake.  A proc running a
+	 * statement sees the flag when the statement returns. */
+	while (conn_live() > 0) {
+		if (!killed && xtc_clock_mono() - t0 >= grace_ns) {
+			XTC_LOG_WARN_F("sqlxtc draining: %d connection(s) still "
+			    "running a statement after %lld ms; cancelling them",
+			    conn_live(), (long long)(grace_ns / 1000000));
+			killed = 1;
+		}
+		conn_live_poke(killed);
+		(void)xtc_proc_sleep(2LL * 1000 * 1000);
+	}
 }

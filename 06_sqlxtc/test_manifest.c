@@ -13,7 +13,8 @@
  *	  reopen     the manifest restores the runs, the boundary and the
  *	             next run id; every row is found; a run file the
  *	             manifest does not name (a flush that died before its
- *	             install) and a MANIFEST.tmp are deleted;
+ *	             install) and a MANIFEST.tmp are kept by the open and
+ *	             deleted by mf_sweep;
  *	  refuse     a manifest with a bad CRC, or naming a run whose header
  *	             does not match, refuses the open and deletes nothing;
  *	  missing    a MANIFEST that is gone while run files remain, or that
@@ -109,6 +110,13 @@ pre_boundary(void *ctx)
 	return boundary(NULL);
 }
 
+/* A boundary source that does not move: the installed one. */
+static uint64_t
+same_boundary(void *ctx)
+{
+	return mf_boundary((manifest_t *)ctx);
+}
+
 /* A broken boundary source: below every installed boundary. */
 static uint64_t
 low_boundary(void *ctx)
@@ -174,6 +182,20 @@ exists(const char *name)
 	return stat(p, &sb) == 0;
 }
 
+/* The inode of a file in g_dir: 0 with *ino, -1 if it is not there. */
+static int
+stat_ino(const char *name, ino_t *ino)
+{
+	char p[300];
+	struct stat sb;
+
+	snprintf(p, sizeof p, "%s/%s", g_dir, name);
+	if (stat(p, &sb) != 0)
+		return -1;
+	*ino = sb.st_ino;
+	return 0;
+}
+
 static void
 t_flush_reopen(void)
 {
@@ -183,6 +205,7 @@ t_flush_reopen(void)
 	FILE *fp;
 	char p[300];
 	uint32_t i, bad = 0;
+	ino_t ino = 0, ino2 = 0;
 
 	bm = open_bm();
 	CK(kd_create(4096, &kd) == XTC_OK);
@@ -191,16 +214,31 @@ t_flush_reopen(void)
 		return;
 	/* A new store installs its empty manifest at once (review S4). */
 	CK(mf_nruns(m) == 0 && mf_boundary(m) == 0 && exists("MANIFEST"));
-	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_NOTFOUND);
+	/* An empty nursery writes no run, but a boundary that rose is
+	 * installed, durably, so the next open's replay starts there.  One
+	 * that did not rise writes nothing (the MANIFEST keeps its inode). */
+	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
+	CK(mf_nruns(m) == 0 && mf_boundary(m) == g_bnd * 1000u);
+	CK(stat_ino("MANIFEST", &ino) == 0);
+	CK(mf_flush(m, row_of, NULL, same_boundary, m) == XTC_E_NOTFOUND);
+	CK(stat_ino("MANIFEST", &ino2) == 0 && ino2 == ino);
+	mf_close(m);
+	kd_destroy(kd);
+	CK(kd_create(4096, &kd) == XTC_OK);
+	CK(kd != NULL && mf_open(g_dir, bm, kd, &m) == XTC_OK);
+	if (m == NULL)
+		return;
+	CK(mf_nruns(m) == 0 && mf_boundary(m) == g_bnd * 1000u);
+	CK(!exists("rl-1.run"));
 	/* Two flushes of 1000 rows over three tables; the second updates
 	 * half of the first's rows. */
 	for (i = 0; i < 1000; i++)
-		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 10000 + i) ==
+		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 10000 + i, NULL) ==
 		    XTC_OK);
 	CK(mf_flush(m, row_of, NULL, pre_boundary, kd) == XTC_OK);
 	CK(mf_nruns(m) == 1 && mf_boundary(m) == g_bnd * 1000u);
 	for (i = 0; i < 1000; i += 2)
-		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 20000 + i) ==
+		CK(kd_delta_put(kd, 1 + i % 3, (int64_t)i, 20000 + i, NULL) ==
 		    XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(mf_nruns(m) == 2 && exists("MANIFEST"));
@@ -222,19 +260,23 @@ t_flush_reopen(void)
 	if (m == NULL)
 		return;
 	CK(mf_nruns(m) == 2 && mf_boundary(m) == g_bnd * 1000u);
+	/* The open deletes nothing; the sweep, run once the store opens,
+	 * does. */
+	CK(exists("rl-77.run") && exists("MANIFEST.tmp"));
+	mf_sweep(m);
 	CK(!exists("rl-77.run") && !exists("MANIFEST.tmp"));
 	for (i = 0, bad = 0; i < 1000; i++)
 		bad += !found_as(kd, 1 + i % 3, (int64_t)i,
 		    (i & 1u) ? 10000 + i : 20000 + i);
 	CK(bad == 0);
 	/* The next run id continues past both runs. */
-	CK(kd_delta_put(kd, 9, 1, 5) == XTC_OK);
+	CK(kd_delta_put(kd, 9, 1, 5, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(exists("rl-3.run") && mf_nruns(m) == 3);
 	/* Ids 65535 past live runs 1..3 share their buffer-manager file
 	 * numbers: the flush skips 65536..65538 and writes 65539. */
 	m->next = 1u + 65535u;
-	CK(kd_delta_put(kd, 9, 2, 6) == XTC_OK);
+	CK(kd_delta_put(kd, 9, 2, 6, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	CK(mf_nruns(m) == 4 && !exists("rl-65536.run") &&
 	    !exists("rl-65538.run") && exists("rl-65539.run"));
@@ -243,7 +285,8 @@ t_flush_reopen(void)
 	kd_destroy(kd);
 	bm_destroy(bm);
 	printf("  flush/reopen: runs, boundary and next id survive; newest run "
-	    "wins; strays and MANIFEST.tmp deleted\n");
+	    "wins; strays and MANIFEST.tmp deleted; an empty flush installs a "
+	    "risen boundary\n");
 }
 
 static void
@@ -406,7 +449,7 @@ t_retry(void)
 	n0 = mf_nruns(m);
 	b0 = mf_boundary(m);
 	for (i = 0; i < 200; i++)
-		CK(kd_delta_put(kd, 4, (int64_t)i, 30000 + i) == XTC_OK);
+		CK(kd_delta_put(kd, 4, (int64_t)i, 30000 + i, NULL) == XTC_OK);
 	g_fail_row = 50;
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	CK(mf_nruns(m) == n0 && mf_boundary(m) == b0 && kd_has_frozen(kd));
@@ -455,13 +498,13 @@ t_renamed(void)
 		return;
 	n0 = mf_nruns(m);
 	for (i = 0; i < 100; i++)
-		CK(kd_delta_put(kd, 5, (int64_t)i, 50000 + i) == XTC_OK);
+		CK(kd_delta_put(kd, 5, (int64_t)i, 50000 + i, NULL) == XTC_OK);
 	g_fail_dirsync = 1;
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	snprintf(name, sizeof name, "rl-%" PRIu64 ".run",
 	    m->runs[m->n - 1u].meta.runid);
 	CK(mf_nruns(m) == n0 + 1 && exists(name) && !kd_has_frozen(kd));
-	CK(kd_delta_put(kd, 5, 1000, 1) == XTC_OK);
+	CK(kd_delta_put(kd, 5, 1000, 1, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_E_IO);
 	mf_close(m);
 	kd_destroy(kd);
@@ -536,7 +579,7 @@ live_after_flush(manifest_t *m, keydir_t *kd, uint32_t round)
 	uint32_t i;
 
 	for (i = 0; i < 2000; i++)
-		CK(kd_delta_put(kd, 7, (int64_t)i, 40000 + round) == XTC_OK);
+		CK(kd_delta_put(kd, 7, (int64_t)i, 40000 + round, NULL) == XTC_OK);
 	CK(mf_flush(m, row_of, NULL, boundary, NULL) == XTC_OK);
 	xtc_alloc_audit_stats(&n, NULL);
 	return n;
@@ -587,7 +630,7 @@ committer(void *arg)
 	for (i = 0; i < 3u * CC_ROWS; i++) {
 		k = (i * 7919u) % CC_ROWS;
 		f = 1u + id * 1000000u + i;
-		if (kd_delta_put(g_kd, 100 + id, (int64_t)k, f) == XTC_OK)
+		if (kd_delta_put(g_kd, 100 + id, (int64_t)k, f, NULL) == XTC_OK)
 			g_newest[id][k] = f;
 		if (i % 64u == 0)
 			(void)xtc_proc_sleep(500000);

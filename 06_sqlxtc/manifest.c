@@ -64,6 +64,17 @@ mf_buggify(const char *site)
 
 /* ---- file work, off the loop ---- */
 
+static void (*g_mf_step)(int step);   /* mf_set_step_hook */
+
+static void
+mf_step(int step)
+{
+	void (*fn)(int) = g_mf_step;
+
+	if (fn != NULL)
+		fn(step);
+}
+
 struct mf_job {
 	const char *dir;
 	const char *text;             /* write: the new manifest */
@@ -75,6 +86,7 @@ struct mf_job {
 	char      **names;            /* 3: out, malloc'd, nnames of them */
 	uint32_t    nnames;
 	int         renamed;          /* 1: out, the rename was done */
+	int         flush;            /* 1: a flush's install (step hook) */
 };
 
 /* The directory fsync after a manifest's rename; a test replaces it to
@@ -152,6 +164,10 @@ mf_write_file(struct mf_job *j)
 	if (rc == XTC_OK)
 		rc = xtc_fs_fsync(fd);
 	(void)xtc_fs_close(fd);
+	/* The crash-step hook may run on a blocking-pool thread here: a test
+	 * that kills the process from it needs no fiber. */
+	if (rc == XTC_OK && j->flush)
+		mf_step(MF_STEP_TMP);
 	if (rc == XTC_OK)
 		rc = xtc_fs_rename(tmp, fin);
 	if (rc != XTC_OK) {
@@ -404,7 +420,7 @@ mf_file_busy(const manifest_t *m, uint64_t id)
  * before its rename left them, and nothing durable refers to them (a
  * flush's boundary reaches the WAL only after mf_flush returns XTC_OK).
  * The directory walk and the unlinks run under xtc_blocking_run. */
-static void
+void
 mf_sweep(manifest_t *m)
 {
 	struct mf_job j, u;
@@ -519,11 +535,19 @@ mf_open(const char *dir, bm_t *bm, keydir_t *kd, manifest_t **out)
 		fprintf(stderr, "sqlxtc row log: %s/%s cannot be read: the "
 		    "store is not opened\n", dir, MF_NAME);
 	}
-	/* Every named run must open, or the store is not usable. */
+	/* Every named run must open, or the store is not usable.  The
+	 * refusal names the file and why: an operator restores it. */
 	for (i = 0; rc == XTC_OK && i < n; i++) {
 		run_path(dir, v[i].runid, p, sizeof p);
-		if ((rc = run_open(bm, p, &v[i], &r)) != XTC_OK)
+		if ((rc = run_open(bm, p, &v[i], &r)) != XTC_OK) {
+			fprintf(stderr, "sqlxtc row log: %s, named by the "
+			    "MANIFEST, cannot be opened (%s): the store is "
+			    "damaged and is not opened; restore the file from a "
+			    "backup\n", p, rc == XTC_E_IO ? "it is not the run "
+			    "the MANIFEST names, or its header or directory "
+			    "pages are damaged" : xtc_strerror(rc));
 			break;
+		}
 		if ((rc = mf_push(m, &v[i], r)) != XTC_OK)
 			run_close(r);
 	}
@@ -534,7 +558,6 @@ mf_open(const char *dir, bm_t *bm, keydir_t *kd, manifest_t **out)
 		mf_close(m);
 		return rc == XTC_E_NOMEM ? rc : XTC_E_IO;
 	}
-	mf_sweep(m);
 	*out = m;
 	return XTC_OK;
 }
@@ -560,6 +583,12 @@ mf_boundary(const manifest_t *m)
 	return m->boundary;
 }
 
+int
+mf_failed(const manifest_t *m)
+{
+	return m->failed;
+}
+
 uint32_t
 mf_nruns(const manifest_t *m)
 {
@@ -567,6 +596,12 @@ mf_nruns(const manifest_t *m)
 }
 
 /* ---- flush ---- */
+
+void
+mf_set_step_hook(void (*fn)(int step))
+{
+	g_mf_step = fn;
+}
 
 /* Write the frozen delta into run `id`: XTC_OK with the run's meta. */
 static int
@@ -614,6 +649,48 @@ mf_write_run(manifest_t *m, uint64_t id, mf_row_fn rowfn, void *ctx,
 	return run_writer_finish(w, meta);
 }
 
+/*
+ * An empty frozen delta: no run to write, but the freeze's boundary may
+ * still be above the installed one (every commit between them left
+ * nothing in the delta: a GC forgot its tombstones, or its frames held
+ * only spill records and checkpoints).  Install a manifest that names
+ * the same runs with the new boundary, so the next open's replay starts
+ * there and does not read that WAL again.  XTC_E_NOTFOUND when the
+ * boundary did not move (nothing written); else the install's code, as
+ * mf_flush_frozen's (a failure past the rename fail-stops the
+ * manifest).
+ */
+static int
+mf_install_boundary(manifest_t *m)
+{
+	struct mf_job j;
+	char *text;
+	size_t len;
+	int rc;
+
+	if (m->frz_boundary <= m->boundary)
+		return XTC_E_NOTFOUND;
+	if ((rc = mf_text(m, NULL, m->next, m->frz_boundary, &text, &len)) !=
+	    XTC_OK)
+		return rc;
+	memset(&j, 0, sizeof j);
+	j.dir = m->dir;
+	j.text = text;
+	j.len = len;
+	j.op = 1;
+	j.flush = 1;
+	rc = mf_job(&j);
+	free(text);
+	if (rc != XTC_OK && !j.renamed)
+		return rc;
+	if (rc == XTC_OK)
+		mf_step(MF_STEP_RENAMED);
+	else
+		m->failed = 1;               /* see mf_flush_frozen */
+	m->boundary = m->frz_boundary;
+	return rc;
+}
+
 int
 mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 {
@@ -642,7 +719,7 @@ mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 	if (empty) {
 		kd_drop_frozen(m->kd);       /* nothing to write */
 		xtc_rcu_synchronize();
-		return XTC_E_NOTFOUND;
+		return mf_install_boundary(m);
 	}
 	/* A fresh id, never one sharing a live run's file number; ids of
 	 * failed flushes are skipped (a crash may reissue an id whose run
@@ -652,6 +729,7 @@ mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 	while (mf_file_busy(m, id));
 	if ((rc = mf_write_run(m, id, rowfn, ctx, &meta)) != XTC_OK)
 		return rc;
+	mf_step(MF_STEP_RUN);
 	/* Open it (it is checked), then make the manifest name it. */
 	run_path(m->dir, id, p, sizeof p);
 	if ((rc = run_open(m->bm, p, &meta, &r)) != XTC_OK)
@@ -665,10 +743,13 @@ mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 	j.text = text;
 	j.len = len;
 	j.op = 1;
+	j.flush = 1;
 	rc = mf_job(&j);
 	free(text);
 	if (rc != XTC_OK && !j.renamed)
 		goto close;
+	if (rc == XTC_OK)
+		mf_step(MF_STEP_RENAMED);
 	/*
 	 * Past the rename the visible MANIFEST names the run and the new
 	 * boundary, and it may reach the disk even if the directory fsync
@@ -693,6 +774,7 @@ mf_flush_frozen(manifest_t *m, mf_row_fn rowfn, void *ctx)
 		return rc2;
 	}
 	kd_drop_frozen(m->kd);
+	mf_step(MF_STEP_DROPPED);
 	/* Synchronize now: libxtc's RCU frees retired objects only in a
 	 * synchronize (it parks a fiber while readers drain), and nothing
 	 * else in the engine calls it.  The objects retired here are freed
@@ -730,5 +812,6 @@ mf_flush(manifest_t *m, mf_row_fn rowfn, void *ctx,
 	if ((rc = kd_freeze(m->kd, NULL, NULL)) != XTC_OK)
 		return rc;
 	m->frz_boundary = b;
+	mf_step(MF_STEP_FROZEN);
 	return mf_flush_frozen(m, rowfn, ctx);
 }

@@ -143,6 +143,7 @@ main(void)
 	sx_close(h);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(g_path);
 	for (i = 0; i < 3; i++) { snprintf(side, sizeof side, "%s%s", g_path, sfx[i]); unlink(side); }
 	if (g_fail) { fprintf(stderr, "FAIL: test_wal_bigtxn\n"); return 1; }
 	printf("  ok   a transaction bigger than the log buffer commits and survives a crash\n");

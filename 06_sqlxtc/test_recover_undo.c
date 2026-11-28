@@ -27,6 +27,7 @@
 
 #include "bufmgr.h"
 #include "btree.h"
+#include "rowlog.h"
 #include "xstore.h"
 #include "wal.h"
 #include "xlog.h"
@@ -36,16 +37,15 @@
 #define PAGE_SZ 4096
 
 
-/* Replicates xstore.c's enc_vkey: (tableid:4 BE)(rowid^signbit:8 BE)(~ts:8 BE). */
-static void
-vkey(uint32_t tableid, int64_t rowid, uint64_t ts, uint8_t out[20])
+/* The current version of (tid, rid) after recovery, from the tree's
+ * row log (xstore_recover loads it from the replayed tree): 1 with *v
+ * and up to cap bytes in buf, 0 if the row has none, < 0 on an error. */
+static int
+cur(bt_t *bt, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf, uint32_t cap)
 {
-	uint64_t r = (uint64_t)rowid ^ 0x8000000000000000ull;
-	uint64_t t = ~ts;
-	int i;
-	for (i = 3; i >= 0; i--) { out[i] = (uint8_t)(tableid & 0xFF); tableid >>= 8; }
-	for (i = 7; i >= 0; i--) { out[4 + i] = (uint8_t)(r & 0xFF); r >>= 8; }
-	for (i = 7; i >= 0; i--) { out[12 + i] = (uint8_t)(t & 0xFF); t >>= 8; }
+	rowlog_t *rl = bt_user(bt);
+
+	return rl == NULL ? -1 : rl_get(rl, tid, rid, v, buf, cap);
 }
 
 /* Append one XL_UPDATE for (tableid,rowid,ts,val) to p; returns new cursor. */
@@ -100,8 +100,8 @@ main(void)
 	wal_opts_t wo;
 	uint64_t lsn;
 	uint8_t fr[256], *p;
-	uint8_t k[20], buf[64];
-	uint16_t vl;
+	uint8_t buf[64];
+	rl_ver_t v;
 	int fd;
 
 	t_tmpl(logp, sizeof logp, "recundo-wal");
@@ -134,16 +134,15 @@ main(void)
 	CK(bt_open(bm, &bt) == XTC_OK);
 	CK(xstore_recover(bt, logp) == XTC_OK);
 
-	/* winner survives */
-	vkey(1, 1, 10, k);
-	CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_OK);
-	CK(vl == 5 && buf[0] == 0 && memcmp(buf + 1, "win", 4) == 0);
+	/* winner survives, as its row's current version */
+	CK(cur(bt, 1, 1, &v, buf, sizeof buf) == 1);
+	CK(v.ts == 10 && !(v.flags & RL_F_DELETED) && v.len == 4 &&
+	    memcmp(buf, "win", 4) == 0);
 
-	/* loser's versions are gone (redone, then undone) */
-	vkey(1, 2, 20, k);
-	CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_E_NOTFOUND);
-	vkey(1, 3, 20, k);
-	CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_E_NOTFOUND);
+	/* loser's versions are gone (redone, then undone): its rows have
+	 * no version at all */
+	CK(cur(bt, 1, 2, &v, NULL, 0) == 0);
+	CK(cur(bt, 1, 3, &v, NULL, 0) == 0);
 
 	bt_close(bt);
 	bm_destroy(bm);

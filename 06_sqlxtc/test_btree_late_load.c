@@ -14,6 +14,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <limits.h>
 
 static int delayed_pread(int, void *, uint32_t, int64_t);
 #define xtc_aio_pread delayed_pread
@@ -98,7 +99,7 @@ run(int evict_winner)
 	bt_smo_hook_t hook = { .leaf = capture_leaf };
 	bt_t *bt;
 	pthread_t thread;
-	char path[64];
+	char path[PATH_MAX];
 	int fd, rc;
 
 	t_tmpl(path, sizeof path, "sqlxtc-late-load");

@@ -241,8 +241,12 @@ t_engine(void)
 	CK(sx_open(":memory:", &db) == SX_OK);
 	if (db == NULL) return;
 	CK(sx_exec(db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v)", NULL) == SX_OK);
+	CK(sx_exec(db, "CREATE INDEX t_v ON t(v, k)", NULL) == SX_OK);
 	/* one 8 MB transaction: spills to the staging area (> 256 KiB
-	 * buffered), whose pages are freed at commit */
+	 * buffered), whose pages are freed at commit.  The rows go to the
+	 * row log; the index entries, written at commit too, keep pages
+	 * live in the tree above the freed ones, so the close cannot trim
+	 * them off the end of the file. */
 	CK(fill(db, 0, 20000) == 0);
 	sx_close(db);
 	CK(sx_storage_close() == SX_OK);
@@ -278,7 +282,7 @@ t_engine(void)
 	}
 	CK(sx_storage_close() == SX_OK);
 	(void)sx_shutdown();
-	unlink(path);
+	t_store_rm(path);
 	unlink(wal);
 	if (!g_fail) printf("  ok   engine: staging pages freed at commit are reused after a clean reopen\n");
 }

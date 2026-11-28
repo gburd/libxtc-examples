@@ -257,6 +257,7 @@ main(int argc, char **argv)
 	xtc_exec_destroy(g_exec);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(g_path);
 	for (i = 0; i < (int)(sizeof sfx / sizeof sfx[0]); i++) {
 		snprintf(side, sizeof side, "%s%s", g_path, sfx[i]);
 		unlink(side);

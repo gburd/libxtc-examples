@@ -186,6 +186,15 @@ main(void)
 	fd = mkstemp(path); if (fd < 0) { perror("mkstemp"); return 1; }
 	close(fd);
 	bo.path = path; bo.page_size = PAGE_SZ; bo.n_frames = N_FRAMES; bo.cool_pct = 25;
+	/* ARIES page LSNs on, as the engine configures them (engine.c's
+	 * sx_storage_open).  They matter here because the clean->dirty edge
+	 * then writes the page's LSN field into the page BYTES, and a site
+	 * that takes that edge after unlatching the page writes those bytes
+	 * while another writer holds the page latched (REVIEW-phaseb S5).
+	 * With lsn_off at its default of -1 the edge touches no page byte,
+	 * so the whole hazard class is invisible to a test that leaves it
+	 * there. */
+	bo.lsn_off = 0;             /* btnode's page_lsn is its first field */
 	if (bm_create(&bo, &g_bm) != XTC_OK) { fprintf(stderr, "bm_create\n"); return 1; }
 	if (bt_open(g_bm, &g_bt) != XTC_OK) { fprintf(stderr, "bt_open\n"); return 1; }
 

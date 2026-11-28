@@ -373,7 +373,7 @@ main(void)
 
 	sx_close(db);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path);
+	t_store_rm(path);
 	for (i = 0; i < 2; i++) {
 		snprintf(sql, sizeof sql, "%s%s", path, sfx[i]);
 		unlink(sql);

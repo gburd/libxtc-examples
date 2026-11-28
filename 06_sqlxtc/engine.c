@@ -18,6 +18,7 @@
 #include "bufmgr.h"
 #include "btnode.h"     /* BTNODE_CKSUM_OFF */
 #include "wal.h"
+#include "rowlog.h"     /* rl_boundary -- the open's chain check */
 
 #ifdef SQLXTC_HAVE_LIME
 #include "vexec.h"        /* vx_run -- the vectorized-executor fast path */
@@ -29,10 +30,12 @@
 #include "xtc_proc.h"      /* xtc_proc_sleep -- park, do not spin */
 #include "xtc_inspect.h"   /* xtc_proc_info -- sx_storage_proc_pid */
 #include "xtc_loop.h"      /* xtc_loop_t -- background storage procs */
+#include "xtc_fs.h"        /* xtc_fs_stat -- the old one-file log */
 
 #include <assert.h>
 #include "xtc_atomic.h"
 #include <ctype.h>
+#include <dirent.h>      /* opendir: the run files of the hot set */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,19 +228,29 @@ static char   g_xwal_path[1024];
 static int    g_xrunning;        /* background procs spawned */
 
 /*
- * Periodic checkpoint.  The log is compacted (xstore_checkpoint_wal: a
- * CHECKPOINT record plus the live rows replace the whole log) whenever
- * it grows past max(g_ckpt_min, 2 x its size after the last checkpoint)
- * -- the doubling keeps the O(live data) dump amortized against the
- * writes that triggered it.  The checkpoint is online
- * (xstore_checkpoint_wal_online): commits are held back only to take
- * its start point and to swap the files, not while the dump runs (the
- * frames committed meanwhile are copied after it).  Recovery replays the
- * compacted log, so its work is O(live data + writes since the last
- * checkpoint).  A failed checkpoint leaves the old (complete) log in
- * place and is retried.
+ * Periodic checkpoint: the nursery flush.  The checkpoint proc moves the
+ * row log's nursery (the rows committed since the last flush, held in
+ * memory and replayed from the WAL at open) into a run file, and the
+ * WAL below the new flush boundary is deleted at the next segment roll
+ * (xstore_rowlog_flush).  It flushes when the WAL written since the
+ * last flush passes g_ckpt_min (the --checkpoint-mb knob), or the
+ * nursery passes its bound: g_nursery_rows rows (2^16, the level n0 of
+ * STORAGE_DESIGN 9.1) or g_nursery_bytes record bytes (32 MiB, 9.1).
+ * Commits keep running during a flush.  A failed flush keeps the
+ * nursery (frozen) and is retried on a later tick; one that fails with
+ * the nursery at twice its bound fail-stops the log (sx_flush_failed).
+ *
+ * The bound holds without the proc too (sx_nursery_check): a statement
+ * that commits flushes the nursery itself once it is past the bound and
+ * no checkpoint proc runs (an off-loop or embedded store), and always
+ * once it is past twice the bound (the proc fell behind).  So the
+ * nursery, which an open replays from the WAL and which is the row
+ * log's only memory proportional to the data, stays about one bound
+ * whatever the table's size.
  */
 static uint64_t     g_ckpt_min = 64ull << 20;  /* bytes; sx_storage_set_checkpoint */
+static uint64_t     g_nursery_rows = 65536u;   /* sx_storage_set_nursery */
+static uint64_t     g_nursery_bytes = 32ull << 20;
 static int g_ckpt_stop, g_ckpt_alive;
 static xtc_pid_t    g_ckpt_pid;
 static uint64_t g_ckpt_count;
@@ -248,10 +261,25 @@ sx_storage_set_checkpoint(uint64_t min_bytes)
 	g_ckpt_min = min_bytes > 0 ? min_bytes : (64ull << 20);
 }
 
+void
+sx_storage_set_nursery(uint64_t rows, uint64_t bytes)
+{
+	g_nursery_rows = rows > 0 ? rows : 65536u;
+	g_nursery_bytes = bytes > 0 ? bytes : (32ull << 20);
+}
+
 uint64_t
 sx_storage_checkpoints(void)
 {
 	return xtc_atomic_load_u64(&g_ckpt_count, xtc_mo_seq_cst);
+}
+
+void
+sx_storage_rowlog_stats(uint64_t *nursery, uint64_t *runs, uint64_t *flushes)
+{
+	*nursery = g_xbt != NULL ? xstore_rowlog_nursery_rows(g_xbt) : 0;
+	*runs = g_xbt != NULL ? xstore_rowlog_runs(g_xbt) : 0;
+	*flushes = xtc_atomic_load_u64(&g_ckpt_count, xtc_mo_seq_cst);
 }
 
 static xtc_pid_t g_pp_pid, g_tr_pid;   /* provider, trickler */
@@ -299,31 +327,6 @@ sx_storage_ckpt_pid(xtc_pid_t *out)
 	return 1;
 }
 
-/*
- * The checkpoint itself runs on a blocking-pool thread, not on the
- * checkpoint fiber.  Its dump already did, but the quiesced finish --
- * copy the log tail, fsync the new log, rename, fsync the directory,
- * reopen -- ran on the fiber with plain syscalls, freezing the fiber's
- * loop: 134 ms on a 100k-account ledger store, 1.1 s (one fsync) on a
- * 10-warehouse TPC-C store.  That loop is loop 0, which also hosts the
- * listener, the provider, the trickler and (round-robin) every Nth
- * connection -- at -t 1, all of them: every read stalled with it.
- * Commits wait at the checkpoint gate for the finish either way.  Off a
- * proc xstore_checkpoint_wal_online runs its dump inline and naps the
- * thread, so it is correct on a pool thread; under simulation
- * xtc_blocking_run runs it inline (deterministic).
- */
-struct sx_ckpt_job { int rc; };
-
-static int
-sx_ckpt_run(void *arg)
-{
-	struct sx_ckpt_job *j = arg;
-	j->rc = xstore_checkpoint_wal_online(g_xbt, (struct wal *)g_xwal,
-	    g_xwal_path, NULL);
-	return 0;
-}
-
 /* At-exit hook: clear the alive flag on every exit path (a killed
  * checkpoint proc left it set, and sx_ckpt_stop waited 2 s for it). */
 static void
@@ -333,16 +336,71 @@ sx_ckpt_dead(void *arg)
 	xtc_atomic_store_i32(&g_ckpt_alive, 0, xtc_mo_seq_cst);
 }
 
+/*
+ * A flush failed.  Below twice the nursery's bound it is retried later
+ * (a full disk may clear).  At twice the bound the nursery may not grow
+ * further: the log is fail-stopped, so every later write is refused
+ * (SX_MSG_WAL_IO) and the store is read-only until restart, whose open
+ * replays the nursery the WAL holds.  Without this, a flush that keeps
+ * failing (ENOSPC) let the nursery grow without bound while every
+ * statement retried it.
+ */
+static void
+sx_flush_failed(void)
+{
+	if (g_xwal == NULL || wal_failed(g_xwal) ||
+	    xstore_rowlog_flush_due(g_xbt, g_nursery_rows,
+	    g_nursery_bytes) != 2)
+		return;
+	fprintf(stderr, "sqlxtc: the row log's nursery is past twice its bound "
+	    "and cannot be flushed: the store is read-only until restart\n");
+	wal_fail_stop(g_xwal);
+}
+
+/* Flush the nursery once.  SX_OK, or SX_ERROR (the nursery is kept). */
+static int
+sx_flush_once(void)
+{
+	if (xstore_rowlog_flush(g_xbt) != XTC_OK) {
+		sx_flush_failed();
+		return SX_ERROR;
+	}
+	xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+	return SX_OK;
+}
+
+/*
+ * After a statement that may have committed: keep the nursery bounded
+ * (see the periodic checkpoint above).  Past the bound with no
+ * checkpoint proc, flush unless a flush runs already; past twice the
+ * bound, flush, waiting for one that runs.  A failed flush keeps the
+ * nursery; the next statement tries again, until the nursery reaches
+ * twice the bound (sx_flush_failed).
+ */
+static void
+sx_nursery_check(void)
+{
+	int due;
+
+	if (g_xbt == NULL || g_xwal == NULL || wal_failed(g_xwal))
+		return;
+	due = xstore_rowlog_flush_due(g_xbt, g_nursery_rows, g_nursery_bytes);
+	if (due == 2) {
+		(void)sx_flush_once();
+	} else if (due == 1 &&
+	    !xtc_atomic_load_i32(&g_ckpt_alive, xtc_mo_seq_cst)) {
+		if (xstore_rowlog_try_flush(g_xbt) == XTC_OK)
+			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1, xtc_mo_seq_cst);
+	}
+}
+
 static void
 sx_ckpt_proc(void *arg)
 {
-	uint64_t floor = 0;
-	struct sx_ckpt_job job;
-	int res;
+	uint64_t floor = 0, sz;
 	(void)arg;
 	(void)xtc_proc_at_exit(sx_ckpt_dead, NULL);
 	while (!xtc_atomic_load_i32(&g_ckpt_stop, xtc_mo_seq_cst)) {
-		uint64_t sz, trig;
 		void *m = NULL;
 		size_t mn = 0;
 		/* Tick every 50 ms; sx_ckpt_stop's message ends the wait early. */
@@ -352,20 +410,15 @@ sx_ckpt_proc(void *arg)
 			break;
 		if (g_xwal == NULL || wal_failed(g_xwal))
 			continue;
+		/* wal_size is a log position: it only rises while the log is
+		 * open, across segment rolls too. */
 		sz = wal_size(g_xwal);
-		trig = floor * 2 > g_ckpt_min ? floor * 2 : g_ckpt_min;
-		if (sz < trig)
+		if (sz - floor < g_ckpt_min &&
+		    xstore_rowlog_flush_due(g_xbt, g_nursery_rows,
+		    g_nursery_bytes) == 0)
 			continue;
-		/* Online: commits keep running during the dump (they used to
-		 * stop for all of it: 0.5-3.5 s at TPC-C W=1, ~16 s at W=10). */
-		job.rc = XTC_E_AGAIN;
-		if (xtc_blocking_run(sx_ckpt_run, &job, &res) != XTC_OK)
-			continue;                  /* pool unavailable: next tick */
-		if (job.rc == XTC_OK) {
-			floor = wal_size(g_xwal);
-			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1,
-			    xtc_mo_seq_cst);
-		}
+		if (sx_flush_once() == SX_OK)
+			floor = sz;
 	}
 }
 
@@ -381,7 +434,6 @@ sx_ckpt_stop(void)
 	if (!xtc_atomic_load_i32(&g_ckpt_alive, xtc_mo_seq_cst))
 		return;
 	xtc_atomic_store_i32(&g_ckpt_stop, 1, xtc_mo_seq_cst);
-	xstore_checkpoint_cancel(1);            /* an online one in progress: abort */
 	(void)xtc_send(g_ckpt_pid, "s", 1);     /* end its tick wait now */
 	if (xtc_pid_is_none(xtc_self()))
 		return;
@@ -456,41 +508,254 @@ sx_wal_flush_cb(void *ctx, uint64_t lsn)
 }
 
 /*
- * Buffer-manager checksum hook: a page of the page file failed its
- * checksum on load.  Fail-stop the log, as a failed log write does.  The
- * reader gets an error, not the page.  A commit's log frame is durable
- * before it is applied, so a commit whose apply hit the bad page is in
- * the log but not in the base, and the base must never be trusted again:
- * with the log failed, every later commit is refused, no checkpoint
- * replaces the log, and sx_storage_close sets no clean flag.  The next
- * open rebuilds the page file from the complete log, which repairs the
- * damage.
+ * Buffer-manager checksum hook: a page failed its checksum on load.
+ * Fail-stop the log, as a failed log write does.  The reader gets an
+ * error, not the page.  A commit's log frame is durable before it is
+ * applied, so a commit whose apply hit the bad page is in the log but
+ * not in the base, and the base must never be trusted again: with the
+ * log failed, every later commit is refused, no flush runs, and
+ * sx_storage_close sets no clean flag.  The next open discards the page
+ * file and rebuilds the indexes from the row log (its runs and the
+ * nursery the log holds), which repairs a page of the page file.  A
+ * page of a run file is the only copy of its rows: no restart repairs
+ * it, so it is also logged, with the file, for the operator.
  */
+static const char *sx_cksum_msg(char *buf, size_t cap);
+
 static void
 sx_cksum_cb(void *ctx, bm_pid_t pid)
 {
-	(void)pid;
+	char buf[1400];
+
 	wal_fail_stop((wal_t *)ctx);
+	if (BM_PID_FILE(pid) != 0 && sx_cksum_msg(buf, sizeof buf) != NULL)
+		fprintf(stderr, "sqlxtc: %s\n", buf);
 }
 
 /*
- * Open (or reopen) the libxtc-native storage engine.  Two paths:
+ * A page write-back failed (a full disk, EIO): the page file can no
+ * longer take the pages that must leave the pool, so the engine
+ * fail-stops its log exactly as for a failed log write.  Every later
+ * write gets the I/O error, reads keep working, the close does not mark
+ * the store clean (the dirty pages were never written), and the next
+ * open replays the WAL, which holds every acknowledged commit.  Without
+ * it a pool full of dirty pages that could not be written made every
+ * commit wait for a frame forever (REVIEW-phaseb S2).  Logged once, with
+ * the page, since a client sees only the I/O error.
+ */
+static void
+sx_wfail_cb(void *ctx, bm_pid_t pid)
+{
+	fprintf(stderr, "sqlxtc: a page write-back failed (page %llu of file "
+	    "%u): the store is read-only until restart, which replays the "
+	    "log; check that the disk has space and is healthy\n",
+	    (unsigned long long)BM_PID_PAGE(pid), (unsigned)BM_PID_FILE(pid));
+	wal_fail_stop((wal_t *)ctx);
+}
+
+/* 1 if `walpath` exists and is a regular file: the one-file log of a
+ * store from before the row log.  0 if it is absent or a directory. */
+static int
+sx_storage_is_one_file_log(const char *walpath)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+
+	return xtc_fs_stat(walpath, &st) == XTC_OK && !st.is_dir;
+}
+
+/*
+ * ---- buffer-pool sizing (KNOWN_ISSUES KI-009) ----
  *
- *   Clean restart (fast): if the base was cleanly shut down (its
- *   superblock clean flag is set), trust it -- reopen the page file in
- *   place, restore the commit clock from the superblock, and skip
- *   recovery entirely.  This is the ARIES clean-restart case (no
- *   losers, nothing to redo).  The flag is cleared and fsync'd before
- *   any work, so a crash from here on falls back to a rebuild.  The
- *   secondary indexes are trusted too when the close recorded them
- *   complete (SX_SUP_IDX), and the log is reopened at the end the close
- *   recorded (SX_SUP_TAIL_*) instead of being scanned.
+ * The pool's size is the one setting that decides whether a store runs
+ * at memory speed or at disk speed, and the bufmgr's default is 256
+ * frames (1 MiB).  For anything but a toy store that is far too small:
+ * TPROC-C at 10 warehouses measured 6x on a pool that held the working
+ * set against the default, with most of the CPU in the CLOCK sweep
+ * because every allocation had to evict.  A default that costs 6x is
+ * the wrong default for an example people run, so the server sizes the
+ * pool from the store it is opening unless the operator says otherwise.
  *
- *   Crash recovery (rebuild): otherwise the base may be structurally
- *   torn by partial mid-SMO eviction, so it is discarded and the tree
- *   is rebuilt by replaying the (bounded) log onto a fresh page file --
- *   the redo-only path proven by test_torn_smo.  An open then
- *   re-checkpoints so the working page file plus the log are fresh.
+ * HOT SET.  Measurably: the bytes of the page file plus the run files,
+ * which is every byte a read can touch (the nursery is in memory, and
+ * the WAL segments are never read except by the open's replay).  A pool
+ * that holds all of it never evicts.
+ *
+ * THE RULE.  Without --storage-frames:
+ *
+ *   n_frames = max(256, min(a quarter of the hot set,
+ *                           a quarter of xtc_mem_max(), SX_POOL_CAP))
+ *
+ * A quarter of the store, not all of it: a pool that holds the whole
+ * store is ideal and is what the KNOWN_ISSUES entry measures, but a
+ * server must not claim memory in proportion to a disk that may be far
+ * larger than RAM.  A quarter keeps a store several times RAM's size
+ * working while giving a store that fits a pool that holds its hot
+ * pages; an operator who wants the whole store resident passes
+ * --storage-frames and is told the number to pass.
+ *
+ * A quarter of MEMORY as well, because the store is not the only bound.
+ * xtc_mem_max() is the cgroup v2 memory.max of this process's cgroup
+ * when one is set and the host's total physical memory otherwise, so it
+ * is the number a container honours.  Without it a 1.3 GiB store chose a
+ * 325 MiB pool on every host, and under MemoryMax=256M the open
+ * SUCCEEDED and the first table scan was OOM-killed -- the pool is
+ * allocated but untouched until a read needs a frame, so the server logs
+ * "ready", accepts connections, and dies under the first query that
+ * scans (REREVIEW-phaseb SF-4).  A quarter leaves room for the row log's
+ * nursery, the connections' buffers and the statements' arenas, which
+ * are not in the pool.  A cap of 0 (a platform that reports nothing)
+ * means unknown: the memory bound is then simply not applied.
+ *
+ * SX_POOL_CAP is 1 GiB of frames (262144 at 4 KiB, the size the TPROC-C
+ * measurement found best on a 128-vCPU host), so the automatic choice
+ * never takes more than that however big the store or the host is.
+ *
+ * The floor of 256 frames (the bufmgr's own default, 1 MiB) is applied
+ * LAST, so a tiny cgroup still gets a working store rather than a pool
+ * of zero frames: 1 MiB is small enough that it cannot be the difference
+ * between running and being killed.
+ *
+ * The log line names which bound decided, so an operator can tell a pool
+ * limited by the host from one limited by the store.
+ *
+ * RE-EVALUATION.  The size is chosen at open and not changed while the
+ * store runs.  bm_create allocates the pool and its page table in one
+ * piece and nothing resizes them; growing the pool at a nursery flush
+ * would mean re-hashing the page table under every reader and moving
+ * every resident page, for a store that grows by one run per flush (a
+ * few MiB).  A store that outgrows its pool by a lot does so over a
+ * session long enough that a restart is reasonable, and a restart
+ * re-sizes.  So: chosen at open, named in the log line, and an operator
+ * who needs more passes --storage-frames.
+ */
+#define SX_POOL_MIN  256u              /* the bufmgr's own default */
+#define SX_POOL_CAP  (1ull << 30)      /* bytes of frames, automatic only */
+
+/* Which bound decided the automatic size (sx_storage_pool_bound). */
+#define SX_POOL_BY_STORE  0
+#define SX_POOL_BY_MEMORY 1
+#define SX_POOL_BY_CAP    2
+#define SX_POOL_BY_FLOOR  3
+
+/* What the last open chose, for the server's log line and the tests:
+ * the frames, the hot set it measured, whether it chose or was told
+ * (sx_storage_pool), and which bound decided (sx_storage_pool_bound). */
+static unsigned int g_pool_frames;
+static uint64_t     g_pool_hot;
+static int          g_pool_auto;
+static int          g_pool_bound;
+
+/* The memory figure the next automatic size uses: 0 asks the system
+ * (xtc_mem_max), any other value is used as given.  A test needs this
+ * because it cannot lower the host's memory, and a cgroup is not
+ * available to every harness (sx_storage_set_mem_max). */
+static int64_t g_mem_max_override;
+
+void
+sx_storage_set_mem_max(int64_t bytes)
+{
+	g_mem_max_override = bytes > 0 ? bytes : 0;
+}
+
+void
+sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes, int *automatic)
+{
+	if (frames != NULL) *frames = g_pool_frames;
+	if (hot_bytes != NULL) *hot_bytes = g_pool_hot;
+	if (automatic != NULL) *automatic = g_pool_auto;
+}
+
+int
+sx_storage_pool_bound(void)
+{
+	return g_pool_bound;
+}
+
+/* The hot set: the bytes of the page file and of every run file in the
+ * WAL directory.  The WAL segments are left out: nothing but the open's
+ * replay reads them, and they are read once, sequentially. */
+static uint64_t
+sx_hot_set_bytes(const char *dpath, const char *walpath)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+	uint64_t total = 0;
+	char p[1400];
+	DIR *dh;
+	struct dirent *e;
+
+	if (xtc_fs_stat(dpath, &st) == XTC_OK && !st.is_dir)
+		total = st.bytes;
+	if ((dh = opendir(walpath)) == NULL)
+		return total;
+	while ((e = readdir(dh)) != NULL) {
+		if (strncmp(e->d_name, "rl-", 3) != 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", walpath, e->d_name);
+		st = (xtc_fs_stat_t)XTC_FS_STAT_INIT;
+		if (xtc_fs_stat(p, &st) == XTC_OK && !st.is_dir)
+			total += st.bytes;
+	}
+	(void)closedir(dh);
+	return total;
+}
+
+/* The pool size for a store whose hot set is `hot` bytes, in frames of
+ * `page_size`: see the rule above.  *bound takes which of the four
+ * decided, for the log line. */
+static unsigned int
+sx_pool_frames(uint64_t hot, uint32_t page_size, int *bound)
+{
+	uint64_t want = hot / 4 / page_size;
+	uint64_t cap = SX_POOL_CAP / page_size;
+	int64_t mem = g_mem_max_override > 0 ? g_mem_max_override :
+	    xtc_mem_max();
+
+	*bound = SX_POOL_BY_STORE;
+	if (mem > 0 && (uint64_t)mem / 4 / page_size < want) {
+		want = (uint64_t)mem / 4 / page_size;
+		*bound = SX_POOL_BY_MEMORY;
+	}
+	if (want > cap) {
+		want = cap;
+		*bound = SX_POOL_BY_CAP;
+	}
+	/* The floor last: a cgroup too small for even a quarter of 1 MiB
+	 * still gets a working store. */
+	if (want < SX_POOL_MIN) {
+		want = SX_POOL_MIN;
+		*bound = SX_POOL_BY_FLOOR;
+	}
+	return (unsigned int)want;
+}
+
+/*
+ * Open (or reopen) the libxtc-native storage engine.  The store is the
+ * page file `path` (the B-tree: the secondary indexes, and in phase (b)
+ * the superseded row versions that snapshots read) and the directory
+ * `path`-wal, which holds the segmented WAL, the row log's MANIFEST and
+ * its run files.  The row log holds every current version.
+ *
+ *   The row log (always): the manifest's runs are opened and the
+ *   nursery -- every committed frame of the WAL from the manifest's
+ *   flush boundary -- is replayed into memory (xstore_rowlog_open).
+ *   That is all of the row log's recovery: O(nursery), not O(database).
+ *
+ *   The page file: trusted after a clean close (the superblock clean
+ *   flag), cleared and fsync'd before any work so a crash from here on
+ *   discards it.  The secondary indexes are trusted too when the close
+ *   recorded them complete (SX_SUP_IDX).  Otherwise the base may be
+ *   torn by a partial mid-SMO eviction, so it is discarded: the new one
+ *   starts empty (the superseded versions it held served only snapshots,
+ *   and no snapshot survives a crash), and the indexes are rebuilt from
+ *   the row log: O(table) until the indexes get their own redo (phase
+ *   f).
+ *
+ * Every check that can refuse the store runs before the page file is
+ * written, so a refusal changes nothing and the next open refuses it
+ * again.  A non-empty page file beside a WAL directory with no MANIFEST
+ * or no segment is refused (its rows are gone with the row log); an
+ * absent or empty page file is a new store, or a lost page file whose
+ * indexes the row log rebuilds.
  *
  * No loop is required; call sx_storage_run once the loop is up.
  */
@@ -498,20 +763,37 @@ static int g_storage_direct = 0;
 static int g_storage_adaptive = 0;
 
 /* Superblock words (bt_set_ext) a clean close records and the next open
- * reads: the index trust tag (xstore_index_trust_tag) and where the log
- * ends (a wal_tail_t; TAIL_END 0 with TAIL_LSN 0 = none recorded).  A
- * store from before them reads zeros: rebuild the indexes, scan the log. */
+ * reads: the index trust tag (xstore_index_trust_tag) and the stale
+ * entries left.  A store from before them reads zeros: rebuild the
+ * indexes. */
 #define SX_SUP_IDX       0
-#define SX_SUP_TAIL_END  1
-#define SX_SUP_TAIL_LAST 2
-#define SX_SUP_TAIL_LSN  3
-#define SX_SUP_TAIL_OK   4   /* 1: the three words above are a tail */
+/* The WAL's end at the clean close (a WAL address, wal_end_wa): the
+ * trusted open refuses a log that ends anywhere else, since the only
+ * way it can end sooner is a lost newest segment, and a later one means
+ * frames the close never wrote.  Words 2-4 held the one-file log's tail
+ * (1.60 - 2.2; word 4 was 1 after a clean close, which is how an older
+ * page file is told apart); a clean open clears them. */
+#define SX_SUP_TAIL      1
 #define SX_SUP_IDX_GARB  5   /* stale index entries left (xstore_index_close) */
 
-/* The log's last LSN once the open finished: the log is then a compacted
- * dump of the base (the last clean close's, or the open's own after a
- * recovery), so a close that finds no frame appended since can keep it. */
-static uint64_t g_open_lsn;
+/* Opens that found a trusted base failing a page checksum and rebuilt
+ * it from the log (sx_storage_cksum_rebuilds). */
+static uint64_t g_cksum_rebuilds;
+
+uint64_t
+sx_storage_cksum_rebuilds(void)
+{
+	return g_cksum_rebuilds;
+}
+
+/* WAL segment size (wal_opts_t.segment_bytes): sx_storage_set_segment. */
+static uint64_t g_seg_bytes = 64ull << 20;
+
+void
+sx_storage_set_segment(uint64_t bytes)
+{
+	g_seg_bytes = bytes > 0 ? bytes : (64ull << 20);
+}
 
 /* Configure direct I/O + adaptive writeback for the next sx_storage_open. */
 /* CLOCK sweep bound for the next sx_storage_open (bm_opts_t
@@ -534,15 +816,30 @@ sx_storage_set_io(int direct, int adaptive)
 	g_storage_adaptive = adaptive ? 1 : 0;
 }
 
+/* Undo a failed sx_storage_open: the log, the tree, the row log (rl,
+ * when not yet the tree's) and the buffer manager. */
+static void
+sx_storage_open_fail(struct rowlog *rl)
+{
+	if (g_xwal != NULL) { wal_close(g_xwal); g_xwal = NULL; }
+	if (g_xbt != NULL && bt_user(g_xbt) == rl)
+		rl = NULL;                    /* the tree owns it */
+	if (g_xbt != NULL) { bt_close(g_xbt); g_xbt = NULL; }
+	xstore_rowlog_free(rl);
+	if (g_xbm != NULL) { bm_destroy(g_xbm); g_xbm = NULL; }
+}
+
 int
 sx_storage_open(const char *path, unsigned int n_frames)
 {
 	bm_opts_t o = BM_OPTS_DEFAULT;
 	wal_opts_t wo;
-	wal_tail_t tail;
 	const char *dpath = (path && path[0]) ? path : "sqlxtc.xdb";
-	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0;
-	int trusted = 0, i, rc;
+	xtc_fs_stat_t pst = XTC_FS_STAT_INIT;
+	struct rowlog *rl = NULL;
+	uint64_t clean = 0, clock = 0, idxtag = 0, idxgarb = 0, rclock = 0;
+	uint64_t tail = 0;
+	int trusted = 0, used, i, rc;
 
 	if (g_xbt != NULL)
 		return SX_OK;                 /* already open */
@@ -556,8 +853,36 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	xstore_autovacuum_default(1);
 
 	o.path = dpath;
-	if (n_frames > 0)
+	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
+	/* Size the pool from the store unless the caller named a size (see
+	 * sx_pool_frames above).  Both paths report what they chose and what
+	 * the store needs, so the operator can see the one from the other. */
+	g_pool_hot = sx_hot_set_bytes(dpath, g_xwal_path);
+	if (n_frames > 0) {
+		uint64_t need = (g_pool_hot + o.page_size - 1) / o.page_size;
 		o.n_frames = n_frames;
+		g_pool_auto = 0;
+		/* Named in pages, not MiB: a pool a little under a small store
+		 * rounds to the same MiB figure on both sides, and a warning
+		 * that reads "2 MiB, below this store's 2 MiB" tells the
+		 * operator nothing.  The KiB of each is there to size by, and
+		 * the end names the value to pass: the store's page count IS
+		 * the number, but a reader has to notice that (N-2). */
+		if ((uint64_t)n_frames < need)
+			fprintf(stderr, "sqlxtc: --storage-frames=%u (%llu KiB) is "
+			    "below this store's %llu pages of rows and indexes "
+			    "(%llu KiB): reads will evict; pass "
+			    "--storage-frames=%llu to hold the store\n", n_frames,
+			    (unsigned long long)((uint64_t)n_frames *
+			    o.page_size >> 10), (unsigned long long)need,
+			    (unsigned long long)(g_pool_hot >> 10),
+			    (unsigned long long)need);
+	} else {
+		o.n_frames = sx_pool_frames(g_pool_hot, o.page_size,
+		    &g_pool_bound);
+		g_pool_auto = 1;
+	}
+	g_pool_frames = o.n_frames;
 	/* No double-write ring.  The page file is trusted only after a CLEAN
 	 * close (every page written and fdatasynced before the superblock
 	 * says so, below and in sx_storage_close), and the flag is cleared
@@ -575,104 +900,145 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	o.cksum_off = BTNODE_CKSUM_OFF;  /* page checksum: every node + ovf page */
 	o.cksum = wal_crc32c;
 
-	snprintf(g_xwal_path, sizeof g_xwal_path, "%s-wal", dpath);
+	/* A store from before the row log (sqlxtc as shipped in v2026.11.23,
+	 * libxtc 2.1.x, and earlier) keeps its log in ONE file at <path>-wal
+	 * and its rows in the page file.  This build reads neither (no
+	 * migration, STORAGE_COMMON): refuse it by name, before anything here
+	 * writes. */
+	if (sx_storage_is_one_file_log(g_xwal_path)) {
+		fprintf(stderr, "sqlxtc: %s is a one-file write-ahead log, the "
+		    "store format of sqlxtc as shipped in libxtc v2026.11.23, "
+		    "2.1.x, and earlier (rows in the page file, no row log): this "
+		    "build reads only the row-log format (a <path>-wal directory "
+		    "with a MANIFEST) and does not convert; export the data with "
+		    "the older server (SELECT every table) and load it into a new "
+		    "store (docs/examples/sqlxtc.md, \"Upgrading from an older "
+		    "store\")\n", g_xwal_path);
+		return SX_ERROR;
+	}
 
-	/* Try to trust a cleanly-shut-down base.  A superblock that fails
-	 * its checksum, or one of an older format (1.59 and before: no page
-	 * checksums, superblock "XBT1"), is refused by bt_reopen: the page
-	 * file is then rebuilt from the log, which after a clean close holds
-	 * the whole live tree (the compacted dump plus every commit since). */
+	/*
+	 * Nothing below writes the page file until the store is known to
+	 * open: a refusal leaves every file as it was, so the next open
+	 * decides the same way (B1).  Whether the page file has been used
+	 * comes from the file itself, never from its clean flag: any byte in
+	 * it means a store was here, and its rows are in the row log.  A
+	 * missing or empty page file is a new store (or one whose page file
+	 * was lost: the indexes are rebuilt from the row log).
+	 */
+	used = xtc_fs_stat(dpath, &pst) == XTC_OK && !pst.is_dir &&
+	    pst.bytes > 0;
+	/* Open the page file without truncating it, and try to trust a
+	 * cleanly shut-down base.  A superblock that fails its checksum, or
+	 * one of an older format (1.59 and before: no page checksums,
+	 * superblock "XBT1"), is refused by bt_reopen: the page file is then
+	 * discarded and its indexes rebuilt from the row log. */
 	o.reopen = 1;
-	if (bm_create(&o, &g_xbm) == XTC_OK) {
-		if (bt_reopen(g_xbm, &g_xbt) == XTC_OK) {
-			bt_get_meta(g_xbt, &clean, &clock);
-			if (clean == 1)
-				trusted = 1;
-			else { bt_close(g_xbt); g_xbt = NULL; }  /* torn base */
-		}
-		if (!trusted) { bm_destroy(g_xbm); g_xbm = NULL; }
+	if (bm_create(&o, &g_xbm) != XTC_OK)
+		return SX_ERROR;
+	if (used && bt_reopen(g_xbm, &g_xbt) == XTC_OK) {
+		bt_get_meta(g_xbt, &clean, &clock);
+		if (clean == 1)
+			trusted = 1;
+		else { bt_close(g_xbt); g_xbt = NULL; }  /* torn base */
 	}
-
-	memset(&tail, 0, sizeof tail);
-	if (trusted) {
-		idxtag = bt_get_ext(g_xbt, SX_SUP_IDX);
-		idxgarb = bt_get_ext(g_xbt, SX_SUP_IDX_GARB);
-		if (bt_get_ext(g_xbt, SX_SUP_TAIL_OK) == 1) {
-			tail.valid = 1;
-			tail.end = bt_get_ext(g_xbt, SX_SUP_TAIL_END);
-			tail.last_off = bt_get_ext(g_xbt, SX_SUP_TAIL_LAST);
-			tail.max_lsn = bt_get_ext(g_xbt, SX_SUP_TAIL_LSN);
-		}
-		/* Cleared with the clean flag: a crash from here on must not
-		 * trust the indexes or the old tail. */
-		for (i = 0; i < BT_SUPER_EXT; i++)
-			bt_set_ext(g_xbt, i, 0);
-		xstore_set_clock(clock);          /* restore the commit clock */
-		bt_set_meta(g_xbt, 0, clock);     /* mark dirty: a crash now rebuilds */
-		/* The cleared flag MUST be durable before any change: otherwise
-		 * a crash leaves a "clean" base that misses later commits and
-		 * the next open would skip the log replay that holds them. */
-		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK) {
-			bt_close(g_xbt); g_xbt = NULL;
-			bm_destroy(g_xbm); g_xbm = NULL;
-			return SX_ERROR;
-		}
-	} else {
-		/* Fresh page file; rebuild the tree from the (bounded) log. */
-		o.reopen = 0;
-		if (bm_create(&o, &g_xbm) != XTC_OK)
-			return SX_ERROR;
-		if (bt_open(g_xbm, &g_xbt) != XTC_OK) {
-			bm_destroy(g_xbm); g_xbm = NULL;
-			return SX_ERROR;
-		}
-		/*
-		 * Replay.  The page file is fresh and no open trusts it until a
-		 * clean shutdown has flushed it and set the clean flag, so a
-		 * crash during or after replay finds the flag clear and rebuilds
-		 * again from the log.  Replay only reads the log (undo appends
-		 * CLRs, which replay idempotently), so recovery can be repeated.
-		 * The checkpoint below makes the log compact and durable before
-		 * any new commit.
-		 */
-		/* A replay that did not apply every record (a page read or
-		 * write failed, no frame, no memory) refuses the open: the tree
-		 * misses committed rows, and the compaction below would replace
-		 * the only complete copy of them with its dump.  Nothing wrote
-		 * the log, so a retry replays it all again. */
-		if (xstore_recover_ex(g_xbt, g_xwal_path, &tail) != XTC_OK) {
-			bt_close(g_xbt);
-			g_xbt = NULL;
-			bm_destroy(g_xbm);
-			g_xbm = NULL;
-			return SX_ERROR;
-		}
+	/*
+	 * The row log (STORAGE_DESIGN 7.4): open the manifest and its runs,
+	 * then replay the nursery, every committed frame from the flush
+	 * boundary.  A used page file with no MANIFEST or no WAL segment is
+	 * refused here.  Replay only reads the log, so a crash here repeats
+	 * it.  A replay that cannot finish refuses the open with the log and
+	 * the runs untouched.
+	 */
+	if (xstore_rowlog_open(g_xbm, g_xwal_path, used, &rl, &rclock,
+	    &tail) != XTC_OK) {
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
 	}
-
-	/* Open the log (append past whatever is there). */
+	/* After a clean close the log must end where the close left it.  A
+	 * crash can end it anywhere past the flush boundary, so this is the
+	 * only open that can see a lost newest segment that did not hold the
+	 * boundary (the replay finds one that did). */
+	/* A clean close by a build before the row log set word 4 (its
+	 * SX_SUP_TAIL_OK); this format never writes it (the open clears
+	 * every word).  So such a page file, copied beside a row-log
+	 * directory, is named for what it is rather than taken for a log
+	 * missing its segments. */
+	if (trusted && bt_get_ext(g_xbt, 4) == 1) {
+		fprintf(stderr, "sqlxtc: %s was written by an older sqlxtc (the "
+		    "one-file log format, libxtc v2026.11.23, 2.1.x, and "
+		    "earlier) and does not belong to the row log in %s: the "
+		    "store is not opened\n", dpath, g_xwal_path);
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	if (trusted && tail != bt_get_ext(g_xbt, SX_SUP_TAIL)) {
+		fprintf(stderr, "sqlxtc: %s: the log ends at %#llx but the clean "
+		    "close left it at %#llx: WAL segments are missing, the store "
+		    "is damaged and is not opened\n", g_xwal_path,
+		    (unsigned long long)tail,
+		    (unsigned long long)bt_get_ext(g_xbt, SX_SUP_TAIL));
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	/* Open the log (append past whatever is there).  A new store gets
+	 * its first segment here, so by the time the page file takes its
+	 * first byte the MANIFEST and a segment both exist. */
 	memset(&wo, 0, sizeof wo);
 	wo.path = g_xwal_path;
 	wo.window_ns = 500LL * 1000;       /* 0.5ms group-commit window */
 	wo.max_batch = 256;
 	wo.append = 1;
-	wo.tail = &tail;                   /* verified in O(1); else a scan */
+	wo.segment_bytes = g_seg_bytes;
+	/* The replay above read the log from the flush boundary and checked
+	 * it to the end: below it the segments wait for retention, and no
+	 * recovery reads them, so the chain check starts there too. */
+	wo.check_from = rl_boundary(rl);
 	if (wal_open(&wo, &g_xwal) != XTC_OK) {
-		bt_close(g_xbt); g_xbt = NULL;
-		bm_destroy(g_xbm); g_xbm = NULL;
+		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}
+	/* No snapshot and no STEAL transaction survives a restart, so the
+	 * segments below the durable flush boundary are free from here: the
+	 * first roll unlinks them (STORAGE_DESIGN 7.4).  Without this they
+	 * waited for the session's first flush. */
+	wal_set_release(g_xwal, rl_boundary(rl));
+	/* The store opens: from here on the page file is written. */
+	if (trusted) {
+		idxtag = bt_get_ext(g_xbt, SX_SUP_IDX);
+		idxgarb = bt_get_ext(g_xbt, SX_SUP_IDX_GARB);
+		/* Cleared with the clean flag: a crash from here on must not
+		 * trust the indexes. */
+		for (i = 0; i < BT_SUPER_EXT; i++)
+			bt_set_ext(g_xbt, i, 0);
+		bt_set_meta(g_xbt, 0, clock);     /* mark dirty: a crash now rebuilds */
+		/* The cleared flag MUST be durable before any change: otherwise
+		 * a crash leaves a "clean" base that misses later commits. */
+		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK) {
+			sx_storage_open_fail(rl);
+			return SX_ERROR;
+		}
+	} else if (bm_truncate(g_xbm) != XTC_OK ||
+	    bt_open(g_xbm, &g_xbt) != XTC_OK) {
+		/* A fresh page file: it starts empty. */
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	/* The tree becomes an engine store: from here on it holds only the
+	 * superseded versions (xstore_rowlog_attach). */
+	if (xstore_rowlog_attach(g_xbt, rl, !trusted) != XTC_OK) {
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	xstore_set_clock((trusted && clock > rclock ? clock : rclock) + 1);
 	xstore_set_wal(g_xwal);
 	/* Write-ahead enforcement: before the buffer manager writes a dirty
 	 * page it flushes the log through that page's LSN via this hook. */
 	bm_set_wal_flush(g_xbm, sx_wal_flush_cb, g_xwal);
-	/* A page that fails its checksum fail-stops the log (sx_cksum_cb). */
+	/* A page that fails its checksum fail-stops the log (sx_cksum_cb),
+	 * and so does a page write-back that fails (sx_wfail_cb). */
 	bm_set_cksum_hook(g_xbm, sx_cksum_cb, g_xwal);
-	/* On a rebuild, compact the log so this run starts bounded; on a
-	 * trusted reopen the log is already the compacted log from the clean
-	 * shutdown, so leave it. */
-	if (!trusted)
-		(void)xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal, g_xwal_path);
-	g_open_lsn = wal_failed(g_xwal) ? 0 : wal_durable_lsn(g_xwal);
+	bm_set_write_fail_hook(g_xbm, sx_wfail_cb, g_xwal);
 	/* Secondary indexes are DERIVED data not carried by the WAL body.  A
 	 * clean close that left them complete (the trust tag) lets the
 	 * trusted base keep them; otherwise every index is rebuilt from the
@@ -683,13 +1049,24 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	i = xtc_ncpus();
 	if (i > 16) i = 16;
 	if ((unsigned)i > o.n_frames / 1024u) i = (int)(o.n_frames / 1024u);
-	rc = xstore_index_open(g_xbt, trusted ? idxtag : 0, idxgarb, !trusted,
-	    i);
+	/* rc < 0 fails the open below (after the checksum retry). */
+	rc = xstore_index_open(g_xbt, /* RDERR_OK: rc < 0 below */
+	    trusted ? idxtag : 0, idxgarb, !trusted, i);
+	/* The catalogs come from the row log, so nothing above read the
+	 * tree: one descent from the root to the first index leaf checks
+	 * the pages every later read goes through first. */
+	if (trusted && rc >= 0) {
+		uint8_t lead = 0xFE, k[1100];
+		uint16_t kl = 0;
+		(void)bt_seek_ge(g_xbt, &lead, 1, /* RDERR_OK: cksum below */
+		    k, (uint16_t)sizeof k, &kl, NULL, 0, NULL);
+	}
 	/* A trusted base that failed a page checksum while the open read it
-	 * (the index catalog load): drop it and rebuild from the log now,
-	 * rather than run fail-stopped until the next restart.  The log is
-	 * complete (sx_cksum_cb kept it from being compacted). */
+	 * (that descent): drop it and rebuild it from the row log now, rather
+	 * than run fail-stopped until the next restart.  The row log is
+	 * untouched by a page-file failure. */
 	if (trusted && bm_cksum_failures(g_xbm, NULL) > 0) {
+		g_cksum_rebuilds++;
 		sx_storage_abandon();
 		/* Not a loop: this open made the clean flag durably 0 above,
 		 * so the next one takes the rebuild path. */
@@ -703,6 +1080,10 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		sx_storage_abandon();
 		return SX_ERROR;
 	}
+	/* The store opens: only now delete what a flush that died before its
+	 * MANIFEST rename left in the WAL directory, so every refusal above
+	 * left the directory as it found it. */
+	xstore_rowlog_sweep(g_xbt);
 	return SX_OK;
 }
 
@@ -848,7 +1229,6 @@ sx_storage_run(xtc_loop_t *loop)
 		xtc_pid_t cp;
 		co.name = "checkpoint";
 		xtc_atomic_store_i32(&g_ckpt_stop, 0, xtc_mo_seq_cst);
-		xstore_checkpoint_cancel(0);
 		xtc_atomic_store_i32(&g_ckpt_alive, 1, xtc_mo_seq_cst);
 		if (xtc_proc_spawn(loop, sx_ckpt_proc, NULL, &co, &cp) != XTC_OK)
 			xtc_atomic_store_i32(&g_ckpt_alive, 0, xtc_mo_seq_cst);
@@ -868,31 +1248,19 @@ sx_storage_run(xtc_loop_t *loop)
 }
 
 /*
- * Checkpoint: bound the log.  Flushes dirty pages (memory relief) and
- * then COMPACTS THE LOG IN PLACE via xstore_checkpoint_wal -- a
- * CHECKPOINT record plus a dump of the live tree atomically replace the
- * log, so the write history before it is discarded and replay stays
- * proportional to the live data.  Call when commits are quiesced (the
- * compaction rewrites and rebinds the log file).
+ * Checkpoint now: flush dirty pages (memory relief, not durability) and
+ * the row log's nursery into a run (see the periodic checkpoint above).
+ * Commits may run meanwhile.
  */
 int
 sx_storage_checkpoint(void)
 {
-	int rc = SX_OK;
 	if (g_xbm == NULL)
 		return SX_OK;
-	(void)bm_checkpoint(g_xbm);            /* flush dirty pages (not for durability) */
-	if (g_xwal != NULL) {
-		xstore_quiesce_begin();
-		if (xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal,
-		    g_xwal_path) != XTC_OK)
-			rc = SX_ERROR;
-		else
-			xtc_atomic_fetch_add_u64(&g_ckpt_count, 1,
-			    xtc_mo_seq_cst);
-		xstore_quiesce_end();
-	}
-	return rc;
+	(void)bm_checkpoint(g_xbm);
+	if (g_xwal == NULL)
+		return SX_OK;
+	return sx_flush_once();
 }
 
 /*
@@ -921,11 +1289,68 @@ sx_storage_quiesce(void)
 	g_xrunning = 0;
 }
 
+/*
+ * A clean close's nursery flush (STORAGE_DESIGN 7.4).  Every open
+ * replays the WAL from the manifest's flush boundary, and walks the
+ * boundary's segment from its header (a frame start is found only by
+ * walking the frames before it), so the replay costs the nursery's rows
+ * plus the WAL bytes from that header to the end.  A clean close keeps
+ * both small, but only when they are large: a flush writes a run, and
+ * until phase (d) merges runs every lookup and every scan probes each
+ * one, so a flush at every close would add a run per restart.  So the
+ * close flushes when the next open's replay would be long:
+ *   - the nursery holds a sixteenth of its bound (4096 rows or 2 MiB of
+ *     records by default): a replay of that is about 10 ms cold, and a
+ *     run of fewer rows than that is a run phase (d) would rather not
+ *     have, so a close adds at most one run per sixteenth of a nursery
+ *     written, never one per restart;
+ *   - or the replay would walk SX_CLOSE_WALK bytes of WAL or more.  Then
+ *     the close starts a new segment first, so the boundary is at its
+ *     start and the next walk reads one checkpoint frame.  4 MiB cold is
+ *     about 15 ms of reading and CRC checking, more than the roll costs
+ *     (about 10 ms: a segment created, its header and the directory
+ *     fsynced).
+ * Below both, the nursery stays in the WAL, the open replays it as
+ * before, and the replay stays under those bounds.
+ *
+ * A failed flush keeps the nursery in the WAL, where the open replays it
+ * as it does after a crash, so the close stays clean: nothing the open
+ * does trusts that the flush ran.  A roll or a flush that fail-stops the
+ * log (a segment that cannot be created, a manifest install whose
+ * durability is unknown) leaves wal_failed() set, and the caller then
+ * does not mark the store clean.
+ */
+#define SX_CLOSE_WALK (4ull << 20)
+
+static void
+sx_close_flush(void)
+{
+	uint64_t b = rl_boundary(bt_user(g_xbt)), end = wal_end_wa(g_xwal);
+	uint64_t walk;
+	uint32_t bseg = WAL_WA_SEG(b);
+	int due;
+
+	/* The bytes the replay walks: from the boundary segment's header to
+	 * the end.  Boundary 0 (no flush yet) replays from segment 1, which
+	 * no release has deleted.  A boundary in an older segment than the
+	 * end's means a segment that rolled when full: long. */
+	if (bseg == 0)
+		bseg = 1;
+	walk = WAL_WA_SEG(end) != bseg ? SX_CLOSE_WALK :
+	    WAL_WA_OFF(end) - WAL_SEG_HDR;
+	due = xstore_rowlog_flush_due(g_xbt, g_nursery_rows / 16,
+	    g_nursery_bytes / 16) != 0;
+	if (!due && walk < SX_CLOSE_WALK)
+		return;
+	if (walk >= SX_CLOSE_WALK && wal_roll(g_xwal) != XTC_OK)
+		return;
+	(void)xstore_rowlog_flush(g_xbt);
+}
+
 int
 sx_storage_close(void)
 {
-	wal_tail_t tail;
-	uint64_t garb = 0;
+	uint64_t garb = 0, tail = 0;
 	int ok = 1;
 
 	if (g_xrunning) {
@@ -938,17 +1363,17 @@ sx_storage_close(void)
 	}
 	/*
 	 * Clean shutdown.  Flush the base durable while the log is still
-	 * open (the write-ahead hook reads it), compact the log so a future
-	 * crash replays a bounded log, then mark the base clean and fsync
-	 * the marker so the next open can trust the base and skip recovery.
-	 * The marker is written ONLY if every step succeeded: a page that
-	 * did not reach the file, a failed sync, a failed compaction, or a
-	 * log that fail-stopped earlier all leave the flag unset, so the next
-	 * open rebuilds from the (complete) log -- always safe.  A crash
-	 * anywhere before the marker is durable has the same effect.
+	 * open (the write-ahead hook reads it), then mark the base clean and
+	 * fsync the marker so the next open can trust the page file.  The
+	 * marker is written ONLY if every step succeeded: a page that did not
+	 * reach the file, a failed sync, or a log that fail-stopped earlier
+	 * all leave the flag unset, so the next open discards the page file
+	 * and rebuilds its indexes from the row log -- always safe.  The row
+	 * log's nursery is flushed into a run first (sx_close_flush), so the
+	 * next open's replay is short; the open does not depend on it.
 	 */
-	memset(&tail, 0, sizeof tail);
 	if (g_xbt != NULL && g_xbm != NULL) {
+		uint64_t rderr = xstore_read_errors();
 		if (g_xwal != NULL && wal_failed(g_xwal))
 			ok = 0;                    /* do not trust anything after an I/O error */
 		/* Reap the queued superseded index entries before the flush, so
@@ -957,41 +1382,35 @@ sx_storage_close(void)
 			garb = xstore_index_close(g_xbt);
 		/* Drop the versions no snapshot can reach (autovacuum backs off
 		 * when prunes stop paying, so a load leaves several per row):
-		 * the closed store keeps one per live row.  Only when the log
-		 * is compacted below -- that dump reads the same pages anyway;
-		 * a close that logged nothing does not read the cold base. */
-		if (ok && g_xwal != NULL &&
-		    (g_open_lsn == 0 || wal_durable_lsn(g_xwal) != g_open_lsn))
+		 * the closed store's tree keeps none (the current versions are
+		 * in the row log). */
+		if (ok)
 			(void)xstore_gc_close(g_xbt);
+		if (ok && g_xwal != NULL) {
+			sx_close_flush();
+			if (wal_failed(g_xwal))
+				ok = 0;            /* the roll or the flush fail-stopped */
+		}
 		if (ok && bm_checkpoint(g_xbm) != XTC_OK)   /* flush all dirty pages + fsync */
 			ok = 0;
-		/* Compact the log -- unless nothing was logged since the open,
-		 * when it still is the compacted dump of this base: rewriting it
-		 * reads the whole base (13 s on a cold TPC-C W=10 store).  Kept
-		 * only if its end is known, so the next open need not scan it
-		 * (an open that scanned the log does not know it). */
-		if (ok && g_xwal != NULL &&
-		    (g_open_lsn == 0 || wal_durable_lsn(g_xwal) != g_open_lsn ||
-		    wal_get_tail(g_xwal, &tail) != XTC_OK) &&
-		    xstore_checkpoint_wal(g_xbt, (struct wal *)g_xwal,
-		    g_xwal_path) != XTC_OK)
+		/* A page the close could not read (GC's walk, the reap) may be
+		 * one the next open would trust: rebuild the page file instead. */
+		if (xstore_read_errors() != rderr)
 			ok = 0;
-		/* Where the compacted log ends, for the next open (no scan). */
-		if (ok && g_xwal != NULL)
-			(void)wal_get_tail(g_xwal, &tail);
 		bm_set_wal_flush(g_xbm, NULL, NULL);   /* drop the hook before closing the log */
 	}
 	xstore_set_wal(NULL);
+	/* Every acknowledged frame is durable and nothing is in flight, so
+	 * this is where the log ends on disk (SX_SUP_TAIL). */
+	if (g_xwal != NULL)
+		tail = wal_end_wa(g_xwal);
 	if (g_xwal != NULL) { wal_close(g_xwal); g_xwal = NULL; }
 	if (ok && g_xbt != NULL && g_xbm != NULL) {
 		/* Written in the same superblock write as the clean flag, so
 		 * they are trusted exactly when it is. */
 		bt_set_ext(g_xbt, SX_SUP_IDX, xstore_index_trust_tag(g_xbt));
 		bt_set_ext(g_xbt, SX_SUP_IDX_GARB, garb);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_OK, tail.valid ? 1 : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_END, tail.valid ? tail.end : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_LAST, tail.valid ? tail.last_off : 0);
-		bt_set_ext(g_xbt, SX_SUP_TAIL_LSN, tail.valid ? tail.max_lsn : 0);
+		bt_set_ext(g_xbt, SX_SUP_TAIL, tail);
 		bt_set_meta(g_xbt, 1, xstore_clock());  /* base is consistent up to here */
 		if (bt_write_super(g_xbt) != XTC_OK || bm_sync(g_xbm) != XTC_OK)
 			ok = 0;                    /* marker may be torn: next open rebuilds */
@@ -1005,10 +1424,10 @@ void
 sx_storage_abandon(void)
 {
 	/* Crash simulation: stop the background procs, then drop all state
-	 * WITHOUT a checkpoint or a clean marker.  Dirty pages are lost
-	 * (bm_destroy does not flush); the log is closed but NOT truncated,
-	 * so it keeps the full durable history.  The next open finds no
-	 * marker and rebuilds the tree from the log. */
+	 * WITHOUT a flush or a clean marker.  Dirty pages are lost
+	 * (bm_destroy does not flush); the log and the runs stay as they
+	 * are on disk.  The next open finds no marker, replays the nursery,
+	 * discards the page file and rebuilds the indexes. */
 	if (g_xrunning) {
 		sx_sw_stop();
 		sx_ckpt_stop();
@@ -1748,9 +2167,18 @@ nat_select_run(struct sx_stmt *st)
  * surface compatible with SQLite for the common case (a typo'd table).
  */
 /* Message for a write that the log refused (see wal_commit fail-stop). */
-#define SX_MSG_WAL_IO "I/O error: write-ahead log write or fsync failed; " \
-	"the transaction was not committed and the database is read-only " \
-	"until restart"
+#define SX_MSG_WAL_IO "I/O error: a write-ahead log write or fsync failed, " \
+	"or the row log could not be flushed; the transaction was not " \
+	"committed and the database is read-only until restart"
+/* Message for any statement once a tree write after a durable commit
+ * failed (xstore_tree_lost): the commit stands, the store is read-only
+ * until restart, and reads that need a superseded version fail. */
+#define SX_MSG_TREE_LOST "I/O error: a committed change could not be " \
+	"written to the page file; the change is committed (a restart " \
+	"recovers it) and the database is read-only until restart"
+/* The message of a fail-stopped store: the tree write's, else the log's. */
+#define SX_MSG_FAILSTOP() \
+	(xstore_tree_lost() ? SX_MSG_TREE_LOST : SX_MSG_WAL_IO)
 #define SX_MSG_STOPPED "cannot change the schema: the storage engine " \
 	"is shutting down"
 #define SX_MSG_SERIALIZE "could not serialize access due to concurrent " \
@@ -1763,18 +2191,32 @@ nat_select_run(struct sx_stmt *st)
  * the mask sees it. */
 #define SX_MSG_CANCELLED "statement cancelled: the connection was killed"
 
-/* The page file failed a checksum (sx_cksum_cb): the error a statement
- * gets, naming the page.  Every later write is refused (the log is
- * fail-stopped); a restart rebuilds the page file from the log. */
+/* A page failed its checksum (sx_cksum_cb): the error a statement gets,
+ * naming the page.  Every later write is refused (the log is
+ * fail-stopped).  A page of the page file is repaired by the restart,
+ * which discards the page file and rebuilds the indexes from the row
+ * log.  A page of a run file is not: the run holds the only copy of its
+ * rows, so the message names the file and says to restore it. */
 static const char *
 sx_cksum_msg(char *buf, size_t cap)
 {
 	bm_pid_t pid = 0;
+	uint64_t run;
 	if (g_xbm == NULL || bm_cksum_failures(g_xbm, &pid) == 0)
 		return NULL;
-	snprintf(buf, cap, "page checksum mismatch at pid %llu: the page file "
-	    "is damaged; the database is read-only until restart, which "
-	    "rebuilds it from the log", (unsigned long long)pid);
+	if (BM_PID_FILE(pid) == 0) {
+		snprintf(buf, cap, "page checksum mismatch at pid %llu: the page "
+		    "file is damaged; the database is read-only until restart, "
+		    "which rebuilds it from the log", (unsigned long long)pid);
+		return buf;
+	}
+	run = g_xbt != NULL ? rl_run_of_file(bt_user(g_xbt), BM_PID_FILE(pid))
+	    : 0;
+	snprintf(buf, cap, "page checksum mismatch at page %llu of %s/rl-%llu"
+	    ".run: the row log is damaged; the database is read-only until "
+	    "restart, and a restart does not repair it: restore that file "
+	    "from a backup", (unsigned long long)BM_PID_PAGE(pid), g_xwal_path,
+	    (unsigned long long)run);
 	return buf;
 }
 
@@ -1805,13 +2247,13 @@ static int
 nat_set_run_error(struct sx_stmt *st)
 {
 	struct sx_native_db *nd;
-	char buf[160];
+	char buf[1400];
 	const char *tab = NULL;
 	if (!sx_is_native_db(st->db)) return SX_ERROR;
 	if ((tab = sx_cksum_msg(buf, sizeof buf)) != NULL)
 		return nat_set_err(st->db, tab, SX_ERROR);
 	if (xstore_wal_failed())
-		return nat_set_err(st->db, SX_MSG_WAL_IO, SX_ERROR);
+		return nat_set_err(st->db, SX_MSG_FAILSTOP(), SX_ERROR);
 	if (xstore_read_err((struct xsql *)st->db)[0] != '\0')
 		return nat_set_err(st->db,
 		    xstore_read_err((struct xsql *)st->db), SX_ERROR);
@@ -1980,8 +2422,12 @@ static int sx_step_body(sx_stmt *st);
  * delivered when it returns -- kill latency is one statement.  A write
  * statement with a kill pending writes nothing: its rows are discarded
  * whether it changes one row or many (xstore_write_txn,
- * xstore_stmt_implicit_end), and it fails with SX_MSG_CANCELLED.  Off a
- * proc both calls are no-ops.
+ * xstore_stmt_implicit_end), and it fails with SX_MSG_CANCELLED.  So
+ * that a long statement does not hold the kill for its whole run, the
+ * row loops poll for it (xtc_cancel_requested, every 256 rows a scan
+ * reads and every 1024 a join tries: xs_cur_step, xs_iscan_next1,
+ * join_emit_row) and end the statement with that error.  Off a proc
+ * these calls are no-ops.
  */
 int
 sx_step(sx_stmt *st)
@@ -1989,6 +2435,9 @@ sx_step(sx_stmt *st)
 	int rc;
 	(void)xtc_mask_enter();
 	rc = sx_step_body(st);
+	/* A statement done outside a transaction may have committed. */
+	if (rc == SX_DONE && st->native && !xstore_in_txn(st->db))
+		sx_nursery_check();
 	(void)xtc_mask_leave();      /* may not return: a latched kill */
 	return rc;
 }
@@ -2141,7 +2590,7 @@ sx_step_body(sx_stmt *st)
 		case SXN_COMMIT: {
 			struct sx_native_db *nd = sx_is_native_db(st->db)
 			    ? (struct sx_native_db *)st->db : NULL;
-			char ckbuf[192];
+			char ckbuf[1400];
 			int rc;
 			if (nd) nd->spn = 0;
 			rc = xstore_commit(st->db);
@@ -2161,7 +2610,7 @@ sx_step_body(sx_stmt *st)
 			    xstore_read_err(st->db)[0] != '\0')
 				ck = xstore_read_err(st->db);
 			return nat_set_err(st->db, ck != NULL ? ck :
-			    xstore_wal_failed() ? SX_MSG_WAL_IO
+			    xstore_wal_failed() ? SX_MSG_FAILSTOP()
 			    : "commit failed; transaction rolled back", SX_ERROR);
 		}
 		case SXN_ROLLBACK: {
@@ -2228,7 +2677,8 @@ sx_step_body(sx_stmt *st)
 					return nat_set_err(st->db, xstore_read_err(st->db),
 					    SX_ERROR);
 				if (xstore_wal_failed())
-					return nat_set_err(st->db, SX_MSG_WAL_IO, SX_ERROR);
+					return nat_set_err(st->db, SX_MSG_FAILSTOP(),
+					    SX_ERROR);
 			}
 			return drc;
 		}

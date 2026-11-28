@@ -86,6 +86,14 @@ int64_t  ef_chunk_last(const uint8_t *buf);
 int ef_chunk_find(const uint8_t *buf, int64_t rid, uint32_t *rank,
     uint32_t *page);
 
+/*
+ * The first rowid >= rid in a valid chunk: 1 with its rank and value in
+ * *rank and *found, 0 if every rowid is below rid.  One pass over the
+ * upper bits, as ef_chunk_find (no per-step select).
+ */
+int ef_chunk_lower(const uint8_t *buf, int64_t rid, uint32_t *rank,
+    int64_t *found);
+
 /* The rowid at rank r (< count) of a valid chunk, and its page. */
 int64_t  ef_chunk_get(const uint8_t *buf, uint32_t r);
 uint32_t ef_chunk_page(const uint8_t *buf, uint32_t r);

@@ -6,22 +6,35 @@
  *
  * examples/06_sqlxtc/test_page_cksum_more.c
  *	The page checksum against the damage it exists for, and the
- *	recovery around it.  Each case builds a store of ROWS rows, closes
- *	it cleanly (so the next open trusts the page file and skips the
- *	log), damages the page file, and reopens:
- *	  torn        the second half of the victim row's page is the
- *	              page's OLD image (a torn write);
- *	  misdirect   the victim row's page holds another page's bytes (a
- *	              misdirected write: an intact page at the wrong place);
- *	  repair      after a refused read: a write is refused too, the
- *	              close does not mark the base clean, and the next open
- *	              rebuilds from the log -- every row correct again;
+ *	recovery around it.  Each case builds a store of ROWS rows with an
+ *	index on v, closes it cleanly (so the next open trusts the page
+ *	file and its indexes), and damages the index leaf that holds the
+ *	victim row's entry.  A trusted open reads no index leaf, so the
+ *	damage is met by an indexed read (SELECT ... WHERE v = ...).  The
+ *	torn, misdirect, repair and fence cases run twice:
+ *	  at open     the leaf is damaged on disk before the open;
+ *	  at read     the open comes up on the good page file, an indexed
+ *	              read loads the leaf and serves it right, then the
+ *	              leaf is damaged on disk, evicted (an index scan of a
+ *	              second table turns the small pool over), and read
+ *	              again from the disk.
+ *	In both the read must be refused with the checksum named, never
+ *	served.  The damage:
+ *	  torn        the second half of the leaf is the page's OLD image (a
+ *	              torn write);
+ *	  misdirect   the leaf holds another leaf's bytes (a misdirected
+ *	              write: an intact page at the wrong place);
+ *	  repair      a one-bit flip; after the refused read a write is
+ *	              refused too, the close does not mark the base clean,
+ *	              and the next open rebuilds from the log, every row
+ *	              correct again;
+ *	  fence       the leaf's right link and upper fence damaged: 1.59
+ *	              livelocked in move_right, now the read fails at once.
+ *	And once each:
  *	  superblock  page 0 damaged: the open rebuilds from the log;
  *	  oldformat   a store whose superblock says "XBT1" (1.59, no page
  *	              checksums) opens and serves every row (rebuilt from
  *	              the log, which 1.60 reads unchanged);
- *	  fence       a leaf's right link and upper fence damaged: 1.59
- *	              livelocked in move_right, now the read fails at once;
  *	  root        the root page damaged: the open itself reads it, and
  *	              rebuilds from the log at once (writable, not stopped);
  *	  filenum     the victim's page, intact, copied to the same offset
@@ -43,11 +56,14 @@
 #include "btnode.h"
 #include "bufmgr.h"
 #include "wal.h"
+#include "xstore.h"
 #include "t_tmp.h"
 
 #define ROWS   400
 #define VICTIM 123
 #define PS     4096
+#define FILLER 3000   /* rows of table f, whose index outgrows the pool */
+#define POOL   64     /* frames: the at-read cases evict through it */
 
 static char g_path[256], g_wal[300];
 
@@ -55,47 +71,36 @@ static void
 fill(void)
 {
 	sx_db *h = NULL;
-	char sql[160];
+	char sql[300];
 	int i;
 
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)",
 	    NULL) == SX_OK);
+	CK(sx_exec(h, "CREATE INDEX t_v ON t(v)", NULL) == SX_OK);
 	for (i = 0; i < ROWS; i++) {
 		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, "
 		    "'ROW%05d-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')", i, i);
 		CK(sx_exec(h, sql, NULL) == SX_OK);
 	}
+	/* Table f: about 190 index leaves, so a scan of its index turns a
+	 * POOL-frame pool over. */
+	CK(sx_exec(h, "CREATE TABLE f(k INTEGER PRIMARY KEY, v TEXT)",
+	    NULL) == SX_OK);
+	CK(sx_exec(h, "CREATE INDEX f_v ON f(v)", NULL) == SX_OK);
+	/* Transactions of 500 rows, below the write buffer's spill mark. */
+	for (i = 0; i < FILLER; i++) {
+		if (i % 500 == 0)
+			CK(sx_exec(h, "BEGIN", NULL) == SX_OK);
+		snprintf(sql, sizeof sql, "INSERT INTO f VALUES(%d, "
+		    "'F%06d-%0190d')", i, i, 0);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+		if (i % 500 == 499)
+			CK(sx_exec(h, "COMMIT", NULL) == SX_OK);
+	}
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-}
-
-/* The page holding the victim row's value in the page file (-1 if none). */
-static off_t
-victim_page(const char *tagfmt, int k)
-{
-	char tag[32], *buf;
-	struct stat sb;
-	off_t o, at = -1;
-	int fd;
-
-	snprintf(tag, sizeof tag, tagfmt, k);
-	if ((fd = open(g_path, O_RDONLY)) < 0)
-		return -1;
-	if (fstat(fd, &sb) != 0 || (buf = malloc((size_t)sb.st_size)) == NULL) {
-		close(fd);
-		return -1;
-	}
-	if (pread(fd, buf, (size_t)sb.st_size, 0) == sb.st_size)
-		for (o = 0; o + (off_t)strlen(tag) < sb.st_size; o++)
-			if (memcmp(buf + o, tag, strlen(tag)) == 0) {
-				at = o / PS;
-				break;
-			}
-	free(buf);
-	close(fd);
-	return at;
 }
 
 static int
@@ -178,126 +183,231 @@ static void
 teardown(void)
 {
 	(void)sx_storage_close();
-	unlink(g_path);
-	unlink(g_wal);
+	t_store_rm(g_path);
 }
 
-/* Reopen the damaged store, read the victim: it must be refused. */
-static void
-expect_refused(const char *what)
-{
-	sx_db *h = NULL;
-	struct bm_stats bs;
-
-	CK(sx_storage_open(g_path, 256) == SX_OK);
-	CK(sx_open(":memory:", &h) == SX_OK);
-	if (h == NULL)
-		return;
-	CK(read_row(h, VICTIM) == 0);
-	sx_storage_bm_stats(&bs);
-	CK(bs.cksum_failures >= 1);
-	printf("  %s: refused (%llu checksum failures)\n", what,
-	    (unsigned long long)bs.cksum_failures);
-	sx_close(h);
-}
-
-static void
-t_torn(void)
-{
-	static unsigned char cur[PS], old[PS];
-	sx_db *h = NULL;
-	char sql[160];
-	off_t pg;
-	int i, d;
-
-	setup("cktorn");
-	CK((pg = victim_page("ROW%05d-", VICTIM)) > 0);
-	if (pg <= 0) { teardown(); return; }
-	CK(rw_page(pg, old, 0) == 0);     /* the page's image before ... */
-	CK(sx_storage_open(g_path, 256) == SX_OK);
-	CK(sx_open(":memory:", &h) == SX_OK);
-	for (i = VICTIM - 3; h != NULL && i <= VICTIM + 3; i++) {
-		snprintf(sql, sizeof sql, "UPDATE t SET v = 'ROW%05d-"
-		    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE k = %d", i, i);
-		CK(sx_exec(h, sql, NULL) == SX_OK);
-	}
-	sx_close(h);
-	CK(sx_storage_close() == SX_OK);
-	CK(rw_page(pg, cur, 0) == 0);     /* ... and after some updates */
-	/* Torn at a 512-byte sector boundary: the new image up to it, the
-	 * old one after it -- where the two differ (the updates change the
-	 * slots and the low end of the heap, not the whole page). */
-	for (d = PS - 1; d >= 0 && old[d] == cur[d]; d--)
-		;
-	CK(d >= 0);
-	if (d >= 512)
-		memcpy(cur + (d & ~511), old + (d & ~511), PS - (size_t)(d & ~511));
-	else
-		memcpy(cur, old, 512);       /* the first sector did not land */
-	CK(rw_page(pg, cur, 1) == 0);
-	expect_refused("torn write");
-	teardown();
-}
-
-static void
-t_misdirect(void)
-{
-	static unsigned char a[PS];
-	off_t pa, pb;
-
-	setup("ckmisdir");
-	CK((pb = victim_page("ROW%05d-", VICTIM)) > 0);
-	CK((pa = victim_page("ROW%05d-", 10)) > 0);
-	CK(pa != pb);
-	if (pa <= 0 || pb <= 0 || pa == pb) { teardown(); return; }
-	/* Page A's whole, valid image written at page B's offset. */
-	CK(rw_page(pa, a, 0) == 0);
-	CK(rw_page(pb, a, 1) == 0);
-	expect_refused("misdirected write");
-	teardown();
-}
-
-static void
-t_repair(void)
+/* The index leaf of t_v that holds row k's entry (-1 if none).  Leaves
+ * store key suffixes under a shared prefix, so each slot's whole key is
+ * rebuilt (btnode_full_key) and searched for the row's value. */
+static off_t
+idx_leaf(int k)
 {
 	static unsigned char p[PS];
+	uint8_t key[1100];
+	char tag[32];
+	const struct btnode_hdr *hd = (const struct btnode_hdr *)p;
+	struct stat sb;
+	off_t pg, n;
+	uint16_t kl;
+	int i;
+
+	snprintf(tag, sizeof tag, "ROW%05d-", k);
+	if (stat(g_path, &sb) != 0)
+		return -1;
+	n = sb.st_size / PS;
+	for (pg = 1; pg < n; pg++) {
+		if (rw_page(pg, p, 0) != 0 || hd->page_size != PS ||
+		    hd->is_leaf != 1)
+			continue;
+		for (i = 0; i < hd->count; i++)
+			if (btnode_full_key(p, i, key, sizeof key, &kl) == 0 &&
+			    kl > 5 + strlen(tag) && key[0] == 0xFE &&
+			    memmem(key, kl, tag, strlen(tag)) != NULL)
+				return pg;
+	}
+	return -1;
+}
+
+/* SELECT v FROM t WHERE v = <row k's value>, through t_v: as read_row. */
+static int
+read_idx(sx_db *h, int k)
+{
+	char sql[120];
+	sx_stmt *st = NULL;
+	const char *v, *e;
+	uint64_t seeks = xstore_index_seek_count();
+	int rc, r = -1;
+
+	snprintf(sql, sizeof sql, "SELECT v FROM t WHERE v = "
+	    "'ROW%05d-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'", k);
+	if (sx_prepare(h, sql, -1, &st, NULL) != SX_OK)
+		return -1;
+	rc = sx_step(st);
+	if (rc == SX_ROW) {
+		v = sx_column_text(st, 0);
+		r = v != NULL && strncmp(v, "ROW", 3) == 0 &&
+		    atoi(v + 3) == k ? 1 : -1;
+		if (r != 1)
+			fprintf(stderr, "  row %d read back as %s\n", k,
+			    v ? v : "(null)");
+	} else if (rc == SX_ERROR) {
+		e = sx_errmsg(h);
+		if (strstr(e, "checksum") != NULL)
+			r = 0;
+		else
+			fprintf(stderr, "  row %d: error %s\n", k, e);
+	}
+	sx_finalize(st);
+	CK(xstore_index_seek_count() > seeks);     /* the index served it */
+	return r;
+}
+
+/* Turn the POOL-frame pool over: one indexed read of each of table f's
+ * index leaves (every 10th key; a leaf holds about 16). */
+static void
+evict_all(sx_db *h)
+{
+	char sql[300];
+	int i;
+
+	for (i = 0; i < FILLER; i += 10) {
+		snprintf(sql, sizeof sql, "SELECT k FROM f WHERE v = "
+		    "'F%06d-%0190d'", i, 0);
+		CK(sx_exec(h, sql, NULL) == SX_OK);
+	}
+}
+
+enum dmg { D_TORN, D_MISDIRECT, D_FLIP, D_FENCE };
+static const char *const dmg_name[] = { "torn write", "misdirected write",
+	"repair", "fence + right link" };
+
+/* The damaged image of leaf pg into img.  Torn: pg's image before and
+ * after inserts that land beside the victim's entry, cut at a 512-byte
+ * sector boundary where the two differ.  Misdirect: the leaf of row 10.
+ * Flip: one bit.  Fence: the right link and the upper fence's length.
+ * Torn's inserts change the store, so this runs before any open. */
+static int
+damage_image(enum dmg d, off_t pg, unsigned char *img)
+{
+	static unsigned char old[PS];
 	sx_db *h = NULL;
+	char sql[160];
+	uint32_t rs;
+	uint16_t hl;
+	off_t pa;
+	int i, at;
+
+	if (rw_page(pg, img, 0) != 0)
+		return -1;
+	switch (d) {
+	case D_TORN:
+		memcpy(old, img, PS);
+		CK(sx_storage_open(g_path, POOL) == SX_OK);
+		CK(sx_open(":memory:", &h) == SX_OK);
+		for (i = 0; h != NULL && i < 4; i++) {
+			snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, "
+			    "'ROW%05d-B%d')", ROWS + i, VICTIM, i);
+			CK(sx_exec(h, sql, NULL) == SX_OK);
+		}
+		sx_close(h);
+		CK(sx_storage_close() == SX_OK);
+		if (rw_page(pg, img, 0) != 0)
+			return -1;
+		for (at = PS - 1; at >= 0 && old[at] == img[at]; at--)
+			;
+		if (at < 0)
+			return -1;
+		if (at >= 512)
+			memcpy(img + (at & ~511), old + (at & ~511),
+			    PS - (size_t)(at & ~511));
+		else
+			memcpy(img, old, 512);   /* the first sector did not land */
+		return 0;
+	case D_MISDIRECT:
+		if ((pa = idx_leaf(10)) <= 0 || pa == pg)
+			return -1;
+		return rw_page(pa, img, 0);
+	case D_FLIP:
+		img[PS - 100] ^= 0x40;
+		return 0;
+	case D_FENCE:
+		memcpy(&rs, img + 12, 4);     /* btnode_hdr.right_sibling */
+		rs = rs == 0 ? (uint32_t)pg : 0; /* point it at itself, or cut it */
+		memcpy(img + 12, &rs, 4);
+		memcpy(&hl, img + 32, 2);     /* btnode_hdr.hi_fence_len */
+		hl ^= 0x0101;
+		memcpy(img + 32, &hl, 2);
+		return 0;
+	}
+	return -1;
+}
+
+/* After a refused read: a write is refused too, naming the checksum; the
+ * close does not mark the base clean; the restart rebuilds from the log,
+ * with every row right and writes accepted again. */
+static void
+check_repair(sx_db *h)
+{
 	struct bm_stats bs;
-	off_t pg;
 
-	setup("ckrepair");
-	CK((pg = victim_page("ROW%05d-", VICTIM)) > 0);
-	if (pg <= 0) { teardown(); return; }
-	CK(rw_page(pg, p, 0) == 0);
-	p[PS - 100] ^= 0x40;              /* one bit, somewhere in the page */
-	CK(rw_page(pg, p, 1) == 0);
-
-	CK(sx_storage_open(g_path, 256) == SX_OK);
-	CK(sx_open(":memory:", &h) == SX_OK);
-	if (h == NULL) { teardown(); return; }
-	CK(read_row(h, VICTIM) == 0);
-	/* Fail-stopped: a write is refused, with the checksum named. */
 	CK(sx_exec(h, "INSERT INTO t VALUES(100000, 'x')", NULL) != SX_OK);
 	CK(strstr(sx_errmsg(h), "checksum") != NULL);
 	sx_close(h);
-	h = NULL;
-	/* The close must not mark this base clean (an error is expected). */
-	(void)sx_storage_close();
-
-	/* The restart rebuilds from the log: every row is right again. */
-	CK(sx_storage_open(g_path, 256) == SX_OK);
+	(void)sx_storage_close();     /* an error is expected */
+	CK(sx_storage_open(g_path, POOL) == SX_OK);
 	sx_storage_bm_stats(&bs);
 	CK(bs.cksum_failures == 0);
 	CK(all_rows_ok());
+	h = NULL;
 	CK(sx_open(":memory:", &h) == SX_OK);
 	if (h != NULL) {
+		CK(read_idx(h, VICTIM) == 1);
 		CK(sx_exec(h, "INSERT INTO t VALUES(100000, 'x')", NULL) ==
 		    SX_OK);
 		sx_close(h);
 	}
 	CK(sx_storage_close() == SX_OK);
-	printf("  repair: write refused after the damage; restart rebuilt "
-	    "all %d rows\n", ROWS);
+}
+
+/* One damage, met at the open (at_read 0) or after the leaf was read
+ * good and evicted (at_read 1).  The indexed read must be refused. */
+static void
+t_damage(enum dmg d, int at_read)
+{
+	static unsigned char img[PS];
+	struct bm_stats bs;
+	sx_db *h = NULL;
+	off_t pg;
+	int r;
+
+	setup("ckdmg");
+	CK((pg = idx_leaf(VICTIM)) > 0);
+	if (pg <= 0 || damage_image(d, pg, img) != 0) {
+		CK(0);
+		teardown();
+		return;
+	}
+	if (!at_read)
+		CK(rw_page(pg, img, 1) == 0);
+	CK(sx_storage_open(g_path, POOL) == SX_OK);
+	CK(sx_storage_cksum_rebuilds() == 0);   /* the open read no leaf */
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL) {
+		teardown();
+		return;
+	}
+	if (at_read) {
+		CK(read_idx(h, VICTIM) == 1);  /* the good leaf, served */
+		CK(rw_page(pg, img, 1) == 0);
+		evict_all(h);
+		/* Nothing failed yet: the next failure is the reload of pg
+		 * (only a load from the disk checks a page). */
+		sx_storage_bm_stats(&bs);
+		CK(bs.cksum_failures == 0);
+	}
+	r = read_idx(h, VICTIM);
+	sx_storage_bm_stats(&bs);
+	CK(r == 0);
+	CK(bs.cksum_failures >= 1);
+	printf("  %s, %s: refused (%llu checksum failures)\n", dmg_name[d],
+	    at_read ? "at read" : "at open",
+	    (unsigned long long)bs.cksum_failures);
+	if (d == D_FLIP) {
+		check_repair(h);
+		printf("  repair: write refused after the damage; restart "
+		    "rebuilt all %d rows\n", ROWS);
+	} else
+		sx_close(h);
 	teardown();
 }
 
@@ -341,9 +451,7 @@ t_oldformat(void)
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(all_rows_ok());
 	CK(sx_storage_close() == SX_OK);
-	/* The rebuilt store is a trusted 1.60 one from then on: with the
-	 * log gone, the rows come from the page file alone. */
-	unlink(g_wal);
+	/* The rebuilt store is a trusted 1.60 one from then on. */
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	CK(all_rows_ok());
 	CK(sx_storage_close() == SX_OK);
@@ -352,35 +460,8 @@ t_oldformat(void)
 	teardown();
 }
 
-/* A leaf's routing bytes damaged: its right link and the length of its
- * upper fence.  1.59 livelocked here (move_right followed the bad link
- * forever, test hung for hours); the checksum refuses the page before
- * any routing reads it, so the read fails at once. */
-static void
-t_fence(void)
-{
-	static unsigned char p[PS];
-	off_t pg;
-	uint32_t rs;
-	uint16_t hl;
-
-	setup("ckfence");
-	CK((pg = victim_page("ROW%05d-", VICTIM)) > 0);
-	if (pg <= 0) { teardown(); return; }
-	CK(rw_page(pg, p, 0) == 0);
-	memcpy(&rs, p + 12, 4);           /* btnode_hdr.right_sibling */
-	rs = rs == 0 ? (uint32_t)pg : 0;  /* point it back at itself, or cut it */
-	memcpy(p + 12, &rs, 4);
-	memcpy(&hl, p + 32, 2);           /* btnode_hdr.hi_fence_len */
-	hl ^= 0x0101;
-	memcpy(p + 32, &hl, 2);
-	CK(rw_page(pg, p, 1) == 0);
-	expect_refused("fence + right link");
-	teardown();
-}
-
-/* The root page damaged.  The open reads it itself (the index catalog
- * load descends from the root), so the open must notice and rebuild from
+/* The root page damaged.  The open reads it itself (it descends from
+ * the root once), so the open must notice and rebuild from
  * the log at once -- coming up fail-stopped, refusing every write until
  * another restart, would be the wrong answer. */
 static void
@@ -401,9 +482,8 @@ t_root(void)
 	CK(rw_page((off_t)root, p, 1) == 0);
 	CK(sx_storage_open(g_path, 256) == SX_OK);
 	sx_storage_bm_stats(&bs);
-	/* The trusted open saw the failure (2, the catalog load and its
-	 * retry, checked with a probe in sx_storage_open) and reopened on a
-	 * fresh page file: its counters start at zero. */
+	/* The trusted open saw the failure (its descent from the root) and
+	 * reopened on a fresh page file: its counters start at zero. */
 	CK(bs.cksum_failures == 0);
 	CK(all_rows_ok());
 	CK(sx_open(":memory:", &h) == SX_OK);
@@ -433,7 +513,7 @@ t_filenum(void)
 	int fd;
 
 	setup("ckfile");
-	CK((pg = victim_page("ROW%05d-", VICTIM)) > 0);
+	CK((pg = idx_leaf(VICTIM)) > 0);
 	if (pg <= 0) { teardown(); return; }
 	CK(rw_page(pg, p, 0) == 0);
 	snprintf(cpy, sizeof cpy, "%s.run", g_path);
@@ -468,16 +548,18 @@ t_filenum(void)
 int
 main(void)
 {
+	int d;
+
 	/* A damaged page must fail a read, not hang it: bound the whole run
 	 * (all six cases take well under a second here). */
 	alarm(120);
 	CK(sx_init() == SX_OK);
-	t_torn();
-	t_misdirect();
-	t_repair();
+	for (d = D_TORN; d <= D_FENCE; d++) {
+		t_damage((enum dmg)d, 0);
+		t_damage((enum dmg)d, 1);
+	}
 	t_superblock();
 	t_oldformat();
-	t_fence();
 	t_root();
 	t_filenum();
 	if (!g_fail)

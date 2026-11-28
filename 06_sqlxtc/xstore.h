@@ -23,8 +23,9 @@ struct wal;
  * shared engine B-tree `bt`.  Thereafter:
  *	CREATE VIRTUAL TABLE t USING xstore;
  * creates a t(k INTEGER PRIMARY KEY, v) table whose rows live in `bt`
- * (the cooling buffer pool, larger-than-RAM capable) rather than in
- * SQLite's built-in B-tree. */
+ * (the cooling buffer pool) rather than in SQLite's built-in B-tree.
+ * Each row's current version is also in the row log: the rows committed
+ * since its last flush in memory, the rest in run files. */
 int xstore_register(struct xsql *db, bt_t *bt);
 /* Native registration: the only connection model.  Wires the ctx +
  * g_dbmap mapping over the shared engine B-tree `bt` (no vtab module /
@@ -49,6 +50,11 @@ void xstore_set_wal(struct wal *w);
 /* 1 once the attached log has fail-stopped after a write/fsync error:
  * every later write fails until the store is reopened. */
 int  xstore_wal_failed(void);
+/* 1 once a tree write that followed a durable commit failed: the commit
+ * stands (the next open recovers it), the log is fail-stopped, and a read
+ * that would fall back to the tree's superseded versions fails with
+ * XTC_E_IO until the store is reopened. */
+int  xstore_tree_lost(void);
 /* Hold back every commit (and STEAL spill) and wait for in-flight ones
  * to finish, so the tree and log are stable for a checkpoint; readers
  * keep running.  Pair with xstore_quiesce_end.  Call from a proc or off
@@ -78,11 +84,104 @@ int  xstore_ddl_lock(void);
 void xstore_ddl_unlock(void);
 void xstore_quiesce_end(void);
 
+/*
+ * The row log's durable stage (STORAGE_DESIGN 7.4, 9.2).  The WAL is a
+ * segmented log in directory `dir`, which also holds the MANIFEST and
+ * the run files.  The open is in two steps, so the caller can decide
+ * whether the store opens before anything writes its page file:
+ *
+ * xstore_rowlog_open builds a row log over the manifest's runs (read
+ * through bm) and replays its nursery: every committed frame of the WAL
+ * from the manifest's flush boundary.  used 1 says the page file beside
+ * `dir` has been written before: a MANIFEST or a WAL segment missing
+ * then is damage, refused with XTC_E_IO and nothing created.  used 0 (no
+ * page file, or an empty one) creates `dir` and an empty MANIFEST when
+ * they are absent.  Writes nothing else; the page file is never touched.
+ * *out gets the row log, *clock (optional) the highest commit stamp the
+ * replay saw, *end_wa (optional) the WAL address where the log ends
+ * (wal_scan_segs_end), which a caller that recorded the end at a clean
+ * close compares to find lost newest segments.  Call before the log is opened for append.  XTC_OK, or the
+ * manifest's or the replay's error (the store is not usable).
+ *
+ * xstore_rowlog_attach gives `bt` that row log (it owns it from then on;
+ * the bt close hook frees it), making bt an engine store: from then on
+ * the tree holds only superseded versions (the MVCC interim of phase
+ * (b)), and its row log the current ones.  `fresh` 1 says the page file
+ * was just created (a crash open): nothing is copied into it.  On an
+ * error the caller still owns rl and frees it with xstore_rowlog_free.
+ *
+ * xstore_rowlog_flush moves the nursery into a run at level n0, with
+ * the flush boundary computed under the commit lock from the commits in
+ * flight (each records wal_end_wa() when it is linked), and raises the
+ * WAL release boundary to min(flush boundary, the first spill record of
+ * a live STEAL transaction).  A failure after the manifest's rename
+ * fail-stops the log.  XTC_OK (an empty nursery too), or an error with
+ * the nursery kept (frozen) for a later retry.  One flusher at a time;
+ * commits run meanwhile.
+ */
+struct rowlog;
+int  xstore_rowlog_open(bm_t *bm, const char *dir, int used,
+         struct rowlog **out, uint64_t *clock, uint64_t *end_wa);
+int  xstore_rowlog_attach(bt_t *bt, struct rowlog *rl, int fresh);
+void xstore_rowlog_free(struct rowlog *rl);
+/* Delete the leftovers of a flush that died before its MANIFEST rename
+ * (mf_sweep).  sx_storage_open calls it last, once the store opens, so a
+ * refused open changes nothing in the WAL directory. */
+void xstore_rowlog_sweep(bt_t *bt);
+int  xstore_rowlog_flush(bt_t *bt);
+/* xstore_rowlog_flush unless a flush is running already: then
+ * XTC_E_AGAIN at once. */
+int  xstore_rowlog_try_flush(bt_t *bt);
+/* Is the nursery due for a flush?  0: no; 1: it holds max_rows rows or
+ * max_bytes record bytes (frozen ones included); 2: twice either, where
+ * a writer must wait for the flush.  0 for a row log with no manifest. */
+int  xstore_rowlog_flush_due(bt_t *bt, uint64_t max_rows, uint64_t max_bytes);
+/* Rows in the nursery (0 with no row log), and runs on disk (0 with no
+ * manifest). */
+uint64_t xstore_rowlog_nursery_rows(bt_t *bt);
+uint64_t xstore_rowlog_runs(bt_t *bt);
+/* Test hook: runs at each step of xstore_rowlog_flush and of the open's
+ * replay (a crash test kills itself there).  NULL disarms.  A flush
+ * passes XS_RLFLUSH_BEGIN, XS_RLFLUSH_BOUNDARY once the boundary is
+ * read and the commit lock released, then the manifest's steps (MF_STEP_*,
+ * manifest.h: frozen, run written, MANIFEST.tmp written, renamed,
+ * frozen delta dropped), then XS_RLFLUSH_INSTALLED and
+ * XS_RLFLUSH_RELEASED; the replay XS_RLREPLAY_FRAME per WAL frame and
+ * XS_RLREPLAY_FILL once a crash open has made a fresh page file. */
+#define XS_RLFLUSH_BEGIN     11  /* before the boundary and the freeze */
+#define XS_RLFLUSH_BOUNDARY  14  /* the boundary read, the lock released */
+#define XS_RLFLUSH_INSTALLED 12  /* the run is installed, before release */
+#define XS_RLFLUSH_RELEASED  13  /* the WAL release boundary raised */
+#define XS_RLREPLAY_FRAME    21  /* a WAL frame replayed */
+#define XS_RLREPLAY_FILL     22  /* a crash open's fresh page file */
+void xstore_rowlog_flush_hook(void (*fn)(int step));
+
+/*
+ * ---- LEGACY: the one-file-WAL recovery (tests only, until phase (f)) ----
+ *
+ * xstore_recover, xstore_recover_ex, xstore_recover_inplace,
+ * xstore_checkpoint_wal and xstore_fuzzy_checkpoint are the recovery of
+ * sqlxtc 2.2: a bare tree rebuilt (or repaired in place) from a one-file
+ * write-ahead log, after which the tree's row log is loaded from the
+ * replayed tree.  The engine does not use them: its store is the row log
+ * over a segmented WAL (sx_storage_open).  They are kept for the tests
+ * and two libxtc sim tiers (test_sim_crash_recover, and
+ * test_sim_compose_crash, the home of plant 3) until phase (f) replaces
+ * them with in-place recovery over the segmented WAL (STORAGE_DESIGN
+ * 12, row (f)), and those tests with it.  They live in
+ * xstore_legacy.c, an object that sqlxtc-server and the engine object
+ * set do not link (a test that uses them links xstore_legacy.o itself),
+ * so nothing in the engine can reach them: test/test_legacy_reach.sh
+ * checks the server's link and the engine objects with nm.  All four
+ * refuse an engine store (a tree whose row log has a manifest) with
+ * XTC_E_INVAL before they touch it.
+ */
+
 /* Recover the B-tree from the log at `wal_path`: replay every committed
  * transaction's versions (idempotent -- version keys are immutable),
  * and advance the commit clock past the highest recovered timestamp.
- * Call once at open, before serving, after bt_open and before
- * xstore_set_wal's writer is needed.  Returns XTC_OK. */
+ * Call once, after bt_open of an empty tree, before serving.  Returns
+ * XTC_OK; XTC_E_INVAL for an engine store. */
 int xstore_recover(bt_t *bt, const char *wal_path);
 
 /*
@@ -108,27 +207,6 @@ void xstore_register_smo(int enable);
 /* In-WAL checkpoint: compact the log to a CHECKPOINT record plus a dump
  * of the live tree, bounding it.  Call only when commits are quiesced. */
 int xstore_checkpoint_wal(bt_t *bt, struct wal *w, const char *wal_path);
-
-/* Online in-WAL checkpoint: the same compacted log as
- * xstore_checkpoint_wal, but commits are quiesced only to take the start
- * point and to swap files, not for the dump (see xstore.c).  Call from a
- * proc or off a loop, NOT quiesced.  *tail (optional) receives the live
- * log frames copied after the dump: every frame made durable between the
- * start point and the quiesced finish, which copies the rest, so at least
- * one per commit acknowledged in that window.  The live log is unchanged
- * on error. */
-int xstore_checkpoint_wal_online(bt_t *bt, struct wal *w, const char *wal_path,
-    uint64_t *tail);
-/* Test hook: fn() runs inside each online checkpoint, on its caller,
- * after the dump and the catch-up rounds and before the quiesced finish,
- * with commits running.  A commit acknowledged while fn() runs is copied
- * by the finish alone, and counts in *tail.  NULL disarms.  Note that
- * the hook is one for the process. */
-void xstore_checkpoint_online_hook(void (*fn)(void));
-/* Make a running (and any later) online checkpoint give up promptly and
- * leave the live log as it is: set before stopping the engine; cleared
- * when the storage procs start. */
-void xstore_checkpoint_cancel(int on);
 
 /*
  * Fuzzy (ARIES-style) checkpoint -- O(dirty), not O(live-data).  Instead
@@ -176,7 +254,8 @@ uint64_t xstore_undo_clrs(void);
  *
  * A read-only MVCC snapshot scan over one table's rows, driven WITHOUT
  * a SQLite connection or the VDBE: the vectorized executor uses this to
- * read rows directly from the B-tree, applying the same snapshot
+ * read rows directly from the store (the row log, and the tree for a
+ * version older than a row's current one), applying the same snapshot
  * visibility (newest non-tombstone version per rowid with commit_ts <=
  * snap) the vtab cursor applies.  The row payload is returned as the
  * engine's record bytes (see xstore's record codec); column 0 is the
@@ -220,9 +299,10 @@ xstore_scan_t *xstore_scan_open_txn(struct xsql *db, const char *table,
  * The table's resolved id is 0 (not found) -> open returns NULL. */
 int xstore_scan_next(xstore_scan_t *s, int64_t *rowid,
                      const uint8_t **rec, int *reclen);
-/* Test hook: the n-th cursor read (1-based) of a base-table scan from
- * now fails with XTC_E_IO, as a page read can; 0 disarms.  A read is a
- * cursor open, resume or step, or bringing back a spilled payload.  The
+/* Test hook: the n-th read (1-based) of a base-table scan from now fails
+ * with XTC_E_IO, as a page read can; 0 disarms.  A read is a row-log
+ * lookup (including the one that finds the end), a tree read of an older
+ * version, or bringing back a spilled payload.  The
  * scan's xstore_scan_next must then return < 0.  Returns the previous
  * setting: still positive when fewer reads ran.  Note that the count is
  * one for the process. */
@@ -259,7 +339,7 @@ uint64_t xstore_read_errors(void);
 
 void xstore_scan_close(xstore_scan_t *s);
 
-/* Base-table version keys examined by all storage scans so far (metric:
+/* Base-table rows examined by all storage scans so far, in the row log (metric:
  * tests assert a point statement visits O(1) rows, not O(table)). */
 uint64_t xstore_rows_visited(void);
 
@@ -328,14 +408,14 @@ int xstore_table_id(bt_t *bt, const char *name, uint32_t *tableid);
  * XTC_E_* code of a read that failed (counted; *out is 0, and must not be
  * taken for an empty table). */
 int xstore_max_rowid(bt_t *bt, uint32_t tableid, int64_t *out);
-/* Approximately equi-depth rowid cut points of `tableid` inside the
- * rowid range [lo, hi), from the B-tree's upper separators
- * (bt_sample_keys, O(fanout) page reads -- never a scan): up to n
- * strictly increasing rowids in (lo, hi) written to out[], so that the
- * rowid ranges [lo, out[0]), [out[0], out[1]), ... hold about the same
- * number of row versions whatever the rowid distribution.  Returns the
- * count (0 when the tree is too small to have separators in range:
- * callers fall back to a uniform split). */
+/* Rowid cut points of `tableid` inside the rowid range [lo, hi): up to
+ * n strictly increasing rowids in (lo, hi) written to out[], each the
+ * first rowid the table holds past one of n evenly spaced probes (n
+ * ordered lookups -- never a scan).  The ranges [lo, out[0]), [out[0],
+ * out[1]), ... hold about the same number of rows when the rowids are
+ * dense or evenly sparse; rowids bunched in part of the span give fewer
+ * cuts.  Returns the count (callers fall back to a uniform split when
+ * it is short). */
 int xstore_rowid_split_points(bt_t *bt, uint32_t tableid, int64_t lo,
                               int64_t hi, int n, int64_t *out);
 /* Largest rowid in `tableid` including this connection's uncommitted
@@ -484,12 +564,17 @@ int  xstore_last_conflict(struct xsql *db);
 int  xstore_stmt_restart(struct xsql *db);
 /* Native C-API equivalents of the MVCC SQL functions. */
 int64_t xstore_clock_now(void);              /* xstore_now() */
+/* Pin db's reads at snapshot ts (0: latest).  NB: only a snapshot some
+ * connection pins keeps its versions.  At an unpinned ts below the
+ * reclaimed horizon, and at any ts from before a restart (a clean close
+ * or a crash: no snapshot survives either), a row superseded or deleted
+ * since reads as it is now, or as absent, without an error. */
 int xstore_as_of(struct xsql *db, int64_t ts);   /* xstore_as_of(ts) */
 int xstore_gc_run(struct xsql *db);          /* xstore_gc() -> reclaimed */
 /* xstore_gc_run for the engine's clean close (no connection needed):
  * reclaims every version behind the live-snapshot horizon, so a closed
- * store keeps one version per live row and none of a deleted one.
- * Returns the number reclaimed. */
+ * engine store keeps no tree version at all (each row's current version
+ * is in the row log).  Returns the number reclaimed. */
 uint64_t xstore_gc_close(bt_t *bt);
 /* Tests: cap a version-GC batch at n keys (0 = the default, 512). */
 void xstore_gc_set_batch(int n);
@@ -709,9 +794,9 @@ int xstore_index_read_fail_at(int n);
  * so a test can tell its injected fault from any other read error. */
 int xstore_index_read_faults(void);
 
-/* xstore_recover that also reports where the log ends after recovery
- * (wal_scan_ex form; tail->valid = 0 if unknown), so the engine's
- * wal_open need not scan the log a second time. */
+/* LEGACY (see xstore_recover): xstore_recover that also reports where
+ * the log ends after recovery (wal_scan_ex form; tail->valid = 0 if
+ * unknown), so a caller's wal_open need not scan the log again. */
 struct wal_tail;
 int xstore_recover_ex(bt_t *bt, const char *wal_path, struct wal_tail *tail);
 

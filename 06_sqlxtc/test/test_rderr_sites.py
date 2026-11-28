@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
 """Read-error gate: no B-tree read's error is taken for success.
 
+The readers are the closure: a non-void function of xstore.c (or of
+xstore_legacy.c, the legacy recovery moved out of it) that calls
+a reader at an unmarked site is a reader, to any depth (closure()), so a
+new helper between a caller and the read never hides the caller.
+test_rderr_selftest.py plants three dropped checks behind two levels of
+helpers and requires this gate to fail on each.
+
 Every call of a B-tree read (each function of btree.h named bt_seek_*,
 bt_cursor_open / next / prev / resume / seek*, bt_get*, bt_first* /
 bt_last*, bt_lookup or bt_sample_keys that returns int: the others,
 bt_get_ext and bt_get_meta, read in-memory superblock words and cannot
-fail), and of every function in xstore.c, vexec.c and
+fail), of a row-log read (ROWLOG_READS: rowlog.h, keydir.h and run.h),
+and of every function in xstore.c, xstore_legacy.c, vexec.c and
 engine.c that returns a value and calls one of those directly, and of
 the named read helpers built on them (READ_HELPERS), must either
 propagate a failure or carry a marker on its line:
@@ -50,7 +58,7 @@ import os
 import re
 import sys
 
-FILES = ("xstore.c", "vexec.c", "engine.c")
+FILES = ("xstore.c", "xstore_legacy.c", "vexec.c", "engine.c")
 WINDOW = 12
 MARKER = "RDERR_OK:"
 
@@ -78,6 +86,11 @@ READ_HELPERS = {
     "xs_idx_resolve", "xs_table_schema_parse", "xs_idxcat_max_id",
     "xs_cat_find_or_create", "xstore_create_table",
 }
+
+# The row log's reads (rowlog.h, keydir.h, run.h): each returns an
+# XTC_E_* code when the store or a run cannot answer.
+ROWLOG_READS = ("rl_get", "rl_next", "rl_prev", "kd_lookup", "run_find",
+                "run_read", "run_get", "run_iter_next", "rl_iter_next")
 
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "defined"}
 SUCCESS = {"0", "1", "SX_OK", "SX_DONE", "XTC_OK", "SX_ROW"}
@@ -156,12 +169,13 @@ def functions(text):
 
 
 def primitives(root):
-    """The B-tree reads that can fail: btree.h's int-returning functions
-    of the read families."""
+    """The reads that can fail: btree.h's int-returning functions of the
+    read families, and the row log's (ROWLOG_READS)."""
     hdr = strip(open(os.path.join(root, "btree.h"), encoding="ascii").read())
     names = {m.group(1) for m in re.finditer(
         r"^\s*int\s+(bt_\w+)\s*\(", hdr, re.M)}
-    return sorted(n for n in names if FAMILY.fullmatch(n))
+    return sorted([n for n in names if FAMILY.fullmatch(n)] +
+                  list(ROWLOG_READS))
 
 
 def loop_end(text, start, lo):
@@ -299,7 +313,20 @@ def sees_error(cond, v):
     uses = list(re.finditer(r"(?<![\w.>])" + re.escape(v) + r"(?![\w])",
                             cond))
     for u in uses:
-        if not BLIND.match(cond[u.end():]):
+        rest = cond[u.end():]
+        # (v = CALL()) > 0: the assignment is not a test; what tests v
+        # is the comparison after the assignment's closing paren.
+        if re.match(r"\s*=(?!=)", rest):
+            d, k = 0, 0
+            for k, c in enumerate(rest):
+                d += c == "("
+                d -= c == ")"
+                if d < 0:
+                    break
+            if not BLIND.match(rest[k + 1:]):
+                return True
+            continue
+        if not BLIND.match(rest):
             return True
     return False
 
@@ -375,6 +402,11 @@ def check_site(text, call_s, call_e, fn_lo, fn_hi):
             return "ok"
         if kw in ("while", "for"):
             after = bend                  # the loop's end: look past it
+        elif kw == "if":
+            # Past the body the condition guards: a return in it runs
+            # only for the outcomes the condition chose, which it just
+            # failed to show include the error.
+            after = bend
         else:
             after = cend
     elif re.match(r"\s*;", text[call_e:]) and not vars_ and \
@@ -490,11 +522,61 @@ def tested(text, after, fn_lo, fn_hi, vars_):
             if sees_error(text[op:cend], v) and \
                     propagates(body, v, fn, cend - fn_lo):
                 return True
-        rm = re.search(r"\breturn\b[^;]*(?<![\w.>])" + re.escape(v) +
-                       r"(?![\w])", region)
-        if rm:
-            return True
+        # A return counts when it can hand the error on: v itself, or v
+        # passed to a call (return xs_rd_count(v)) or as an operand of
+        # ?:, never a comparison of v that is true for successes alone
+        # (return v > 0 drops the error: the reviewer's plant).
+        # So does v == X ? a : -N (any outcome but X becomes an error).
+        for rm in re.finditer(r"\breturn\b([^;]*);", region):
+            e = rm.group(1)
+            if re.match(r"\s*\(?\s*" + re.escape(v) +
+                        r"\s*==\s*\w+\s*\)?\s*\?[^:]*:\s*-\s*\d", e):
+                return True
+            for u in re.finditer(r"(?<![\w.>])" + re.escape(v) +
+                                 r"(?![\w])", e):
+                if not BLIND.match(e[u.end():]) and \
+                        not re.match(r"\s*(==|!=)", e[u.end():]):
+                    return True
     return False
+
+
+# The storage layer, where the closure of readers is computed: a helper
+# there that wraps a read (or another helper) is a reader at any depth.
+# vexec.c and engine.c reach storage only through xstore.h's functions,
+# which READ_HELPERS names; a closure over them would make every executor
+# function that can fail a "reader".
+CLOSURE_FILES = ("xstore.c", "xstore_legacy.c")
+
+
+def closure(texts, raws, fns, seed):
+    """The readers: the seed (the primitives, READ_HELPERS), and every
+    non-void function of CLOSURE_FILES that calls a reader at a site not
+    marked RDERR_OK, to any depth: computed to a fixpoint, so a new
+    wrapper between a caller and a read keeps the caller's sites checked
+    (16f9d17's xs_rl_get hid 14 of them from a one-level gate).  Whether
+    a function propagates the error does not decide it: a caller that
+    drops a read's error is the bug, and its own callers must stay
+    checked too.  A function whose every reader call is marked has said
+    why the error stops there, and is not one."""
+    readers = set(seed)
+    while True:
+        call = re.compile(r"(?<![\w.>])(" +
+                          "|".join(sorted(readers, key=len, reverse=True)) +
+                          r")\s*\(")
+        grew = False
+        for f in CLOSURE_FILES:
+            text = texts[f]
+            for name, ret, lo, hi in fns[f]:
+                if name in readers or re.search(r"\bvoid\s*$", ret):
+                    continue
+                for m in call.finditer(text, lo, hi):
+                    ln = text.count("\n", 0, m.start()) + 1
+                    if MARKER not in raws[f][ln - 1]:
+                        readers.add(name)
+                        grew = True
+                        break
+        if not grew:
+            return readers
 
 
 def main():
@@ -507,14 +589,7 @@ def main():
         texts[f] = blank_vtab(strip(raw))
         fns[f] = functions(texts[f])
     prim = primitives(root)
-    pcall = re.compile(r"(?<![\w.>])(" + "|".join(prim) + r")\s*\(")
-    readers = set(READ_HELPERS) | set(prim)
-    for f in FILES:
-        for name, ret, lo, hi in fns[f]:
-            if re.search(r"\bvoid\s*$", ret):
-                continue
-            if pcall.search(texts[f], lo, hi):
-                readers.add(name)
+    readers = closure(texts, raws, fns, set(READ_HELPERS) | set(prim))
     call = re.compile(r"(?<![\w.>])(" +
                       "|".join(sorted(readers, key=len, reverse=True)) +
                       r")\s*\(")

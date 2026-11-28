@@ -101,6 +101,7 @@ main(void)
 	sx_close(db);
 	CK(sx_storage_close() == SX_OK);
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 4; i++) {
 		snprintf(side, sizeof side, "%s%s", path, sfx[i]);
 		unlink(side);

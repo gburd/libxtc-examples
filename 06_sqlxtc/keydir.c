@@ -89,7 +89,23 @@ struct keydir {
 	xtc_arwlock_t   *dlock;      /* writers shared, freeze exclusive */
 	struct kd_delta *active, *frozen;
 	struct kd_runs  *runs;
+	uint64_t         gen;        /* bumped before any of the three moves */
 };
+
+/*
+ * A source pointer (active, frozen, runs) was just replaced: move the
+ * generation, AFTER the store and BEFORE the old object is retired.  A
+ * reader that loads the old generation inside its read-side therefore
+ * began that read-side before the retire, so whatever its capture names
+ * outlives it; one that loads the new generation sees the new pointer.
+ * Bumping before the store let a reader pair the new generation with
+ * the old pointer, keep it across calls, and use a retired delta.
+ */
+static void
+kd_gen_bump(keydir_t *kd)
+{
+	(void)xtc_atomic_fetch_add_u64(&kd->gen, 1, xtc_mo_seq_cst);
+}
 
 /* ---- hashing and locks ---- */
 
@@ -416,7 +432,8 @@ kd_tbl_of(struct kd_delta *d, uint32_t tid, int make)
 }
 
 int
-kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
+kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
+    uint32_t *replaced)
 {
 	struct kd_delta *d;
 	struct kd_tbl *t;
@@ -424,6 +441,8 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
 	void *old = NULL;
 	int rc;
 
+	if (replaced != NULL)
+		*replaced = 0;
 	if (frame == 0)
 		return XTC_E_INVAL;
 	if ((key = xtc_malloc(sizeof *key)) == NULL)
@@ -439,6 +458,8 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
 		 * value: that is how a fresh insert is told apart. */
 		rc = xtc_cskip_insert(t->rows, &key->rid,
 		    (void *)(uintptr_t)frame, &old);
+		if (rc == XTC_OK && replaced != NULL)
+			*replaced = (uint32_t)(uintptr_t)old;
 		if (rc == XTC_OK && old == NULL) {
 			xtc_atomic_fetch_add_u64(&d->rows, 1, xtc_mo_relaxed);
 			kd_lock(&d->mk);
@@ -453,6 +474,30 @@ kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame)
 	/* A replace keeps the map's own key: ours was never published. */
 	xtc_free(key);
 	return rc;
+}
+
+int
+kd_delta_del(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	struct kd_delta *d;
+	struct kd_tbl *t;
+	void *v = NULL;
+	int hit = 0;
+
+	(void)xtc_arwlock_rdlock(kd->dlock, -1);
+	xtc_rcu_read_lock();
+	d = xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire);
+	/* The key stays on the delta's chain, freed with the delta. */
+	if ((t = kd_tbl_of(d, tid, 0)) != NULL &&
+	    xtc_cskip_remove(t->rows, &rid, &v) == XTC_OK) {
+		xtc_atomic_fetch_sub_u64(&d->rows, 1, xtc_mo_relaxed);
+		if (frame != NULL)
+			*frame = (uint32_t)(uintptr_t)v;
+		hit = 1;
+	}
+	xtc_rcu_read_unlock();
+	(void)xtc_arwlock_unlock(kd->dlock);
+	return hit;
 }
 
 /* RID in one delta (NULL: none). */
@@ -477,6 +522,20 @@ kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
 	return kd_delta_get1(xtc_atomic_load_ptr(&kd->active,
 	    xtc_mo_acquire), tid, rid, frame) ||
 	    kd_delta_get1(xtc_atomic_load_ptr(&kd->frozen, xtc_mo_acquire),
+	    tid, rid, frame);
+}
+
+int
+kd_delta_get_active(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	return kd_delta_get1(xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire),
+	    tid, rid, frame);
+}
+
+int
+kd_delta_get_frozen(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame)
+{
+	return kd_delta_get1(xtc_atomic_load_ptr(&kd->frozen, xtc_mo_acquire),
 	    tid, rid, frame);
 }
 
@@ -512,6 +571,7 @@ kd_freeze(keydir_t *kd, void (*at_freeze)(void *ctx), void *ctx)
 		    xtc_atomic_load_ptr(&kd->active, xtc_mo_relaxed),
 		    xtc_mo_release);
 		xtc_atomic_store_ptr(&kd->active, n, xtc_mo_release);
+		kd_gen_bump(kd);
 		n = NULL;
 		if (at_freeze != NULL)
 			at_freeze(ctx);
@@ -574,11 +634,30 @@ kd_delta_next(keydir_t *kd, int frozen, uint32_t *tid, int64_t *rid,
 	}
 }
 
+int
+kd_delta_max(keydir_t *kd, int frozen, uint32_t tid, int64_t *rid)
+{
+	struct kd_delta *d = xtc_atomic_load_ptr(frozen ? &kd->frozen :
+	    &kd->active, xtc_mo_acquire);
+	struct kd_tbl *t;
+	void *k;
+
+	/* The rows are in descending order, so the map's minimum is the
+	 * largest rowid. */
+	if (d == NULL || (t = kd_tbl_of(d, tid, 0)) == NULL ||
+	    xtc_cskip_min(t->rows, &k, NULL) != XTC_OK)
+		return 0;
+	*rid = *(const int64_t *)k;
+	return 1;
+}
+
 void
 kd_drop_frozen(keydir_t *kd)
 {
-	struct kd_delta *d = xtc_atomic_exchange_ptr(&kd->frozen, NULL,
-	    xtc_mo_acq_rel);
+	struct kd_delta *d;
+
+	d = xtc_atomic_exchange_ptr(&kd->frozen, NULL, xtc_mo_acq_rel);
+	kd_gen_bump(kd);
 
 	if (d != NULL)
 		xtc_rcu_retire(d, kd_delta_free);
@@ -598,9 +677,60 @@ kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n)
 	if (n > 0)
 		memcpy(rs->r, runs, (size_t)n * sizeof rs->r[0]);
 	old = xtc_atomic_exchange_ptr(&kd->runs, rs, xtc_mo_acq_rel);
+	kd_gen_bump(kd);
 	if (old != NULL)
 		xtc_rcu_retire(old, xtc_free);
 	return XTC_OK;
+}
+
+run_t *const *
+kd_runs_get(keydir_t *kd, uint32_t *n)
+{
+	struct kd_runs *rs = xtc_atomic_load_ptr(&kd->runs, xtc_mo_acquire);
+
+	*n = rs != NULL ? rs->n : 0;
+	return rs != NULL ? rs->r : NULL;
+}
+
+/* ---- views (an iterator's sources) ---- */
+
+uint64_t
+kd_view_gen(keydir_t *kd)
+{
+	return xtc_atomic_load_u64(&kd->gen, xtc_mo_seq_cst);
+}
+
+void
+kd_view_get(keydir_t *kd, kd_view_t *v)
+{
+	struct kd_runs *rs;
+
+	/* The generation first, then the active delta, the frozen one and
+	 * the runs, in the order a freeze and a flush publish them (frozen
+	 * before active; the runs before the frozen delta's drop), so every
+	 * row is in one of the three wherever a switch lands. */
+	v->gen = kd_view_gen(kd);
+	v->d[0] = xtc_atomic_load_ptr(&kd->active, xtc_mo_acquire);
+	v->d[1] = xtc_atomic_load_ptr(&kd->frozen, xtc_mo_acquire);
+	rs = xtc_atomic_load_ptr(&kd->runs, xtc_mo_acquire);
+	v->nruns = rs != NULL ? rs->n : 0;
+	v->runs = rs != NULL ? rs->r : NULL;
+}
+
+int
+kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
+    int64_t *rid, uint32_t *frame)
+{
+	struct kd_tbl *t;
+	void *key, *val;
+
+	if (v->d[k] == NULL || (t = kd_tbl_of(v->d[k], tid, 0)) == NULL ||
+	    xtc_cskip_floor(t->rows, &from, &key, &val) != XTC_OK)
+		return 0;
+	*rid = *(const int64_t *)key;
+	if (frame != NULL)
+		*frame = (uint32_t)(uintptr_t)val;
+	return 1;
 }
 
 int

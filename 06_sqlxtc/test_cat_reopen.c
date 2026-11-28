@@ -15,7 +15,8 @@
  *	DROP TABLE / ALTER TABLE RENAME still resolve correctly afterwards,
  *	and the renamed table keeps exactly its columns (the rename once
  *	appended stale stack bytes to its schema: INSERT then declined).
- *	Off a loop.
+ *	A dropped and a renamed-away table stay gone across a reopen, and
+ *	the old name can be created again.  Off a loop.
  */
 
 #include <stdint.h>
@@ -68,6 +69,7 @@ main(void)
 	char path[256], wal[300], dwb[300];
 	sx_db *h = NULL;
 	sx_stmt *q = NULL, *u = NULL;
+	xstore_index_info_t ix[8];
 	uint64_t s0;
 	int i, fd;
 
@@ -136,9 +138,32 @@ main(void)
 	CK(one(h, "SELECT count(*) FROM c2") == 1);
 	CK(one(h, "SELECT count(*) FROM a") == 0);
 	CK(one(h, "SELECT count(*) FROM b") == 50);
+	/* A table dropped and one renamed away, seen first by a cold cache
+	 * after a reopen: the catalog's tombstones must read as gone (the
+	 * catalog walk keeps a row's deleted flag), and a dropped name is
+	 * free again. */
+	CK(sx_exec(h, "DROP TABLE a", NULL) == SX_OK);
+	CK(sx_exec(h, "CREATE INDEX b_z ON b(z)", NULL) == SX_OK);
+	CK(sx_exec(h, "ALTER TABLE b RENAME TO b2", NULL) == SX_OK);
 	sx_close(h);
 	CK(sx_storage_close() == SX_OK);
-	unlink(path); unlink(wal); unlink(dwb);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM a") == -2);
+	CK(one(h, "SELECT count(*) FROM b") == -2);
+	CK(one(h, "SELECT count(*) FROM b2") == 50);
+	/* The rename moved b's indexes (its key's and b_z) with it, in the
+	 * same commit. */
+	CK(xstore_index_list(sx_storage_bt(), "b2", ix, 8) == 2);
+	CK(strcmp(ix[0].name, "b_z") == 0 || strcmp(ix[1].name, "b_z") == 0);
+	s0 = xstore_index_seek_count();
+	CK(one(h, "SELECT count(*) FROM b2 WHERE z = 'u'") == 50);
+	CK(xstore_index_seek_count() > s0);
+	CK(sx_exec(h, "CREATE TABLE b(k INTEGER PRIMARY KEY)", NULL) == SX_OK);
+	CK(one(h, "SELECT count(*) FROM b") == 0);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	t_store_rm(path); unlink(dwb);
 	if (g_fail) { fprintf(stderr, "FAIL: test_cat_reopen\n"); return 1; }
 	printf("  ok   a reopened store resolves tables without scanning the catalog tree\n");
 	return 0;

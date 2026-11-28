@@ -83,11 +83,26 @@ uint32_t kd_res_count(keydir_t *kd);
 
 /* ---- delta (the nursery) ---- */
 
-/* A commit adds RID -> frame to the active delta (replacing). */
-int  kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame);
+/* A commit adds RID -> frame to the active delta (replacing).  If
+ * replaced is not NULL it gets the frame the active delta held for the
+ * RID before (0 if none): that frame is in no delta any more. */
+int  kd_delta_put(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t frame,
+         uint32_t *replaced);
+
+/* Remove RID from the active delta (a frozen one is the flush's and is
+ * never changed).  1 with *frame the frame it mapped to, 0 if the
+ * active delta does not hold it. */
+int  kd_delta_del(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
 
 /* RID in the active delta, then the frozen one.  RCU read-side held. */
 int  kd_delta_get(keydir_t *kd, uint32_t tid, int64_t rid, uint32_t *frame);
+
+/* RID in the active delta only, and in the frozen one only.  RCU
+ * read-side held. */
+int  kd_delta_get_active(keydir_t *kd, uint32_t tid, int64_t rid,
+         uint32_t *frame);
+int  kd_delta_get_frozen(keydir_t *kd, uint32_t tid, int64_t rid,
+         uint32_t *frame);
 
 /* Rows in the active delta. */
 uint64_t kd_delta_rows(keydir_t *kd);
@@ -139,6 +154,13 @@ int  kd_has_frozen(keydir_t *kd);
 int  kd_delta_next(keydir_t *kd, int frozen, uint32_t *tid, int64_t *rid,
          uint32_t *frame);
 
+/*
+ * The largest rowid of table tid in a delta (frozen = 1: the frozen one,
+ * 0: the active one): 1 with *rid, 0 if the delta holds no row of the
+ * table.  RCU read-side held.
+ */
+int  kd_delta_max(keydir_t *kd, int frozen, uint32_t tid, int64_t *rid);
+
 /* Drop the frozen delta once its rows are in an installed run; its
  * memory is retired through RCU. */
 void kd_drop_frozen(keydir_t *kd);
@@ -148,6 +170,38 @@ void kd_drop_frozen(keydir_t *kd);
 /* Publish the run set, newest first (the array is copied).  The old set
  * is retired through RCU; the run_t objects stay the caller's. */
 int  kd_runs_set(keydir_t *kd, run_t *const *runs, uint32_t n);
+
+/* The published run set, newest first: *n runs at the returned array.
+ * RCU read-side held (the array and the runs stay valid inside it). */
+run_t *const *kd_runs_get(keydir_t *kd, uint32_t *n);
+
+/* ---- views ---- */
+
+/*
+ * The sources a row-log iterator walks: the active delta, the frozen one
+ * and the run set, as one capture.  The keydir's generation moves after
+ * a freeze, a frozen delta's drop or a new run set is stored, and before
+ * the old object is retired.  So a caller that, inside a later read-side,
+ * reads kd_view_gen() equal to v->gen knows no pointer of the capture has
+ * been retired before that read-side began: every one is live in it.
+ * Once it differs the capture must be taken again, never used (a retired
+ * delta may be freed at the next grace period).  RCU read-side held
+ * across kd_view_get and across every use.
+ */
+struct kd_delta;
+typedef struct kd_view {
+	uint64_t          gen;
+	struct kd_delta  *d[2];       /* 0: the active delta, 1: the frozen one */
+	run_t *const     *runs;       /* newest first */
+	uint32_t          nruns;
+} kd_view_t;
+
+uint64_t kd_view_gen(keydir_t *kd);
+void     kd_view_get(keydir_t *kd, kd_view_t *v);
+/* The smallest rowid >= from of table tid in delta k of the view: 1 with
+ * *rid and its frame number in *frame (frame may be NULL), 0 if none. */
+int      kd_view_next(const kd_view_t *v, int k, uint32_t tid, int64_t from,
+             int64_t *rid, uint32_t *frame);
 
 /* ---- lookup (5.5) ---- */
 

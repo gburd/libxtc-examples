@@ -140,9 +140,7 @@ main(void)
 	(void)sx_shutdown();
 	printf("  killed the checkpoint proc (found=%d): sx_storage_quiesce "
 	    "took %lld ms\n", g_ck_found, (long long)g_q_ms);
-	unlink(path);
-	snprintf(path + strlen(path), sizeof path - strlen(path), "-wal");
-	unlink(path);
+	t_store_rm(path);
 	CK(g_ck_found);
 	CK(g_q_ms >= 0 && g_q_ms < 100);
 	if (g_fail) { fprintf(stderr, "FAIL: test_bg_kill\n"); return 1; }

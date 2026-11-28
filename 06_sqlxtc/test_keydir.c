@@ -15,8 +15,10 @@
  *	             does not move the counter and a tombstone drop does;
  *	  delta      puts into the active delta, a freeze, puts into the
  *	             new delta, an ordered walk of each (RID order across
- *	             tables, the newest frame per RID), back-pressure (a
- *	             second freeze is refused) and the drop;
+ *	             tables, the newest frame per RID), the frame a put
+ *	             replaced, each table's largest rowid (kd_delta_max), a
+ *	             delete from the active delta,
+ *	             back-pressure (a second freeze is refused) and the drop;
  *	  lookup     a property test: random rounds of commits (resident +
  *	             delta), freezes and flushes into run files, evictions
  *	             and tombstones; kd_lookup always agrees with a
@@ -197,17 +199,26 @@ t_delta(void)
 		return;
 	n = 0;
 	xtc_rcu_read_lock();
-	CK(kd_delta_put(kd, 5, 100, 1) == XTC_OK);
-	CK(kd_delta_put(kd, 2, -7, 2) == XTC_OK);
-	CK(kd_delta_put(kd, 5, 50, 3) == XTC_OK);
-	CK(kd_delta_put(kd, 5, 100, 4) == XTC_OK);   /* replace */
-	CK(kd_delta_put(kd, UINT32_MAX, INT64_MAX, 5) == XTC_OK);
-	CK(kd_delta_put(kd, 0, INT64_MIN, 6) == XTC_OK);
+	CK(kd_delta_put(kd, 5, 100, 1, NULL) == XTC_OK);
+	CK(kd_delta_put(kd, 2, -7, 2, NULL) == XTC_OK);
+	CK(kd_delta_put(kd, 5, 50, 3, NULL) == XTC_OK);
+	f = 99;
+	CK(kd_delta_put(kd, 5, 100, 4, &f) == XTC_OK && f == 1);   /* replace */
+	CK(kd_delta_put(kd, UINT32_MAX, INT64_MAX, 5, &f) == XTC_OK && f == 0);
+	CK(kd_delta_put(kd, 0, INT64_MIN, 6, NULL) == XTC_OK);
 	CK(kd_delta_rows(kd) == 5);
+	CK(kd_delta_max(kd, 0, 5, &rid) && rid == 100);
+	CK(kd_delta_max(kd, 0, UINT32_MAX, &rid) && rid == INT64_MAX);
+	CK(kd_delta_max(kd, 0, 0, &rid) && rid == INT64_MIN);
+	CK(!kd_delta_max(kd, 0, 6, &rid) && !kd_delta_max(kd, 1, 5, &rid));
+	CK(kd_delta_put(kd, 6, 1, 9, NULL) == XTC_OK);
+	CK(kd_delta_del(kd, 6, 1, &f) && f == 9 && !kd_delta_get(kd, 6, 1, &f));
+	CK(!kd_delta_del(kd, 6, 1, &f));
 	CK(kd_freeze(kd, at_freeze, &n) == XTC_OK && n == 1);
 	CK(kd_freeze(kd, NULL, NULL) == XTC_E_AGAIN && kd_has_frozen(kd));
-	CK(kd_delta_put(kd, 5, 100, 7) == XTC_OK);
+	CK(kd_delta_put(kd, 5, 100, 7, &f) == XTC_OK && f == 0);  /* new delta */
 	CK(kd_delta_rows(kd) == 1);
+	CK(kd_delta_max(kd, 1, 2, &rid) && rid == -7);
 	CK(kd_delta_get(kd, 5, 100, &f) && f == 7);  /* active first */
 	CK(kd_delta_get(kd, 5, 50, &f) && f == 3);   /* then frozen */
 	CK(!kd_delta_get(kd, 5, 51, &f));
@@ -334,7 +345,7 @@ t_lookup(bm_t *bm)
 			r = (int)(rnd() % LR);
 			f = next_frame++;
 			CK(kd_res_put(kd, t + 1, r * 3 - 500, f) == XTC_OK);
-			CK(kd_delta_put(kd, t + 1, r * 3 - 500, f) == XTC_OK);
+			CK(kd_delta_put(kd, t + 1, r * 3 - 500, f, NULL) == XTC_OK);
 			ref[t][r].kind = 1;
 			ref[t][r].frame = f;
 			ref[t][r].dirty = 1;
@@ -653,7 +664,7 @@ bc_committer(void *arg)
 			(void)pthread_mutex_unlock(&g_reg_mu);
 		}
 		g_bwa[rid] = wa;
-		(void)kd_delta_put(g_bkd, 1, (int64_t)rid, rid + 1u);
+		(void)kd_delta_put(g_bkd, 1, (int64_t)rid, rid + 1u, NULL);
 		(void)pthread_mutex_lock(&g_reg_mu);
 		g_reg[id] = 0;
 		(void)pthread_mutex_unlock(&g_reg_mu);
@@ -858,7 +869,7 @@ sh_op(int op, int64_t rid, uint64_t *wa)
 		(void)pthread_mutex_unlock(&g_reg_mu);
 		break;
 	case SC_PUT:
-		CK(kd_delta_put(g_bkd, 1, rid, 7) == XTC_OK);
+		CK(kd_delta_put(g_bkd, 1, rid, 7, NULL) == XTC_OK);
 		break;
 	default:
 		(void)pthread_mutex_lock(&g_reg_mu);

@@ -15,10 +15,12 @@
  *	              reopen (the spilled payloads were re-materialized
  *	              and committed under the commit timestamp).
  *	  rollback -- no rows remain.
- *	  crash    -- a large transaction that never commits is undone by
- *	              recovery, writing a compensation record (CLR) per
- *	              spilled payload.  xstore_undo_clrs proves the undo
- *	              pass ran for real, and the rows are absent.
+ *	  crash    -- a large transaction that never commits leaves no row
+ *	              after recovery: its spill records are in the WAL, but
+ *	              the row log's replay installs only committed frames,
+ *	              and the staging area is in the page file the crash
+ *	              open discards.  A later commit of the same keys and a
+ *	              second crash recover only the committed rows.
  *
  *	Off-loop (synchronous bufmgr/WAL I/O); plain asserts.
  */
@@ -89,7 +91,6 @@ main(void)
 {
 	char path[256], wal[300], dwb[300];
 	sx_db *h;
-	unsigned long long clrs0;
 
 	memset(g_val, 'x', VLEN); g_val[VLEN] = '\0';
 	t_tmpl(path, sizeof path, "steal");
@@ -118,8 +119,7 @@ main(void)
 	CK(count_rows() == NROW);                 /* still just the committed set */
 	sx_storage_close();
 
-	/* ---- crash mid large transaction: recovery undoes it with CLRs ---- */
-	clrs0 = xstore_undo_clrs();
+	/* ---- crash mid large transaction: nothing of it survives ---- */
 	CK(sx_storage_open(path, 64) == SX_OK);
 	h = big_txn(NULL, 1, 20000);               /* leave the txn open */
 	CK(h != NULL);
@@ -127,14 +127,21 @@ main(void)
 	/* h now dangles (its storage is gone); intentionally not closed. */
 
 	CK(sx_storage_open(path, 64) == SX_OK);    /* reopen -> recovery */
-	CK(xstore_undo_clrs() > clrs0);            /* CLRs were written during undo */
 	CK(count_rows() == NROW);                  /* the crashed txn left no rows */
+	/* The same keys committed now, then a crash: both spills' records
+	 * are in the WAL, only the committed transaction comes back. */
+	h = big_txn("COMMIT", 1, 20000);
+	CK(h != NULL);
+	sx_close(h);
+	sx_storage_abandon();
+	CK(sx_storage_open(path, 64) == SX_OK);
+	CK(count_rows() == 2 * NROW);
 	sx_storage_close();
 
 	(void)sx_shutdown();
-	unlink(path); unlink(wal); unlink(dwb);
+	t_store_rm(path); unlink(dwb);
 
 	if (g_fail) { fprintf(stderr, "test_steal: FAILED\n"); return 1; }
-	printf("test_steal: large txn spills; commit/rollback correct; crash undone with CLRs\n");
+	printf("test_steal: large txn spills; commit/rollback correct; a crashed one leaves nothing\n");
 	return 0;
 }

@@ -29,6 +29,7 @@
  *	coalesce, ifnull.  Everything else falls back.
  */
 
+#include <stddef.h>      /* offsetof */
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -640,6 +641,7 @@ struct vx_stmt {
 	vx_src_t        nlsrc[VX_JOIN_MAX];
 	struct vx_arena_blk *nlar[VX_JOIN_MAX];
 	int             nl_level, nl_started;
+	uint32_t        join_rows;  /* combined rows tried (join_emit_row) */
 
 	/* N-way INNER join execution state (njoin path only). */
 	vx_njoinplan_t *njoin;            /* non-NULL => N-way INNER join */
@@ -7572,6 +7574,12 @@ join_emit_row(struct vx_stmt *st, vx_chunk_t *c)
 {
 	int j, nemit = st->join_emit > 0 ? st->join_emit : st->nout;
 	vx_cell_t *dst;
+	/* A join can try far more combined rows than it scans (the build
+	 * sides are in memory), so the scans' cancel check (xs_cur_step) is
+	 * not enough: a kill pending for the connection ends the join here
+	 * too, and the statement fails with the cancel (nat_set_run_error). */
+	if ((++st->join_rows & 1023u) == 0 && xtc_cancel_requested())
+		return -1;
 	if (st->filter != NULL &&
 	    eval_bool(st, st->filter, st->srcrow, &c->arena) != 1)
 		return 0;
@@ -8753,12 +8761,14 @@ collect_plan(vx_stmt_t *plan, vx_result_t **res)
 
 	ncol = vx_column_count(plan);
 	if (ncol > (int)(sizeof rowbuf / sizeof rowbuf[0])) return 0;
-	out = (struct vx_result *)calloc(1, sizeof *out);
+	out = (struct vx_result *)malloc(sizeof *out);
 	if (out == NULL) return -1;
+	/* Only the result's own columns: the whole 64 x 64 name table is
+	 * 4 KiB, copied and cleared for every point read (readers check
+	 * col < ncol), so only the fields before it are cleared. */
+	memset(out, 0, offsetof(struct vx_result, name));
 	out->ncol = ncol;
 	out->nworkers = 1;
-	/* Only the result's own columns: the whole 64 x 64 name table is
-	 * 4 KiB, copied for every point read (readers check col < ncol). */
 	memcpy(out->name, plan->outname, sizeof out->name[0] * (size_t)ncol);
 	memcpy(out->aff, plan->outaff, sizeof out->aff[0] * (size_t)ncol);
 	memcpy(out->noaff, plan->outnoaff, sizeof out->noaff[0] * (size_t)ncol);
@@ -8999,6 +9009,76 @@ encode_payload(const vx_cell_t *cells, int npay, uint8_t *out, int cap)
  * run unbounded work (and an unbounded native buffer) on one statement;
  * there is no other engine to take it. */
 #define XS_NATIVE_MAX_ROWS  100000
+
+/*
+ * The rowids one INSERT statement has taken so far, so a key that
+ * repeats within the statement is found in O(1) rather than by a pass
+ * over every earlier tuple (which made a 100,000-tuple INSERT quadratic,
+ * about 40 s).  Open addressing over a power-of-two table at most half
+ * full; a statement holds at most XS_NATIVE_MAX_ROWS keys, so the table
+ * is sized once from the tuple count and never grows.
+ */
+typedef struct vx_kset {
+	int64_t *key;
+	uint8_t *used;
+	uint64_t mask;
+} vx_kset_t;
+
+/* Size the set for n keys.  0, or -1 when it cannot be allocated. */
+static int
+vx_kset_init(vx_kset_t *s, int n)
+{
+	uint64_t cap = 16;
+	while (cap < 2u * (uint64_t)(n > 0 ? n : 1))
+		cap <<= 1;
+	s->mask = cap - 1;
+	s->key = malloc(cap * sizeof *s->key);
+	s->used = calloc(cap, 1);
+	if (s->key == NULL || s->used == NULL) {
+		free(s->key);
+		free(s->used);
+		s->key = NULL;
+		s->used = NULL;
+		return -1;
+	}
+	return 0;
+}
+
+static void
+vx_kset_free(vx_kset_t *s)
+{
+	free(s->key);
+	free(s->used);
+	s->key = NULL;
+	s->used = NULL;
+}
+
+/* Add rowid k: 1 if it was new, 0 if the statement already took it.
+ * NB: the caller adds at most the n keys vx_kset_init sized it for. */
+static int
+vx_kset_add(vx_kset_t *s, int64_t k)
+{
+	/* splitmix64's finalizer: every key bit reaches the low (mask) bits,
+	 * so rowids whose low bits are all zero do not cluster. */
+	uint64_t h = (uint64_t)k;
+	uint64_t i;
+
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ull;
+	h ^= h >> 27;
+	h *= 0x94d049bb133111ebull;
+	h ^= h >> 31;
+	i = h & s->mask;
+
+	while (s->used[i]) {
+		if (s->key[i] == k)
+			return 0;
+		i = (i + 1) & s->mask;
+	}
+	s->used[i] = 1;
+	s->key[i] = k;
+	return 1;
+}
 
 /* Does `e` name the primary-key column (unqualified or table-qualified)? */
 /* Evaluate a literal expression to an integer, or fail. */
@@ -9266,10 +9346,13 @@ vx_insert_row(struct xsql *db, uint32_t tableid, int64_t rowid,
     const char *pk, char **errmsg)
 {
 	int rc;
+	/* Every rc but 0 returns -1 below, with its message. */
 	if (replace)
-		rc = xstore_write_txn(db, tableid, rowid, rec, reclen, 0);
+		rc = xstore_write_txn(db, /* RDERR_OK: -1 below */
+		    tableid, rowid, rec, reclen, 0);
 	else
-		rc = xstore_insert_txn(db, tableid, rowid, rec, reclen);
+		rc = xstore_insert_txn(db, /* RDERR_OK: -1 below */
+		    tableid, rowid, rec, reclen);
 	if (rc == 0) return 0;
 	if (rc == 1)
 		vx_write_uniq_err(db, errmsg, table, pk);
@@ -9372,6 +9455,7 @@ vx_run_write_ast(struct xsql *db, sql_arena_t *arena, const sql_stmt_t *root,
 	struct wschema ws;
 	struct vx_arena_blk *cell_arena = NULL, *rowarena = NULL;
 	struct vx_stmt *sst = NULL;     /* UPDATE: SET-expression plan */
+	vx_kset_t kset = { NULL, NULL, 0 };   /* INSERT: the rowids taken */
 	int rc = 0, r, applied = 0, have_maxr = 0;
 	int64_t maxr = INT64_MIN;    /* see vx_auto_rowid */
 
@@ -9758,6 +9842,10 @@ vx_run_write_ast(struct xsql *db, sql_arena_t *arena, const sql_stmt_t *root,
 			vx_too_many_err(errmsg, "INSERT", tabbuf);
 			rc = -1; goto done;
 		}
+		if (vx_kset_init(&kset, srow) != 0) {
+			vx_result_free(sres);
+			rc = -1; goto done;
+		}
 
 		for (sr = 0; sr < srow; sr++) {
 			vx_cell_t cells[64];
@@ -9795,16 +9883,18 @@ vx_run_write_ast(struct xsql *db, sql_arena_t *arena, const sql_stmt_t *root,
 			} else { free(buf2); vx_result_free(sres); rc = 0; goto done; }
 
 			if (cells[0].type == VX_INT && !ins->replace) {
-				uint8_t probe[XS_REC_MAX]; int pl, bi;
+				uint8_t probe[XS_REC_MAX]; int pl;
 				pl = read_one_row((struct xsql *)db, bt, tabbuf, rowid, probe, (int)sizeof probe);
 				if (pl < 0) { free(buf2); vx_result_free(sres); rc = -1; goto done; }
-				for (bi = 0; pl == 0 && bi < nb2; bi++)
-					if (buf2[bi].rowid == rowid) pl = 1;
+				if (pl == 0 && !vx_kset_add(&kset, rowid))
+					pl = 1;                 /* repeats within the statement */
 				if (pl > 0) {              /* duplicate key: nothing written yet */
 					free(buf2); vx_result_free(sres);
 					vx_unique_err(errmsg, tabbuf, ws.name[0]);
 					rc = -1; goto done;
 				}
+			} else {
+				(void)vx_kset_add(&kset, rowid);
 			}
 
 			if (nb2 == cap2) {
@@ -9854,7 +9944,10 @@ vx_run_write_ast(struct xsql *db, sql_arena_t *arena, const sql_stmt_t *root,
 			rc = -1; goto done;
 		}
 		buf = (void *)calloc((size_t)ins->n_rows, sizeof *buf);
-		if (buf == NULL) { rc = -1; goto done; }
+		if (buf == NULL || vx_kset_init(&kset, ins->n_rows) != 0) {
+			free(buf);
+			rc = -1; goto done;
+		}
 
 		for (r = 0; r < ins->n_rows; r++) {
 			sql_exprlist_t *row = ins->rows[r];
@@ -9900,20 +9993,22 @@ vx_run_write_ast(struct xsql *db, sql_arena_t *arena, const sql_stmt_t *root,
 			 * write, which is what stops a concurrent INSERT of the same
 			 * key from winning too. */
 			if (cells[0].type == VX_INT && !ins->replace) {
-				uint8_t probe[XS_REC_MAX]; int pl, bi;
+				uint8_t probe[XS_REC_MAX]; int pl;
 				if (xstore_in_txn(db))
 					pl = xstore_row_exists_txn(db, tableid, rowid);
 				else
 					pl = read_one_row((struct xsql *)db, bt, tabbuf, rowid,
 					    probe, (int)sizeof probe);
 				if (pl < 0) { free(buf); rc = -1; goto done; }
-				for (bi = 0; pl == 0 && bi < nb; bi++)
-					if (buf[bi].rowid == rowid) pl = 1;
+				if (pl == 0 && !vx_kset_add(&kset, rowid))
+					pl = 1;                 /* repeats within the statement */
 				if (pl > 0) {
 					free(buf);
 					vx_unique_err(errmsg, tabbuf, ws.name[0]);
 					rc = -1; goto done;
 				}
+			} else {
+				(void)vx_kset_add(&kset, rowid);
 			}
 
 			reclen = encode_payload(&cells[1], ws.n - 1, buf[nb].rec,
@@ -9952,6 +10047,7 @@ done:
 	/* The statement's implicit transaction (vx_stmt_commit): its rows
 	 * commit now, all or none. */
 	rc = vx_stmt_commit(db, rc, tabbuf, ws.name[0], errmsg);
+	vx_kset_free(&kset);
 	arena_free(cell_arena);
 	arena_free(rowarena);
 	if (sst != NULL) {

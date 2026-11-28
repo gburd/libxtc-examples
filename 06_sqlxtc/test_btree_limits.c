@@ -22,6 +22,7 @@
  *	4 KiB pages a 700-byte row stays inline (the bound is 1010 B).
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +54,7 @@ mk(char *p, uint32_t ps, uint32_t nf)
 	bm_t *bm = NULL;
 	int fd;
 
-	t_tmpl(p, 64, "btlim");
+	t_tmpl(p, PATH_MAX, "btlim");   /* callers pass char[PATH_MAX] */
 	fd = mkstemp(p);
 	if (fd < 0) { perror("mkstemp"); exit(2); }
 	(void)close(fd);
@@ -86,7 +87,7 @@ done(bt_t *bt, bm_t *bm, const char *p)
 static void
 t_olc_large_value(uint32_t ps)
 {
-	char p[64];
+	char p[PATH_MAX];
 	bm_t *bm = mk(p, ps, 256);
 	bt_t *bt;
 	static unsigned char v[4096], out[4096];
@@ -107,7 +108,7 @@ t_olc_large_value(uint32_t ps)
 static void
 t_two_max_entries(uint32_t ps)
 {
-	char p[64];
+	char p[PATH_MAX];
 	bm_t *bm = mk(p, ps, 256);
 	bt_t *bt;
 	static unsigned char v[16384], out[16384];
@@ -136,7 +137,7 @@ t_two_max_entries(uint32_t ps)
 static void
 t_mixed_split(uint32_t ps)
 {
-	char p[64], k[16];
+	char p[PATH_MAX], k[16];
 	bm_t *bm = mk(p, ps, 256);
 	bt_t *bt;
 	static unsigned char v[16384], out[16384];
@@ -172,7 +173,7 @@ t_mixed_split(uint32_t ps)
 static void
 t_refuse_oversize(void)
 {
-	char p[64];
+	char p[PATH_MAX];
 	bm_t *bm = mk(p, 4096, 256);
 	bt_t *bt;
 	static unsigned char lk[3][1600], v[65535];
@@ -222,7 +223,7 @@ t_refuse_oversize(void)
 static void
 t_big_pages(uint32_t ps)
 {
-	char p[64], k[32];
+	char p[PATH_MAX], k[32];
 	bm_t *bm = mk(p, ps, 4096);
 	bt_t *bt;
 	bt_stats_t st;
@@ -270,7 +271,7 @@ rnd(uint64_t *s)
 static void
 t_property(uint32_t ps, uint64_t seed)
 {
-	char p[64], k[16];
+	char p[PATH_MAX], k[16];
 	bm_t *bm = mk(p, ps, 8192);
 	bt_t *bt;
 	static unsigned char v[65535], out[65535];
@@ -332,7 +333,7 @@ t_property(uint32_t ps, uint64_t seed)
 static void
 t_overflow(uint32_t ps)
 {
-	char p[64], k[16];
+	char p[PATH_MAX], k[16];
 	bm_t *bm = mk(p, ps, 512);
 	bt_t *bt;
 	static unsigned char v[65535], out[65535];
@@ -421,7 +422,7 @@ t_overflow(uint32_t ps)
 static void
 t_seek_lt(uint32_t ps)
 {
-	char p[64], k[16], q[16], got[64];
+	char p[PATH_MAX], k[16], q[16], got[64];
 	bm_t *bm = mk(p, ps, 2048);
 	bt_t *bt;
 	static unsigned char live[20000];
@@ -479,7 +480,7 @@ t_seek_lt(uint32_t ps)
 static void
 t_inline_bound(void)
 {
-	char p[64], k[24];
+	char p[PATH_MAX], k[24];
 	bm_t *bm = mk(p, 4096, 1024);
 	bt_t *bt;
 	bt_stats_t st;

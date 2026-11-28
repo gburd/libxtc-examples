@@ -12,7 +12,10 @@
  *	(xstore_max_rowid_txn) used to scan the whole write buffer per
  *	INSERT: O(n^2), a W=10 load ran for over 45 minutes.  Asserts the
  *	buffer entries scanned stay O(rows) (deterministic) and that 4x the
- *	rows takes well under 16x the time.  No daemon; off a loop.
+ *	rows takes well under 16x the time.  The same holds for one
+ *	autocommit INSERT VALUES or INSERT ... SELECT of many rows, whose
+ *	per-row duplicate-key check used to scan the statement's earlier
+ *	rows.  No daemon; off a loop.
  */
 
 #include <stdint.h>
@@ -69,6 +72,40 @@ bulk(sx_db *db, const char *table, int n, uint64_t *scanned)
 	return t0;
 }
 
+/* INSERT VALUES of n rows into `<table>a`, then INSERT ... SELECT of
+ * them into `<table>b`, both autocommit; returns the ns taken. */
+static int64_t
+ins_stmt(sx_db *db, const char *table, int n)
+{
+	char sql[160], *vals;
+	size_t off;
+	int64_t t0;
+	int i;
+	snprintf(sql, sizeof sql, "CREATE TABLE %sa(k INTEGER PRIMARY KEY, "
+	    "v INTEGER)", table);
+	CK(sx_exec(db, sql, NULL) == SX_OK);
+	snprintf(sql, sizeof sql, "CREATE TABLE %sb(k INTEGER PRIMARY KEY, "
+	    "v INTEGER)", table);
+	CK(sx_exec(db, sql, NULL) == SX_OK);
+	vals = malloc(64 + 24 * (size_t)n);
+	if (vals == NULL) {
+		CK(vals != NULL);
+		return 0;
+	}
+	off = (size_t)sprintf(vals, "INSERT INTO %sa VALUES", table);
+	for (i = 0; i < n; i++)
+		off += (size_t)sprintf(vals + off, "%s(%d,%d)", i ? "," : "",
+		    i + 1, i);
+	t0 = xtc_clock_mono();
+	CK(sx_exec(db, vals, NULL) == SX_OK);
+	snprintf(sql, sizeof sql, "INSERT INTO %sb SELECT k, v FROM %sa",
+	    table, table);
+	CK(sx_exec(db, sql, NULL) == SX_OK);
+	t0 = xtc_clock_mono() - t0;
+	free(vals);
+	return t0;
+}
+
 int
 main(void)
 {
@@ -104,6 +141,15 @@ main(void)
 	CK(sc_big <= (uint64_t)N_BIG);
 	/* 4x the rows: linear is ~4x, quadratic 16x (the scan count above
 	 * is the deterministic check; this one catches other per-row O(n)). */
+	CK(t_big < 10 * t_small);
+
+	/* One autocommit INSERT ... SELECT and one INSERT VALUES of n rows
+	 * check each key once against the statement's own keys: linear, not
+	 * a pass over every earlier row (40,000 rows took 6 s that way). */
+	t_small = ins_stmt(db, "v1", N_SMALL / 4);
+	t_big = ins_stmt(db, "v2", N_SMALL);
+	printf("  INSERT VALUES + SELECT of %d rows: %.1f ms, of %d: %.1f ms\n",
+	    N_SMALL / 4, (double)t_small / 1e6, N_SMALL, (double)t_big / 1e6);
 	CK(t_big < 10 * t_small);
 
 	/* The rows are all there with distinct rowids. */

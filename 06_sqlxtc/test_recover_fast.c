@@ -70,6 +70,9 @@ main(void)
 	CK(sx_storage_open(path, FRAMES) == SX_OK);
 	CK(sx_open(":memory:", &h) == SX_OK);
 	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER, pad TEXT)", NULL) == SX_OK);
+	/* The rows live in the row log; the index on pad keeps the page
+	 * file big enough that the small pool evicts. */
+	CK(sx_exec(h, "CREATE INDEX t_pad ON t(pad, k)", NULL) == SX_OK);
 	for (i = 0; i < NROW; i++) {
 		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d,%d,'%s')", i, i, pad);
 		CK(sx_exec(h, sql, NULL) == SX_OK);
@@ -105,6 +108,7 @@ main(void)
 	CK(count_ok() == NROW);
 	(void)sx_storage_close();
 	(void)sx_shutdown();
+	t_store_rm(path);
 	for (i = 0; i < 4; i++) {
 		snprintf(side, sizeof side, "%s%s", path, sfx[i]);
 		unlink(side);

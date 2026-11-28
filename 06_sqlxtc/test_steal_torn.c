@@ -48,6 +48,7 @@
 
 #include "bufmgr.h"
 #include "btree.h"
+#include "rowlog.h"
 #include "xstore.h"
 #include "wal.h"
 #include "xlog.h"
@@ -62,16 +63,15 @@
 #define REC_HDR  12u                      /* u64 lsn + u32 len */
 #define REC_CRC  8u                       /* u64 checksum trailer */
 
-/* Replicates xstore.c's enc_vkey: (tableid:4 BE)(rowid^signbit:8 BE)(~ts:8 BE). */
-static void
-vkey(uint32_t tableid, int64_t rowid, uint64_t ts, uint8_t out[20])
+/* The current version of (tid, rid) after recovery, from the tree's
+ * row log (both recoveries load it from the replayed tree): 1 with *v
+ * and up to cap bytes in buf, 0 if the row has none, < 0 on an error. */
+static int
+cur(bt_t *bt, uint32_t tid, int64_t rid, rl_ver_t *v, void *buf, uint32_t cap)
 {
-	uint64_t r = (uint64_t)rowid ^ 0x8000000000000000ull;
-	uint64_t t = ~ts;
-	int i;
-	for (i = 3; i >= 0; i--) { out[i] = (uint8_t)(tableid & 0xFF); tableid >>= 8; }
-	for (i = 7; i >= 0; i--) { out[4 + i] = (uint8_t)(r & 0xFF); r >>= 8; }
-	for (i = 7; i >= 0; i--) { out[12 + i] = (uint8_t)(t & 0xFF); t >>= 8; }
+	rowlog_t *rl = bt_user(bt);
+
+	return rl == NULL ? -1 : rl_get(rl, tid, rid, v, buf, cap);
 }
 
 /* Append one XL_UPDATE for (tableid,rowid,ts,val) to p; returns new cursor. */
@@ -222,8 +222,8 @@ recover_and_check(const char *logp, const char *tag, int expect_good)
 		bm_opts_t bo = BM_OPTS_DEFAULT;
 		bm_t *bm = NULL;
 		bt_t *bt = NULL;
-		uint8_t k[20], buf[64];
-		uint16_t vl;
+		uint8_t buf[64];
+		rl_ver_t v;
 		int i;
 
 		t_tmpl(btp, sizeof btp, "steal-torn-bt");
@@ -247,24 +247,22 @@ recover_and_check(const char *logp, const char *tag, int expect_good)
 		for (i = 0; i < expect_good; i++) {
 			char want[16];
 			snprintf(want, sizeof want, "row-%d", i);
-			vkey(1, i, (uint64_t)(100 + i), k);
-			CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_OK);
-			CK(vl == (uint16_t)(strlen(want) + 2));   /* flags byte + str + NUL */
-			CK(buf[0] == 0 && memcmp(buf + 1, want, strlen(want) + 1) == 0);
+			CK(cur(bt, 1, i, &v, buf, sizeof buf) == 1);
+			CK(v.ts == (uint64_t)(100 + i) && !(v.flags & RL_F_DELETED));
+			CK(v.len == (uint32_t)(strlen(want) + 1));   /* str + NUL */
+			CK(memcmp(buf, want, strlen(want) + 1) == 0);
 		}
 
 		/* (c) the torn tail's would-be row (rowid 999, ts 500) never
 		 * leaked in -- a torn record was excluded before decode. */
-		vkey(1, 999, 500, k);
-		CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_E_NOTFOUND);
+		CK(cur(bt, 1, 999, &v, NULL, 0) == 0);
 
 		/* If the last good record was the corrupted one, its row must
 		 * also be gone (it became the torn tail). */
 		if (expect_good < N_GOOD) {
 			char want[16];
 			snprintf(want, sizeof want, "row-%d", N_GOOD - 1);
-			vkey(1, N_GOOD - 1, (uint64_t)(100 + N_GOOD - 1), k);
-			CK(bt_lookup(bt, k, 20, buf, sizeof buf, &vl) == XTC_E_NOTFOUND);
+			CK(cur(bt, 1, N_GOOD - 1, &v, NULL, 0) == 0);
 		}
 
 		bt_close(bt);

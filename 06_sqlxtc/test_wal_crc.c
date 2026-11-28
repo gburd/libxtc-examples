@@ -21,11 +21,9 @@
  *	     scans completely in order.
  *	  4. a corrupt body byte or trailer in a CRC32C frame ends the scan
  *	     there, as it does for an FNV frame.
- *	  5. the online checkpoint's copy of a mixed log (it re-verifies
- *	     every frame it copies) scans completely.
  *
  *	With the FNV-only reader (before this change) 1 and 2 fail; with a
- *	CRC32C-only reader 3 and 5 fail.
+ *	CRC32C-only reader 3 fails.
  *
  *	Built twice: test_wal_crc (hardware CRC32C where the host has it)
  *	and test_wal_crc_sw (-DWAL_C32C_HW=0: the table path only).
@@ -124,7 +122,6 @@ main(void)
 	char path[256];
 	wal_opts_t wo;
 	wal_t *w = NULL;
-	wal_ock_t *ok = NULL;
 	wal_tail_t t;
 	struct seen s;
 	uint8_t *buf, tmp[200], trl[8];
@@ -214,20 +211,7 @@ main(void)
 	printf("  mixed log: %u frames (%u FNV-1a, %u CRC32C), %u bad\n", s.n,
 	    NOLD, NNEW, s.bad);
 
-	/* 5. the online checkpoint re-verifies (and re-frames) every frame
-	 *    it copies: copy the whole mixed log (the copy start rewound to
-	 *    0 -- this file includes wal.c) with an empty dump */
-	CK(wal_ockpt_begin(w, path, &ok) == XTC_OK);
-	if (ok != NULL) {
-		ok->src_off = 0;
-		CK(wal_ockpt_finish(ok, NULL) == XTC_OK);
-	}
 	wal_close(w);
-	memset(&s, 0, sizeof s);
-	CK(wal_scan_ex(path, check_cb, &s, &t) == XTC_OK);
-	CK(s.n == NOLD + NNEW && s.bad == 0 && t.valid);
-	printf("  online checkpoint copy of the mixed log: %u frames, %u bad\n",
-	    s.n, s.bad);
 
 	/* 4. corruption ends the scan, CRC32C frames as FNV ones */
 	close(fd);

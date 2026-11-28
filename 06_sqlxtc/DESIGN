@@ -265,27 +265,141 @@ monotonically increasing LSNs.  xlog.c is the log-record codec.
 Recovery runs the ARIES analysis / redo / undo passes: redo is
 physiological and page-LSN-gated (replaying an already-applied change is
 a no-op), and undo of a loser transaction writes compensation log
-records so undo is itself idempotent under a second crash.  A clean
-shutdown is detected and trusted, so a clean restart skips replay (the
-clean marker is written only if every shutdown flush and sync
-succeeded).  The log is bounded by checkpointing, which compacts it in
-place (a checkpoint record plus a dump of the live tree atomically
-replace the old log); the server checkpoints from a background proc
-whenever the log passes max(--checkpoint-mb, 2 x its post-checkpoint
-size).  That checkpoint is online (xstore_checkpoint_wal_online):
-commits wait only while it takes its start point and while it swaps the
-files.  It dumps the tree as of the start point, and copies into the new
-log every frame the old one made durable past it, the last of them with
-commits held, so every commit acknowledged during the checkpoint is in
-the log that replaces it.  After a crash the server rebuilds the tree
-from the compacted log onto a fresh page file; the in-place path
-(double-write buffer + page-LSN-gated redo, xstore_recover_inplace) is
-exercised by tests only.
+records so undo is itself idempotent under a second crash.
+
+The log is a directory of segment files (<store>-wal/wal-<n>.log, 64 MiB
+each, sx_storage_set_segment) that also holds the row log's MANIFEST and
+its run files (rl-<n>.run).  The checkpoint proc flushes the row log's
+nursery, the rows committed since the last flush, into a run whenever
+the WAL written since the last flush passes --checkpoint-mb or the
+nursery passes 65536 rows (xstore_rowlog_flush).  The flush boundary is
+the lowest WAL address any commit in flight recorded when it entered the
+in-flight registry, or the WAL end, both read under the registry's lock
+before the nursery is frozen; the run is fsynced, a new MANIFEST naming
+it and the boundary is written, fsynced and renamed into place, and only
+then may the segments below the boundary (and below the first spill
+record of any STEAL transaction still open) be deleted at the next
+segment roll.  A failure after the rename fail-stops the log.  Commits
+keep running through a flush.  A flush that fails earlier keeps the
+nursery and is retried; once the nursery reaches twice its bound with
+the flush still failing (a full disk), the log fail-stops too, so the
+nursery's memory stays bounded and the store turns read-only until
+restart rather than retrying a flush on every statement.  A page
+write-back of the page file that fails (a full disk, EIO) fail-stops the
+log the same way (bm_set_write_fail_hook): a dirty page that cannot be
+written can never be evicted, so the buffer manager writes back no dirty
+page after the first failure, and an allocation that finds no clean
+frame fails instead of waiting for one.
+
+Every open is the row log's recovery: the manifest's runs are opened and
+the WAL is replayed from the flush boundary, each committed frame's rows
+installed into the nursery (xstore_rowlog_open), so recovery reads
+O(nursery) of log.  A clean shutdown marks the page file trusted (the
+marker is written only if every shutdown flush and sync succeeded); a
+trusted open keeps the page file and its indexes.  The clean shutdown
+also keeps the next replay short: when the nursery holds a sixteenth of
+its bound, or the replay would walk 4 MiB of log or more, it flushes
+the nursery (after starting a new segment, in the second case), so the
+next open replays a checkpoint frame and no row.  Below both it leaves
+the nursery in the log, where the replay stays under those bounds; a
+flush at every shutdown would add a run per restart, and until runs
+are merged (phase d) every lookup probes each run.  The open never
+depends on the flush: it replays from the boundary whatever the close
+did, so a shutdown whose flush failed is still clean.  The open also
+releases the segments below the boundary (no snapshot survives a
+restart), and the next roll deletes them.  After a crash the
+page file is discarded and starts empty, and the indexes are rebuilt
+from the row log;
+the in-place path (double-write buffer + page-LSN-gated redo,
+xstore_recover_inplace) is exercised by tests only.  It is part of the
+LEGACY one-file-WAL recovery (xstore_recover, xstore_recover_inplace,
+xstore_checkpoint_wal, xstore_fuzzy_checkpoint: a bare tree rebuilt
+from a one-file log, whose row log is then loaded from the tree), kept
+for the tests and two libxtc sim tiers until phase (f) replaces it with
+in-place recovery over the segmented WAL.  The engine cannot reach it:
+it lives in its own object, xstore_legacy.o, which the server and the
+engine object set do not link (only its tests do), so any reference
+to it fails the server's link, and test/test_legacy_reach.sh checks
+with nm that no engine object names one of its symbols.  All four entry
+points refuse an engine store before they touch it.  Every check that
+can refuse a store runs before the page file is written, so a refused
+store is refused again by the next open, with nothing changed.  A
+non-empty page file beside a log directory with no MANIFEST or no
+segment is refused (its rows were in the row log); only an absent or
+empty page file starts a new store.  A store from before the row log
+(sqlxtc as shipped in libxtc v2026.11.23, 2.1.x, and earlier, whose
+<store>-wal is one file) is refused too: the open fails with an error
+naming that format, changes nothing, and does not convert it.  A page
+file of that format put beside a row-log directory is refused as one
+(its superblock's word 4 is set), not taken for a log missing its
+segments.  A frame of the newest segment that does not check with
+whole frames of the log behind it is refused too: the start separates a
+torn write from damage at rest by asking whether some 512-byte
+file-aligned sector of the failing frame's extent is all zero, which
+means the write never reached it (so nothing past it was acknowledged,
+and the log ends there), where an extent written whole and then
+changed is damage and refuses the store rather than drop the commits
+behind it.  A cut that discards WHOLE frames is logged at WARN with
+their count and byte span, so a truncated history does not look like a
+clean start; a plain crash or clean close leaves only zeros past the
+stop, and that case is silent.
+
+The limit of that rule, with the frequency measured: a frame whose row
+legitimately holds an all-zero sector reads as torn however it was
+damaged, so a single flipped bit there ends the log at that frame.  It
+covers 0 of 115,268 frames of text and short-row logs, and 81 to 99.5%
+of frames on rows holding a zero-padded fixed-width binary value or an
+all-zero BLOB over about a kilobyte, where one flipped bit after a
+crash drops every commit after that frame (49, 99 or 149 of 200 acked
+rows served, for a flip a quarter, half or three quarters in).  That
+is what the one-file log of v2026.11.23 and earlier does for EVERY
+payload; after a clean close this format refuses the store instead
+(the close records the log's tail), and the open logs the frames it
+discarded at WARN.  Closing it needs per-sector evidence in the frame
+(a frame-header checksum cannot: the torn image and the flipped-bit
+image have byte-identical valid headers), so phase (c)/(d) gives the
+writer a guaranteed non-zero marker byte per 512-byte sector, which
+makes an all-zero sector mean "unwritten" by construction.
+
+What an operator does after a refusal.  The refusal names its cause
+and leaves every file as it was, so each step below can be tried and
+undone.  A <store>-wal directory that is missing, or has no MANIFEST:
+put it back (from wherever it went, or a backup) and the store opens
+with every row.  To accept the loss instead, remove the page file: an
+absent page file starts a new, empty store, since the rows were in the
+directory.  A clean-closed store whose log ends short of the tail its
+close recorded: restore the missing segments, or, to accept losing the
+commits in them, truncate the page file to 0 bytes; the open then
+rebuilds it from the row log that is left and runs with what that log
+holds.  A missing segment that holds the flush boundary (after a
+crash, or with the MANIFEST kept and the segments gone): only
+restoring the segment opens the store.  The runs alone cannot be
+opened by this build, so the choice is to restore it or to move the
+store aside and start a new one.  A run file the MANIFEST names that
+does not open, or a run page that fails its checksum, is named in the
+refusal or the error (DIR/rl-N.run): the run holds the only copy of
+its rows, no restart repairs it, and the step is to restore that file
+from a backup, or there is no salvage (as for a lost boundary
+segment).  A frame refused as damage at rest in the newest segment:
+restore that segment from a backup; there is no supported step for
+accepting the loss of the commits from the damaged frame on, so the
+alternative is to move the store aside and start a new one.
 
 A failed or short log write or fdatasync fail-stops the log: every
 commit in that batch gets XTC_E_IO (the client sees an I/O error), and
 every later write is refused until restart.  A commit is acked only
 when its record is durable.
+
+A tree write that follows a durable commit (the MVCC interim's copy of
+the superseded version into the tree, 6.4) cannot undo the commit, so
+its failure is not the commit's: the commit is reported as committed,
+its new version is installed in the row log all the same, the indexes
+are marked untrusted, and the log fail-stops.  Every later write is
+refused with "a committed change could not be written to the page
+file ... read-only until restart", and a read that falls back to the
+tree for a superseded version fails with the same error instead of
+answering without that version.  The next open replays the commit
+from the WAL and rebuilds the indexes.
 
 6.4 Catalog, MVCC, isolation (xstore.c)
 
@@ -295,6 +409,41 @@ table id 0), so distinct table names never collide and the mapping
 survives a crash through the WAL.  Each table's rows are versioned;
 storage column 0 is the integer rowid (a table with no explicit primary
 key gets a hidden synthetic rowid column).
+
+Each row's current version is held in the row log (rowlog.c, over the
+keydir: keydir.c, with runs on disk, run.c, and their Elias-Fano index,
+ef.c), and every current-version read goes there: point reads, scans,
+the write-write and SSI checks, pre-images and the catalog.  The row
+log keeps in memory only its nursery (the rows committed since its last
+flush, replayed from the WAL at open, 6.3); flushed rows are in its
+runs, read through the buffer pool.  A scan is one merge over the
+deltas and the runs (rl_iter_next): a cursor per source, positioned
+once and advanced in rowid order, each run read a page at a time; only
+a row a delta holds takes its stripe lock.  No stripe lock is held
+across a run-page read, which may wait for the disk: a point read takes
+a run's copy with no lock, and an install or GC's forget reads it with
+the stripe released, then takes the stripe again and revalidates
+(rowlog.h, "Locking").
+
+The tree holds only superseded versions, each under a key (table,
+rowid, commit stamp): the MVCC interim of phase (b).  A commit that
+replaces a row's current version first moves that version into the
+tree, then installs the new one in the row log (xs_apply_version); a
+read at a snapshot older than the current version reads the tree.  The
+version GC keeps, per row, what a live snapshot can still read: every
+tree version newer than the horizon and the first one at or below it
+while the current version is newer than the horizon, else nothing but
+the copy a racing commit made of the current version (a tombstone's
+copy too: a snapshot between that commit and the one it races reads
+it); then it forgets current tombstones below the horizon in the row
+log.  No
+snapshot survives a crash, so a crash open's page file starts empty.
+None survives a clean close either: the close's GC leaves no tree
+version, so an AS OF read at a time from before any restart reads the
+current rows (a deleted one as absent), with no error.
+Phase (c) replaces the tree versions with before-images in the WAL.  A
+bare tree (one a test drives directly, and the legacy recovery's, 6.3)
+keeps every version in the tree, as before the redesign.
 
 The engine provides:
 
@@ -365,13 +514,19 @@ which the agent harness cannot drive safely):
     multi-row INSERTs racing on a key (UNIQUE, never a serialization
     failure).
   - test_wal / test_wal_recover / test_torn_smo / test_wal_compact --
-    group commit, crash recovery, torn-structure recovery, log
-    compaction.
+    group commit, crash recovery, torn-structure recovery, and the
+    one-file log's compaction (kept for the in-place recovery tests).
+  - test_wal_seg / test_manifest / test_ckpt_bound / test_flush_online --
+    the segmented log and its retention, the manifest's install, the
+    WAL held to a bound by nursery flushes, and flushes under commits.
   - test_recover_undo / test_redo_page / test_inplace_redo --
     the ARIES undo pass with CLRs, page-LSN-gated redo, and end-to-end
     in-place physiological recovery.
   - test_clean_restart / test_steal -- the clean-restart fast path and
     a large transaction that spills to disk and is undone on crash.
+  - test_close_kill -- a SIGKILL at each step of the clean close's
+    nursery flush (every acknowledged row recovers), and the log tail
+    the close records being the end after that flush.
   - test_bufmgr / test_bufmgr_mt / test_scan_resist / test_persist /
     test_cursor_resume -- the buffer manager single- and
     multi-threaded, scan resistance, superblock persistence, and the
@@ -439,6 +594,12 @@ Outside the in-process suite:
     bufmgr.c/.h     the cooling buffer pool (async page I/O, double-write)
     wal.c/.h        the write-ahead log and group-commit writer
     xlog.c/.h       the ARIES log-record codec
+    rowlog.c/.h     the row log: every row's current version
+    keydir.c/.h     the row log's key directory (active and frozen deltas,
+                    runs)
+    run.c/.h        a sorted run of rows on disk
+    ef.c/.h         Elias-Fano chunks, a run's static key index
+    manifest.c/.h   the row log's manifest of runs and flush boundary
     mvcc.c/.h       the sharded MVCC / 2PC scale-out experiment (standalone)
 
   Generated / vendored

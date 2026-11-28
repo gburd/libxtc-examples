@@ -23,7 +23,9 @@
 #define XTC_DST_BUG_WALKILL    17  /* wal.c: commit not masked against kills */
 #define XTC_DST_BUG_IDXSKIP    18  /* xstore.c: an index rebuild skips one index */
 #define XTC_DST_BUG_EVICTNOWB  19  /* bufmgr.c: evict a dirty page unwritten */
-#define XTC_DST_BUG_OCKDROP    20  /* wal.c: a checkpoint copy round drops its last frame */
+/* 20 (OCKDROP) is RETIRED: it planted into the one-file log's online
+ * checkpoint, replaced by the row log's nursery flush and deleted.  88-90
+ * guard the flush.  Never reuse the id. */
 #define XTC_DST_BUG_PRUNEHZN   21  /* xstore.c: prune-on-write deletes the version at the horizon */
 #define XTC_DST_BUG_SHIFTLO    22  /* btree.c: a resumed cursor skips the lo-fence re-check */
 #define XTC_DST_BUG_GCBATCH    23  /* xstore.c: version GC forgets its row at a batch boundary */
@@ -44,5 +46,38 @@
 #define XTC_DST_BUG_REAPREAD   86
 /* xstore.c: a multi-row autocommit statement commits each row on its own */
 #define XTC_DST_BUG_STMTATOMIC 87
+/* xstore.c: the flush boundary ignores the commits in flight (P8) */
+#define XTC_DST_BUG_FLUSHBND   88
+/* xstore.c: the flush releases WAL before its manifest is durable */
+#define XTC_DST_BUG_MFSWITCH   89
+/* xstore.c: the nursery replay starts at the segment after the boundary's */
+#define XTC_DST_BUG_REPLAY     90
+/* xstore.c: ALTER TABLE RENAME commits the table's catalog row before its
+ * indexes' rows, in two commits */
+#define XTC_DST_BUG_RENAME2    91
+/* xstore.c: the WAL release after a flush is the WAL end, not the flush
+ * boundary */
+#define XTC_DST_BUG_RELEASEEND 112
+/* xstore.c: two nursery flushes may run at once (no XS_LK_FLUSH) */
+#define XTC_DST_BUG_FLUSHLOCK  113
+/* xstore.c: the MVCC interim's apply does not move the superseded
+ * version into the tree */
+#define XTC_DST_BUG_SUPERSEDE  114
+/* xstore.c: the interim GC keeps the row log's current version as the
+ * survivor even above the horizon */
+#define XTC_DST_BUG_GCCUR      115
+/* rowlog.c: the scan iterator leaves a run's cursor on a rowid a newer
+ * source won, so the scan returns the row twice */
+#define XTC_DST_BUG_ITERDUP    116
+/* xstore.c: the interim GC deletes the tree copy of a current tombstone
+ * (a racing re-INSERT's), so the live version under it shows through */
+#define XTC_DST_BUG_TOMBCOPY   117
+/* xstore.c: the index reap's reuse check ignores the row's current version
+ * (in the row log), so the entry of a value the row went back to is reaped */
+#define XTC_DST_BUG_REUSECUR   118
+/* rowlog.c: GC's forget acts on the tombstone it saw before its run read
+ * (made with no stripe held), so a re-INSERT of the rowid in that window
+ * is forgotten with it */
+#define XTC_DST_BUG_FORGETRACE 144
 
 #endif /* SQLXTC_SX_DST_H */

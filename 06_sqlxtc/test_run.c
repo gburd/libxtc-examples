@@ -26,7 +26,11 @@
  *	             past the page, a slot below the array, offsets that
  *	             rise, a record past the page end) is XTC_E_IO from
  *	             run_get and from run_iter_next, never a read outside
- *	             the page (run under ASan).
+ *	             the page (run under ASan);
+ *	  bad chunk  a damaged Elias-Fano chunk in a resealed footer page is
+ *	             XTC_E_IO from run_get and run_cur_seek, on a second
+ *	             pass too (the per-chunk check memo never remembers a
+ *	             chunk that failed).
  *	Runs off a loop (xtc_aio and xtc_blocking_run are inline there).
  */
 
@@ -180,6 +184,7 @@ t_roundtrip(void)
 	struct stat sb;
 	uint64_t rank;
 	uint32_t page;
+	int64_t rank_f;
 	bm_t *bm;
 	int n, i, bad = 0, absent = 0;
 
@@ -211,6 +216,40 @@ t_roundtrip(void)
 			absent++;
 	}
 	CK(bad == 0 && absent == 0);
+	/* Ordered probes: at each row, one past it and one before it, the
+	 * successor and the predecessor within the row's table. */
+	for (i = 0; i < n; i++) {
+		int64_t f, q;
+		int j, d, want;
+		for (d = -1; d <= 1; d++) {
+			if ((d < 0 && g_rows[i].rid == INT64_MIN) ||
+			    (d > 0 && g_rows[i].rid == INT64_MAX))
+				continue;
+			q = g_rows[i].rid + d;
+			/* successor */
+			for (want = -1, j = 0; j < n; j++)
+				if (g_rows[j].tid == g_rows[i].tid &&
+				    g_rows[j].rid >= q) { want = j; break; }
+			f = 0;
+			j = run_seek(r, g_rows[i].tid, q, 1, &f);
+			if (want < 0 ? j != XTC_E_NOTFOUND :
+			    (j != XTC_OK || f != g_rows[want].rid))
+				bad++;
+			/* predecessor */
+			for (want = -1, j = 0; j < n; j++)
+				if (g_rows[j].tid == g_rows[i].tid &&
+				    g_rows[j].rid <= q) want = j;
+			j = run_seek(r, g_rows[i].tid, q, -1, &f);
+			if (want < 0 ? j != XTC_E_NOTFOUND :
+			    (j != XTC_OK || f != g_rows[want].rid))
+				bad++;
+		}
+	}
+	CK(bad == 0);
+	CK(run_seek(r, 2, 0, 1, &rank_f) == XTC_E_NOTFOUND);
+	CK(run_max_tid(r, UINT32_MAX, &page) == 1 && page == 0xFFFFFFFDu);
+	CK(run_max_tid(r, 0xFFFFFFFDu, &page) == 1 && page == 300);
+	CK(run_max_tid(r, 1, &page) == 0);
 	CK(run_get(r, 2, 1, &o, buf, sizeof buf) == XTC_E_NOTFOUND);
 	/* Table 1 starts at rowid 2, the one-row table holds rowid 2. */
 	CK(!run_may_hold(r, 2, 2) && run_may_hold(r, 1, 2) &&
@@ -366,6 +405,13 @@ g16le(const uint8_t *p)
 	return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+static uint32_t
+g32le(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+	    (uint32_t)p[3] << 24;
+}
+
 static void
 p16le(uint8_t *p, uint32_t v)
 {
@@ -392,6 +438,75 @@ malform(uint8_t *pg, const uint8_t *good, int how)
 		p16le(pg + 48 + 2, g16le(pg + 48) + 4u);
 	else
 		p16le(pg + 48, PS - 10);
+}
+
+/*
+ * A damaged Elias-Fano chunk in a resealed footer page (it passes the
+ * page checksum) is refused by every reader, and still on the second
+ * read: the readers check each chunk once per open and remember it
+ * (rr_chunk), and a chunk that failed is never remembered as checked.
+ * The chunk directory and the table directory stay intact.  The last
+ * footer page holds the last chunks' bytes; its first payload byte is
+ * flipped there (the damaged chunk is the one the byte falls in).
+ */
+static void
+t_bad_chunk(void)
+{
+	static uint8_t pg[PS], buf[RUN_REC_MAX];
+	char path[300];
+	uint32_t ndata, nftr, i, bad = 0;
+	run_cur_t *cur = NULL;
+	run_meta_t m;
+	run_t *r = NULL;
+	run_row_t o;
+	bm_t *bm;
+	int fd, pass, rc, n;
+
+	n = gen_rows();
+	bm = open_bm("pages8", 16);
+	if (bm == NULL)
+		return;
+	run_path(g_dir, 46, path, sizeof path);
+	CK(write_run(bm, path, 46, n, &m) == XTC_OK);
+	CK((fd = open(path, O_RDWR)) >= 0);
+	CK(pread(fd, pg, PS, 0) == PS);
+	ndata = g32le(pg + 72);
+	nftr = g32le(pg + 76);
+	CK(nftr >= 2);
+	/* The last footer page (pages ndata+1 .. ndata+nftr): chunk bytes
+	 * only, since the directories come first in the stream.  Damage
+	 * its first 64 payload bytes, enough to break a chunk's header or
+	 * upper bits wherever the page starts in the stream. */
+	CK(pread(fd, pg, PS, (off_t)(ndata + nftr) * PS) == PS);
+	for (i = 0; i < 64; i++)
+		pg[48 + i] ^= 0xA5;
+	bm_seal_page(bm, pg, BM_PID_MAKE(RUN_FILE(46), ndata + nftr));
+	CK(pwrite(fd, pg, PS, (off_t)(ndata + nftr) * PS) == PS);
+	close(fd);
+	CK(run_open(bm, path, &m, &r) == XTC_OK);
+	CK(run_cur_create(&cur) == XTC_OK);
+	for (pass = 0; r != NULL && cur != NULL && pass < 2; pass++) {
+		/* A row of the damaged chunk may decode as absent or as
+		 * another rowid; what matters is that some read of the chunk
+		 * is refused, on both passes, and nothing is read outside it
+		 * (ASan). */
+		for (i = 0, bad = 0; i < (uint32_t)n; i++) {
+			rc = run_get(r, g_rows[i].tid, g_rows[i].rid, &o, buf,
+			    sizeof buf);
+			if (rc != XTC_E_IO)
+				continue;
+			bad++;
+			CK(run_cur_seek(cur, r, g_rows[i].tid, g_rows[i].rid) ==
+			    XTC_E_IO);
+		}
+		CK(bad > 0);
+	}
+	run_cur_free(cur);
+	run_close(r);
+	bm_destroy(bm);
+	unlink(path);
+	printf("  bad chunk: a damaged chunk in a resealed footer page is "
+	    "XTC_E_IO from every reader, every time (%u rows)\n", bad);
 }
 
 static void
@@ -491,7 +606,7 @@ int
 main(void)
 {
 	static const char *junk[] = { "pages", "pages2", "pages3", "pages4",
-	    "pages5", "pages6", "pages7" };
+	    "pages5", "pages6", "pages7", "pages8" };
 	char p[300];
 	unsigned i;
 
@@ -504,6 +619,7 @@ main(void)
 	t_order();
 	t_manifest_seal();
 	t_malformed();
+	t_bad_chunk();
 	t_geometry();
 	for (i = 0; i < sizeof junk / sizeof junk[0]; i++) {
 		snprintf(p, sizeof p, "%s/%s", g_dir, junk[i]);
