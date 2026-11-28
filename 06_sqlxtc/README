@@ -20,8 +20,10 @@ TPROC-C runs natively under Turso's perf/tpc-c driver (35 prepared
 statements, all seeks; test_tpcc_seek asserts the rows visited) and
 HammerDB's quackoltp.tcl.  Write-write conflicts are found at the
 statement with row write intents (deadlock detection, bounded wait), so
-TPROC-C's retries are cheap.  Size the buffer pool: `--storage-frames`
-(see docs/KNOWN_ISSUES.md).  Numbers against SQLite and Turso:
+TPROC-C's retries are cheap.  The buffer pool sizes itself from the
+store and from the memory the process may use, so a run needs
+`--storage-frames` only to pin it at a stated size (see
+docs/KNOWN_ISSUES.md).  Numbers against SQLite and Turso:
 docs/examples/sqlxtc.md, "Benchmark".
 
 ## SQL-dialect compatibility with SQLite (measured, 1.58)
