@@ -64,13 +64,18 @@ int  sx_shutdown(void);
 /*
  * Open the libxtc-native storage engine (an on-disk B-tree over the
  * cooling buffer pool) at `path`.  `n_frames` is the buffer pool's size
- * in pages; 0 SIZES IT FROM THE STORE: a quarter of the page file and
- * run files it finds, at least 256 pages and at most 1 GiB of them
- * (KNOWN_ISSUES KI-009; the bufmgr's own default of 256 pages is 1 MiB,
- * which costs a store of any size several times its throughput).  A
- * non-zero `n_frames` is used as given, with a warning on stderr when
- * it is below the store's pages and runs.  sx_storage_pool reports what
- * the open chose.  The size does not change while the store is open.
+ * in pages; 0 SIZES IT FROM THE STORE AND THE HOST: a quarter of the
+ * page file and run files it finds, but never more than a quarter of
+ * xtc_mem_max() (the cgroup v2 memory.max of this process's cgroup, or
+ * the host's physical memory) nor more than 1 GiB of frames, and never
+ * fewer than 256 pages (KNOWN_ISSUES KI-009; the bufmgr's own default of
+ * 256 pages is 1 MiB, which costs a store of any size several times its
+ * throughput, while a pool sized from the store alone can be one a small
+ * cgroup is OOM-killed for).  A non-zero `n_frames` is used as given,
+ * with a warning on stderr when it is below the store's pages and runs.
+ * sx_storage_pool reports what the open chose and sx_storage_pool_bound
+ * which bound decided.  The size does not change while the store is
+ * open.
  *
  * Reopens an existing store (its page file, and the row log in the
  * directory `path`-wal: the MANIFEST's runs plus the WAL replayed from
@@ -90,6 +95,17 @@ int  sx_storage_open(const char *path, unsigned int n_frames);
  * pointer may be NULL. */
 void sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes,
     int *automatic);
+
+/* Which bound decided the last automatic size: 0 the store's hot set,
+ * 1 the memory cap (xtc_mem_max), 2 the 1 GiB frame cap, 3 the 256-page
+ * floor.  Undefined when the caller named a size. */
+int sx_storage_pool_bound(void);
+
+/* Use `bytes` as the memory cap the next automatic pool size is measured
+ * against, instead of asking xtc_mem_max(); 0 restores asking.  For
+ * tests, which cannot lower the host's memory and may not have a cgroup
+ * to run under. */
+void sx_storage_set_mem_max(int64_t bytes);
 
 /* Configure the page store's I/O for the next sx_storage_open:
  * direct = cache-bypass (direct I/O), adaptive = GA-tuned writeback. */

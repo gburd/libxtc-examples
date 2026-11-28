@@ -582,18 +582,41 @@ sx_storage_is_one_file_log(const char *walpath)
  *
  * THE RULE.  Without --storage-frames:
  *
- *   n_frames = min(SX_POOL_CAP, max(256, a quarter of the hot set))
+ *   n_frames = max(256, min(a quarter of the hot set,
+ *                           a quarter of xtc_mem_max(), SX_POOL_CAP))
  *
- * A quarter, not all of it: a pool that holds the whole store is ideal
- * and is what the KNOWN_ISSUES entry measures, but a server must not
- * claim memory in proportion to a disk that may be far larger than RAM.
- * A quarter keeps a store several times RAM's size working while giving
- * a store that fits a pool that holds its hot pages; an operator who
- * wants the whole store resident passes --storage-frames and is told
- * the number to pass.  SX_POOL_CAP is 1 GiB of frames (262144 at 4 KiB,
- * the size the TPROC-C measurement found best on a 128-vCPU host), so
- * the automatic choice never takes more than that however big the store
- * is.
+ * A quarter of the store, not all of it: a pool that holds the whole
+ * store is ideal and is what the KNOWN_ISSUES entry measures, but a
+ * server must not claim memory in proportion to a disk that may be far
+ * larger than RAM.  A quarter keeps a store several times RAM's size
+ * working while giving a store that fits a pool that holds its hot
+ * pages; an operator who wants the whole store resident passes
+ * --storage-frames and is told the number to pass.
+ *
+ * A quarter of MEMORY as well, because the store is not the only bound.
+ * xtc_mem_max() is the cgroup v2 memory.max of this process's cgroup
+ * when one is set and the host's total physical memory otherwise, so it
+ * is the number a container honours.  Without it a 1.3 GiB store chose a
+ * 325 MiB pool on every host, and under MemoryMax=256M the open
+ * SUCCEEDED and the first table scan was OOM-killed -- the pool is
+ * allocated but untouched until a read needs a frame, so the server logs
+ * "ready", accepts connections, and dies under the first query that
+ * scans (REREVIEW-phaseb SF-4).  A quarter leaves room for the row log's
+ * nursery, the connections' buffers and the statements' arenas, which
+ * are not in the pool.  A cap of 0 (a platform that reports nothing)
+ * means unknown: the memory bound is then simply not applied.
+ *
+ * SX_POOL_CAP is 1 GiB of frames (262144 at 4 KiB, the size the TPROC-C
+ * measurement found best on a 128-vCPU host), so the automatic choice
+ * never takes more than that however big the store or the host is.
+ *
+ * The floor of 256 frames (the bufmgr's own default, 1 MiB) is applied
+ * LAST, so a tiny cgroup still gets a working store rather than a pool
+ * of zero frames: 1 MiB is small enough that it cannot be the difference
+ * between running and being killed.
+ *
+ * The log line names which bound decided, so an operator can tell a pool
+ * limited by the host from one limited by the store.
  *
  * RE-EVALUATION.  The size is chosen at open and not changed while the
  * store runs.  bm_create allocates the pool and its page table in one
@@ -608,12 +631,31 @@ sx_storage_is_one_file_log(const char *walpath)
 #define SX_POOL_MIN  256u              /* the bufmgr's own default */
 #define SX_POOL_CAP  (1ull << 30)      /* bytes of frames, automatic only */
 
+/* Which bound decided the automatic size (sx_storage_pool_bound). */
+#define SX_POOL_BY_STORE  0
+#define SX_POOL_BY_MEMORY 1
+#define SX_POOL_BY_CAP    2
+#define SX_POOL_BY_FLOOR  3
+
 /* What the last open chose, for the server's log line and the tests:
- * the frames, the hot set it measured, and whether it chose or was
- * told (sx_storage_pool). */
+ * the frames, the hot set it measured, whether it chose or was told
+ * (sx_storage_pool), and which bound decided (sx_storage_pool_bound). */
 static unsigned int g_pool_frames;
 static uint64_t     g_pool_hot;
 static int          g_pool_auto;
+static int          g_pool_bound;
+
+/* The memory figure the next automatic size uses: 0 asks the system
+ * (xtc_mem_max), any other value is used as given.  A test needs this
+ * because it cannot lower the host's memory, and a cgroup is not
+ * available to every harness (sx_storage_set_mem_max). */
+static int64_t g_mem_max_override;
+
+void
+sx_storage_set_mem_max(int64_t bytes)
+{
+	g_mem_max_override = bytes > 0 ? bytes : 0;
+}
 
 void
 sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes, int *automatic)
@@ -621,6 +663,12 @@ sx_storage_pool(unsigned int *frames, uint64_t *hot_bytes, int *automatic)
 	if (frames != NULL) *frames = g_pool_frames;
 	if (hot_bytes != NULL) *hot_bytes = g_pool_hot;
 	if (automatic != NULL) *automatic = g_pool_auto;
+}
+
+int
+sx_storage_pool_bound(void)
+{
+	return g_pool_bound;
 }
 
 /* The hot set: the bytes of the page file and of every run file in the
@@ -652,17 +700,31 @@ sx_hot_set_bytes(const char *dpath, const char *walpath)
 }
 
 /* The pool size for a store whose hot set is `hot` bytes, in frames of
- * `page_size`: see the rule above. */
+ * `page_size`: see the rule above.  *bound takes which of the four
+ * decided, for the log line. */
 static unsigned int
-sx_pool_frames(uint64_t hot, uint32_t page_size)
+sx_pool_frames(uint64_t hot, uint32_t page_size, int *bound)
 {
 	uint64_t want = hot / 4 / page_size;
 	uint64_t cap = SX_POOL_CAP / page_size;
+	int64_t mem = g_mem_max_override > 0 ? g_mem_max_override :
+	    xtc_mem_max();
 
-	if (want < SX_POOL_MIN)
-		want = SX_POOL_MIN;
-	if (want > cap)
+	*bound = SX_POOL_BY_STORE;
+	if (mem > 0 && (uint64_t)mem / 4 / page_size < want) {
+		want = (uint64_t)mem / 4 / page_size;
+		*bound = SX_POOL_BY_MEMORY;
+	}
+	if (want > cap) {
 		want = cap;
+		*bound = SX_POOL_BY_CAP;
+	}
+	/* The floor last: a cgroup too small for even a quarter of 1 MiB
+	 * still gets a working store. */
+	if (want < SX_POOL_MIN) {
+		want = SX_POOL_MIN;
+		*bound = SX_POOL_BY_FLOOR;
+	}
 	return (unsigned int)want;
 }
 
@@ -803,16 +865,21 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		/* Named in pages, not MiB: a pool a little under a small store
 		 * rounds to the same MiB figure on both sides, and a warning
 		 * that reads "2 MiB, below this store's 2 MiB" tells the
-		 * operator nothing.  The KiB of each is there to size by. */
+		 * operator nothing.  The KiB of each is there to size by, and
+		 * the end names the value to pass: the store's page count IS
+		 * the number, but a reader has to notice that (N-2). */
 		if ((uint64_t)n_frames < need)
 			fprintf(stderr, "sqlxtc: --storage-frames=%u (%llu KiB) is "
 			    "below this store's %llu pages of rows and indexes "
-			    "(%llu KiB): reads will evict\n", n_frames,
+			    "(%llu KiB): reads will evict; pass "
+			    "--storage-frames=%llu to hold the store\n", n_frames,
 			    (unsigned long long)((uint64_t)n_frames *
 			    o.page_size >> 10), (unsigned long long)need,
-			    (unsigned long long)(g_pool_hot >> 10));
+			    (unsigned long long)(g_pool_hot >> 10),
+			    (unsigned long long)need);
 	} else {
-		o.n_frames = sx_pool_frames(g_pool_hot, o.page_size);
+		o.n_frames = sx_pool_frames(g_pool_hot, o.page_size,
+		    &g_pool_bound);
 		g_pool_auto = 1;
 	}
 	g_pool_frames = o.n_frames;

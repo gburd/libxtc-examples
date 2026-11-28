@@ -413,9 +413,11 @@ usage(FILE *fp, const char *prog)
 	    "      --storage=PATH    libxtc-native durable engine file\n"
 	    "                        (default: derived from --db)\n"
 	    "      --storage-frames=N  xstore buffer-pool pages (4 KiB each;\n"
-	    "                        0, the default, sizes it from the store:\n"
-	    "                        a quarter of its page file and run files,\n"
-	    "                        at least 256 pages, at most 1 GiB of them)\n"
+	    "                        0, the default, sizes it from the store\n"
+	    "                        and this host: a quarter of the store's\n"
+	    "                        page file and run files, at most a quarter\n"
+	    "                        of the memory this process may use and\n"
+	    "                        1 GiB of frames, at least 256 pages)\n"
 	    "      --storage-direct    open the page file with O_DIRECT (the\n"
 	    "                        log segments and run files are not)\n"
 	    "      --storage-adaptive  adaptive writeback pacing\n"
@@ -619,17 +621,25 @@ main(int argc, char **argv)
 		    cfg.storage_path, cfg.storage_direct, cfg.storage_adaptive);
 		{
 			/* The pool's size decides whether reads come from memory
-			 * or from disk, so log what it is and what the store
-			 * needs; without --storage-frames the engine sized it
-			 * from the store (engine.c, KNOWN_ISSUES KI-009). */
+			 * or from disk, so log what it is, what the store needs,
+			 * and which bound decided; without --storage-frames the
+			 * engine sized it from the store AND the host's memory
+			 * (engine.c, KNOWN_ISSUES KI-009). */
+			static const char *bound[] = {
+				"a quarter of the store",
+				"a quarter of this host's memory",
+				"the 1 GiB cap",
+				"the 256-page floor"
+			};
 			unsigned int frames = 0;
 			uint64_t hot = 0;
-			int autosized = 0;
+			int autosized = 0, b;
 			sx_storage_pool(&frames, &hot, &autosized);
+			b = sx_storage_pool_bound();
 			XTC_LOG_INFO_F("xstore buffer pool: %u pages (%llu MiB), "
 			    "%s; store pages and runs %llu MiB", frames,
 			    (unsigned long long)((uint64_t)frames * 4096 >> 20),
-			    autosized ? "sized from the store" :
+			    autosized ? bound[b >= 0 && b <= 3 ? b : 0] :
 			    "from --storage-frames",
 			    (unsigned long long)(hot >> 20));
 		}

@@ -12,14 +12,20 @@
  *
  *	  auto     a store of a known size, opened with n_frames 0: the pool
  *	           is a quarter of the store's page file and run files,
- *	           never below 256 pages and never above 1 GiB of them.
- *	           Checked at three sizes: a fresh store (the floor), one
- *	           whose quarter is well above the floor (the rule), and a
- *	           hot set claimed to be far larger than any pool (the cap,
- *	           through the same arithmetic the open uses).
+ *	           never below 256 pages, never above 1 GiB of them, and
+ *	           never above a quarter of xtc_mem_max().  Checked at three
+ *	           sizes: a fresh store (the floor), one whose quarter is
+ *	           well above the floor (the rule), and a hot set claimed to
+ *	           be far larger than any pool (the cap, through the same
+ *	           arithmetic the open uses).
+ *	  mem      a small memory figure injected: the pool follows a
+ *	           quarter of IT, not of the store, and the open reports
+ *	           which bound decided.  A figure too small even for a
+ *	           quarter of 1 MiB still gets the 256-page floor.
  *	  warn     an explicit --storage-frames below the store's pages and
- *	           runs logs one line naming both sizes in pages, and only
- *	           then: a pool at or above the store says nothing.
+ *	           runs logs one line naming both sizes in pages AND the
+ *	           value to pass, and only then: a pool at or above the
+ *	           store says nothing.
  *	  hot      the hot set is the page file plus the run files, not the
  *	           WAL segments: a store whose log holds much more than its
  *	           runs is sized from the runs.
@@ -40,6 +46,13 @@
 #include "xstore.h"
 #include "t_tmp.h"
 
+/*
+ * The page size the engine's pool uses.  The engine takes the bufmgr's
+ * default (it never sets bm_opts_t.page_size), so this mirrors
+ * BM_OPTS_DEFAULT; sx_pool_frames divides SX_POOL_CAP, which is defined
+ * in BYTES, by it, so an expectation written as a frame count is wrong
+ * at any other page size (N-4).
+ */
 #define PAGE_SZ 4096u
 
 static long
@@ -114,18 +127,28 @@ hot_bytes(const char *path)
 	return total;
 }
 
-/* The pool the rule asks for, given a hot set: a quarter of it, floored
- * at 256 frames and capped at 1 GiB of them. */
+/* The pool the rule asks for, given a hot set and a memory cap: a
+ * quarter of the smaller of them, capped at 1 GiB of frames and floored
+ * at 256.  `mem` of 0 means the memory bound does not apply.  The floor
+ * comes LAST, as the open applies it. */
 static uint64_t
-want_frames(uint64_t hot)
+want_frames_mem(uint64_t hot, uint64_t mem)
 {
 	uint64_t w = hot / 4 / PAGE_SZ;
 
-	if (w < 256)
-		w = 256;
+	if (mem > 0 && mem / 4 / PAGE_SZ < w)
+		w = mem / 4 / PAGE_SZ;
 	if (w > (1ull << 30) / PAGE_SZ)
 		w = (1ull << 30) / PAGE_SZ;
+	if (w < 256)
+		w = 256;
 	return w;
+}
+
+static uint64_t
+want_frames(uint64_t hot)
+{
+	return want_frames_mem(hot, 0);
 }
 
 /*
@@ -148,6 +171,10 @@ check_auto(const char *path, int rows, const char *what)
 	CK(got_hot == hot);
 	CK((uint64_t)frames == want);
 	CK(frames >= 256);
+	/* This host has far more than four times the store, so the store is
+	 * the bound that decided (0 = SX_POOL_BY_STORE, 3 = the floor for a
+	 * fresh store). */
+	CK(sx_storage_pool_bound() == (want == 256 ? 3 : 0));
 	if (rows > 0) {
 		CK(sx_open(":memory:", &h) == SX_OK);
 		CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, "
@@ -160,6 +187,44 @@ check_auto(const char *path, int rows, const char *what)
 	    what, (unsigned long long)(hot >> 10), frames,
 	    (unsigned long long)((uint64_t)frames * PAGE_SZ >> 10),
 	    (unsigned long long)want);
+}
+
+/*
+ * The memory bound (REREVIEW-phaseb SF-4).  Before it the pool followed
+ * the store alone, so a 1.3 GiB store chose a 325 MiB pool on any host,
+ * and under a 256 MiB cgroup the open SUCCEEDED and the first table scan
+ * was OOM-killed: the pool is allocated but untouched until a read needs
+ * a frame.  With it the automatic size is a quarter of the memory cap
+ * when that is smaller than a quarter of the store, and the open says
+ * which bound decided.
+ *
+ * `mem` is the figure injected, `want_bound` the bound expected
+ * (1 = memory, 3 = the floor).
+ */
+static void
+check_mem(const char *path, uint64_t mem, int want_bound, const char *what)
+{
+	uint64_t hot = hot_bytes(path), want = want_frames_mem(hot, mem);
+	unsigned int frames = 0;
+	int automatic = 0;
+
+	sx_storage_set_mem_max((int64_t)mem);
+	CK(sx_storage_open(path, 0) == SX_OK);
+	sx_storage_pool(&frames, NULL, &automatic);
+	sx_storage_set_mem_max(0);
+	CK(automatic == 1);
+	CK((uint64_t)frames == want);
+	CK(sx_storage_pool_bound() == want_bound);
+	/* The point of the bound: the pool fits in the memory it was told
+	 * about, where a quarter of the store would not. */
+	CK((uint64_t)frames * PAGE_SZ <= mem);
+	CK(want_frames(hot) > want || want == 256);
+	CK(sx_storage_close() == SX_OK);
+	printf("  mem (%s): cap %llu KiB, store %llu KiB -> %u pages "
+	    "(%llu KiB), bound %d\n", what, (unsigned long long)(mem >> 10),
+	    (unsigned long long)(hot >> 10), frames,
+	    (unsigned long long)((uint64_t)frames * PAGE_SZ >> 10),
+	    sx_storage_pool_bound());
 }
 
 /* The warning: a pool below the store's pages and runs logs one line
@@ -200,8 +265,13 @@ check_warn(const char *path, unsigned int frames, int expect,
 		char need[64];
 		CK(strstr(msg, "below this store's") != NULL);
 		/* It names the pages the store holds, so the operator can
-		 * size by them. */
+		 * size by them, and then names the value to pass (N-2), so
+		 * nobody has to notice that the two are the same number. */
 		snprintf(need, sizeof need, "%llu pages of rows and indexes",
+		    (unsigned long long)((hot + PAGE_SZ - 1) / PAGE_SZ));
+		CK(strstr(msg, need) != NULL);
+		snprintf(need, sizeof need, "pass --storage-frames=%llu to "
+		    "hold the store",
 		    (unsigned long long)((hot + PAGE_SZ - 1) / PAGE_SZ));
 		CK(strstr(msg, need) != NULL);
 	} else {
@@ -270,9 +340,16 @@ main(void)
 	check_auto(path, 40000, "40k rows");
 	check_warn(path, 256, 1, "the bufmgr default");
 	check_warn(path, 65536, 0, "a pool that holds the store");
+	/* The memory bound, with the figure injected: this store's quarter
+	 * is 662 pages, so an 8 MiB cap decides instead (512 pages, clear of
+	 * the 256-page floor), and a 1 MiB cap falls through to the floor. */
+	check_mem(path, 8ull << 20, 1, "8 MiB, below a quarter of the store");
+	check_mem(path, 1ull << 20, 3, "1 MiB, below the floor");
 
 	/* The cap, through the open's own arithmetic: a hot set of 64 GiB
-	 * must give 1 GiB of frames, not 16. */
+	 * must give 1 GiB of frames, not 16.  Divided by the page size,
+	 * since SX_POOL_CAP is defined in BYTES (N-4): the constant 262144
+	 * holds only at a 4 KiB page. */
 	CK(want_frames(64ull << 30) == (1ull << 30) / PAGE_SZ);
 	printf("  cap: a 64 GiB hot set gives %llu pages (1 GiB), not %llu\n",
 	    (unsigned long long)want_frames(64ull << 30),
