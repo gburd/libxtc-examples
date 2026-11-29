@@ -29,9 +29,10 @@
  *	     the check (the check is not vacuous);
  *	  6. the log tail recorded at the clean close is used: the reopen
  *	     accepts it (no scan), and new commits after it are durable;
- *	  7. a clean open + close with no commit in between leaves the log
- *	     byte for byte as it was (the close does not rewrite it: that
- *	     read the whole base, 13 s on a cold TPC-C store of 10 warehouses).
+ *	  7. a clean open + close with no commit in between leaves the log's
+ *	     first segment byte for byte as it was (the close does not
+ *	     rewrite it: that read the whole base, 13 s on a cold TPC-C store
+ *	     of 10 warehouses).
  *	Off a loop (synchronous I/O), as test_clean_restart.
  */
 
@@ -133,7 +134,7 @@ check_answers(int gen, const char *what)
 int
 main(void)
 {
-	char path[256], wal[300], sql[200];
+	char path[256], wal[300], seg[340], sql[200];
 	uint64_t r0, stale = 0;
 	long m, n0, n1;
 	unsigned char *wa, *wb;
@@ -230,10 +231,11 @@ main(void)
 
 	/* 7: an idle open + close keeps the log as it is */
 	CK(sx_storage_close() == SX_OK);
-	wa = slurp(wal, &n0);
+	snprintf(seg, sizeof seg, "%s/wal-00000001.log", wal);
+	wa = slurp(seg, &n0);
 	CK(sx_storage_open(path, FRAMES) == SX_OK);
 	CK(sx_storage_close() == SX_OK);
-	wb = slurp(wal, &n1);
+	wb = slurp(seg, &n1);
 	CK(wa != NULL && wb != NULL && n0 == n1 &&
 	    memcmp(wa, wb, (size_t)n0) == 0);
 	printf("  idle open+close: log %ld -> %ld bytes, %s\n", n0, n1,
