@@ -104,6 +104,13 @@ committer(void *arg)
 		else
 			g_fail = 1;
 		xtc_atomic_fetch_add_long(&g_commits, 1, xtc_mo_seq_cst);
+		/* The checkpoint proc looks every 50 ms, and on a fast disk
+		 * the 1.3 MB of commits took 130 ms: room for two checkpoints,
+		 * which failed the "> 2" below by chance.  The committers
+		 * sleep together, so 5 ms every 10 rounds adds about 300 ms
+		 * (six more looks) and leaves the bytes written unchanged. */
+		if (r % 10 == 9)
+			(void)xtc_proc_sleep(5LL * 1000 * 1000);
 		sz = wal_bytes();
 		if (sz > xtc_atomic_load_long(&g_max_wal, xtc_mo_seq_cst))
 			xtc_atomic_store_long(&g_max_wal, sz, xtc_mo_seq_cst);
