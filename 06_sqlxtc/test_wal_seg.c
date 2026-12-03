@@ -749,7 +749,8 @@ t_old(void)
 	wal_close(w);
 	fl = wal_seg_frame_bytes(2048);
 	seg_path(2, p, sizeof p);
-	CK(fl <= sizeof f && (fd = open(p, O_RDONLY)) >= 0);
+	CK(fl <= sizeof f);
+	CK((fd = open(p, O_RDONLY)) >= 0);
 	if (fd >= 0) {
 		CK(pread(fd, f, fl, (off_t)WAL_WA_OFF(wa) - WAL_SEG_BODY_AT) ==
 		    (ssize_t)fl);
