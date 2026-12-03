@@ -30,7 +30,14 @@
  *	             recovery cannot read; a segment below the open's
  *	             check_from is not read;
  *	  refuse     wal_checkpoint and wal_truncate
- *	             refuse a segmented log; a one-file log reports wa 0.
+ *	             refuse a segmented log; a one-file log reports wa 0;
+ *	  old        a segment of header version 1 (unstamped frames, as
+ *	             libxtc-examples 8484024 and earlier wrote them, built
+ *	             here byte by byte) is read, frame for frame; the append
+ *	             open leaves it as it is and puts the next commit in a new
+ *	             segment of version 2, whose frames carry a stamp at every
+ *	             512th byte and end in the checksum tag's high byte; the
+ *	             chain of both reads back whole, and reopens.
  *
  *	Under valgrind it needs --fair-sched=yes, as test/test_valgrind.sh
  *	runs it (with XTC_UNDER_VALGRIND=1).  While a roll writes the new
@@ -64,7 +71,7 @@
 #define N_COMMITTERS  8
 #define PER_COMMITTER 200
 #define N_COMMITS     (N_COMMITTERS * PER_COMMITTER)
-#define FIRST_OFF     (WAL_SEG_HDR + 12u)  /* the first frame's body */
+#define FIRST_OFF     (WAL_SEG_HDR + WAL_SEG_BODY_AT)  /* the first body */
 
 static char g_dir[256];
 static wal_t *g_wal;
@@ -115,19 +122,39 @@ seg_path(uint32_t seg, char *out, size_t cap)
 	snprintf(out, cap, "%s/wal-%08u.log", g_dir, seg);
 }
 
-/* Read `len` body bytes at WAL address wa straight from the segment. */
+/* Read the `len` body bytes at WAL address wa straight from the
+ * segment, leaving out the stamp byte at every 512th byte of the frame
+ * (wal.h).  Also 0 if a stamp is zero or the frame's length is not len. */
 static int
 read_wa(uint64_t wa, void *buf, uint32_t len)
 {
+	static uint8_t f[8192];
+	uint64_t fl = wal_seg_frame_bytes(len), q, i;
+	uint8_t *out = buf;
+	uint32_t flen;
 	char p[300];
 	int fd, ok;
 
 	seg_path(WAL_WA_SEG(wa), p, sizeof p);
-	if ((fd = open(p, O_RDONLY)) < 0)
+	if (fl > sizeof f || (fd = open(p, O_RDONLY)) < 0)
 		return 0;
-	ok = pread(fd, buf, len, (off_t)WAL_WA_OFF(wa)) == (ssize_t)len;
+	ok = pread(fd, f, fl, (off_t)WAL_WA_OFF(wa) - WAL_SEG_BODY_AT) ==
+	    (ssize_t)fl;
 	close(fd);
-	return ok;
+	memcpy(&flen, f + WAL_SEG_LEN_AT, 4);
+	if (!ok || flen != len)
+		return 0;
+	for (i = 0, q = 0; i < fl; i++) {
+		if (i % 512 == 0) {
+			if (f[i] == 0)
+				return 0;
+			continue;
+		}
+		if (q >= 12 && q < 12u + len)
+			out[q - 12] = f[i];
+		q++;
+	}
+	return 1;
 }
 
 struct scan_acc {
@@ -226,7 +253,8 @@ run_group(int n_loops, const char *tag)
 		if (sscanf(p, "rec-%2ld-%4d:", &id, &i) != 2 ||
 		    make_rec(rec, sizeof rec, id, i) != g_len[k] ||
 		    memcmp(rec, got, g_len[k]) != 0 ||
-		    WAL_WA_OFF(g_wa[k]) + g_len[k] + 8 > SEG_BYTES)
+		    WAL_WA_OFF(g_wa[k]) - WAL_SEG_BODY_AT +
+		    wal_seg_frame_bytes(g_len[k]) > SEG_BYTES)
 			bad++;
 	}
 	CK(bad == 0);
@@ -320,15 +348,15 @@ t_reopen(void)
 	/* A torn last frame: a header that promises more than is there. */
 	seg_path(cur, p, sizeof p);
 	CK((fd = open(p, O_RDWR)) >= 0);
-	CK(pwrite(fd, "\x24\0\0\0\0\0\0\0\x40\0\0\0junk", 16,
-	    (off_t)WAL_WA_OFF(wa) + 6 + 8) == 16);
+	CK(pwrite(fd, "\xA5\x24\0\0\0\0\0\0\0\x40\0\0\0junk", 17,
+	    (off_t)WAL_WA_OFF(wa) + 6 + 8) == 17);
 	close(fd);
 	w = open_log(1);
 	if (w == NULL)
 		return;
 	CK(wal_commit_wa(w, "third", 5, &lsn, &wa1) == XTC_OK);
 	CK(lsn == 36);
-	CK(WAL_WA_SEG(wa1) == cur && wa1 == wa + 6 + 8 + 12);
+	CK(WAL_WA_SEG(wa1) == cur && wa1 == wa + 6 + 8 + WAL_SEG_BODY_AT);
 	wal_close(w);
 	CK(wal_scan_segs(g_dir, 0, scan_cb, &a) == XTC_OK);
 	CK(a.count == 36 && !a.bad);
@@ -341,7 +369,8 @@ t_reopen(void)
 	if (w == NULL)
 		return;
 	CK(wal_commit_wa(w, "fourth", 6, &lsn, &wa) == XTC_OK);
-	CK(lsn == 37 && WAL_WA_SEG(wa) == cur && wa == wa1 + 5 + 8 + 12);
+	CK(lsn == 37 && WAL_WA_SEG(wa) == cur &&
+	    wa == wa1 + 5 + 8 + WAL_SEG_BODY_AT);
 	wal_close(w);
 	printf("  reopen: append resumes after a torn tail and after a "
 	    "headerless newest segment\n");
@@ -407,7 +436,8 @@ count_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len, void *u)
 }
 
 /* The path of segment seg and the file offset of its last frame (each
- * frame of three_segs is 12 + 8 + 8 bytes): 0, or -1. */
+ * frame of three_segs is FRAME3 bytes): 0, or -1. */
+#define FRAME3 ((off_t)wal_seg_frame_bytes(8))
 static int
 wal_commit_wa_last(uint32_t seg, char *p, size_t cap, off_t *off)
 {
@@ -417,7 +447,7 @@ wal_commit_wa_last(uint32_t seg, char *p, size_t cap, off_t *off)
 	if (stat(p, &sb) != 0)
 		return -1;
 	/* three_segs puts 10 frames in segment 2, from the header block. */
-	*off = (off_t)WAL_SEG_HDR + 9 * (12 + 8 + 8);
+	*off = (off_t)WAL_SEG_HDR + 9 * FRAME3;
 	return 0;
 }
 
@@ -491,7 +521,7 @@ t_chain(void)
 	CK(wal_commit_wa_last(2, p, sizeof p, &off) == 0);
 	CK((fd = open(p, O_RDWR)) >= 0);
 	memset(junk, 0, sizeof junk);
-	CK(pwrite(fd, junk, 12 + 8 + 8, off) == 12 + 8 + 8);
+	CK(pwrite(fd, junk, FRAME3, off) == FRAME3);
 	close(fd);
 	CK(wal_open(&wo, &w) == XTC_E_IO);
 	CK(wal_scan_segs(g_dir, 0, count_cb, &n) == XTC_E_IO);
@@ -501,7 +531,7 @@ t_chain(void)
 	CK(wal_commit_wa_last(2, p, sizeof p, &off) == 0);
 	CK((fd = open(p, O_RDWR)) >= 0);
 	memset(junk, 0x5A, sizeof junk);
-	CK(pwrite(fd, junk, sizeof junk, off + 12 + 8 + 8) ==
+	CK(pwrite(fd, junk, sizeof junk, off + FRAME3) ==
 	    (ssize_t)sizeof junk);
 	close(fd);
 	CK(wal_open(&wo, &w) == XTC_E_IO);
@@ -571,6 +601,181 @@ cleanup(void)
 	(void)rmdir(g_dir);
 }
 
+/* CRC32C, bit by bit (the log's own is wal.c's, static). */
+static uint32_t
+crc32c(uint32_t c, const uint8_t *p, size_t n)
+{
+	int k;
+
+	c = ~c;
+	while (n-- > 0) {
+		c ^= *p++;
+		for (k = 0; k < 8; k++)
+			c = c & 1 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+	}
+	return ~c;
+}
+
+#define OLD_N 12
+
+/* Body i of the old segment: zeros for even i (2048 bytes, the payload
+ * that holds all-zero sectors), text for odd i. */
+static uint32_t
+old_body(int i, uint8_t *b)
+{
+	uint32_t n = i % 2 == 0 ? 2048u : 40u + (uint32_t)i;
+
+	memset(b, i % 2 == 0 ? 0 : 'a' + i, n);
+	return n;
+}
+
+/* Segment 1 of header version 1 with OLD_N frames (LSNs 1..OLD_N) and
+ * the zero fill an old writer left past them. */
+static void
+old_seg_write(void)
+{
+	static uint8_t f[4096], zeros[8192];
+	uint8_t h[36];
+	uint32_t v = 1, seg = 1, len, c;
+	uint64_t first = 1, base = 0, lsn, trl;
+	off_t at = WAL_SEG_HDR;
+	char p[300];
+	int fd, i;
+
+	seg_path(1, p, sizeof p);
+	CK((fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0);
+	if (fd < 0)
+		return;
+	memset(h, 0, sizeof h);
+	memcpy(h, "SXWALSEG", 8);
+	memcpy(h + 8, &v, 4);
+	memcpy(h + 12, &seg, 4);
+	memcpy(h + 16, &first, 8);
+	memcpy(h + 24, &base, 8);
+	c = crc32c(0, h, 32);
+	memcpy(h + 32, &c, 4);
+	CK(pwrite(fd, zeros, WAL_SEG_HDR, 0) == WAL_SEG_HDR);
+	CK(pwrite(fd, h, sizeof h, 0) == (ssize_t)sizeof h);
+	for (i = 1; i <= OLD_N; i++) {
+		lsn = (uint64_t)i;
+		len = old_body(i, f + 12);
+		memcpy(f, &lsn, 8);
+		memcpy(f + 8, &len, 4);
+		trl = (uint64_t)0x43524332u << 32 | crc32c(0, f, 12u + len);
+		memcpy(f + 12 + len, &trl, 8);
+		CK(pwrite(fd, f, 20u + len, at) == (ssize_t)(20u + len));
+		at += 20 + (off_t)len;
+	}
+	CK(pwrite(fd, zeros, sizeof zeros, at) == (ssize_t)sizeof zeros);
+	close(fd);
+}
+
+struct old_acc {
+	uint64_t expect;
+	int      count, bad;
+};
+
+static int
+old_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len, void *u)
+{
+	static uint8_t b[4096];
+	struct old_acc *a = u;
+	uint32_t n;
+
+	if (lsn <= OLD_N) {
+		n = old_body((int)lsn, b);
+	} else if (lsn <= OLD_N + 3) {
+		n = 7;
+		memcpy(b, "new-rec", 7);
+	} else {
+		n = 2048;
+		memset(b, 0, n);
+	}
+	if (lsn != a->expect || len != n || memcmp(rec, b, n) != 0 ||
+	    (lsn <= OLD_N) != (WAL_WA_SEG(wa) == 1))
+		a->bad = 1;
+	a->expect = lsn + 1;
+	a->count++;
+	return 0;
+}
+
+/* The version of segment seg (bytes 8..11 of its header), or 0. */
+static uint32_t
+seg_ver(uint32_t seg)
+{
+	uint32_t v = 0;
+	char p[300];
+	int fd;
+
+	seg_path(seg, p, sizeof p);
+	if ((fd = open(p, O_RDONLY)) < 0)
+		return 0;
+	if (pread(fd, &v, 4, 8) != 4)
+		v = 0;
+	close(fd);
+	return v;
+}
+
+static void
+t_old(void)
+{
+	struct old_acc a = { 1, 0, 0 };
+	uint8_t f[2600];
+	uint64_t lsn = 0, wa = 0, fl;
+	uint32_t lo, cur, i;
+	char p[300];
+	wal_t *w;
+	int fd, k;
+
+	cleanup();
+	CK(mkdir(g_dir, 0700) == 0);
+	old_seg_write();
+	CK(wal_scan_segs(g_dir, 0, old_cb, &a) == XTC_OK);
+	CK(a.count == OLD_N && !a.bad);
+	/* The append open moves past the old segment before any commit. */
+	w = open_log(1);
+	if (w == NULL)
+		return;
+	wal_seg_range(w, &lo, &cur);
+	CK(lo == 1 && cur == 2);
+	CK(seg_ver(1) == 1 && seg_ver(2) == 2);
+	for (k = 0; k < 3; k++)
+		CK(wal_commit_wa(w, "new-rec", 7, &lsn, &wa) == XTC_OK);
+	CK(lsn == OLD_N + 3 && WAL_WA_SEG(wa) == 2);
+	/* A long stamped frame: a stamp at every 512th byte, and its last
+	 * byte the high byte of the checksum tag (0x43). */
+	memset(f, 0, sizeof f);
+	CK(wal_commit_wa(w, f, 2048, &lsn, &wa) == XTC_OK);
+	wal_close(w);
+	fl = wal_seg_frame_bytes(2048);
+	seg_path(2, p, sizeof p);
+	CK(fl <= sizeof f && (fd = open(p, O_RDONLY)) >= 0);
+	if (fd >= 0) {
+		CK(pread(fd, f, fl, (off_t)WAL_WA_OFF(wa) - WAL_SEG_BODY_AT) ==
+		    (ssize_t)fl);
+		close(fd);
+	}
+	for (i = 0; i < fl; i += 512)
+		CK(f[i] != 0);
+	CK(f[fl - 1] == 0x43);
+	/* Both segments read back whole, each in its own format. */
+	a.expect = 1;
+	a.count = a.bad = 0;
+	CK(wal_scan_segs(g_dir, 0, old_cb, &a) == XTC_OK);
+	CK(a.count == OLD_N + 4 && !a.bad);
+	/* A reopen: no second roll, the next LSN follows. */
+	w = open_log(1);
+	if (w == NULL)
+		return;
+	wal_seg_range(w, &lo, &cur);
+	CK(lo == 1 && cur == 2);
+	CK(wal_commit_wa(w, "new-rec", 7, &lsn, &wa) == XTC_OK);
+	CK(lsn == OLD_N + 5 && WAL_WA_SEG(wa) == 2);
+	wal_close(w);
+	printf("  old: a version 1 segment reads frame for frame; the append "
+	    "open writes on in a version 2 segment, stamped\n");
+}
+
 /* 1 when valgrind runs this process: it preloads its vgpreload_*.so. */
 static int
 under_valgrind(void)
@@ -604,6 +809,7 @@ main(void)
 	t_lsn();
 	t_chain();
 	t_refuse();
+	t_old();
 	cleanup();
 	if (!g_fail)
 		printf("ok test_wal_seg\n");

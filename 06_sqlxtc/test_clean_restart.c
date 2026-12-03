@@ -250,16 +250,14 @@ static off_t
 live_end(int fd)
 {
 	off_t at = WAL_SEG_HDR;
-	uint8_t hdr[12];
 	uint32_t len;
 
 	for (;;) {
-		if (pread(fd, hdr, sizeof hdr, at) != (ssize_t)sizeof hdr)
+		if (pread(fd, &len, 4, at + WAL_SEG_LEN_AT) != 4)
 			return at;
-		memcpy(&len, hdr + 8, 4);
 		if (len == 0 || len > (1u << 24))
 			return at;              /* the preallocated zeros */
-		at += 12 + (off_t)len + 8;
+		at += (off_t)wal_seg_frame_bytes(len);
 	}
 }
 
