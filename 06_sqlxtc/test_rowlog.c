@@ -32,7 +32,7 @@
  *	           a reader never sees a version older than one it saw
  *	           before for the same RID, nor a record of another RID;
  *	  iter     the scan iterator (rl_iter_next) in every model check, and
- *	           under two writers and a back-to-back flusher: each walk
+ *	           under two writers and a flusher: each walk
  *	           returns every RID once, in order, with a version between
  *	           the per-row reads (rl_get) taken before and after it.
  *	Off a loop.
@@ -769,15 +769,25 @@ t_run_window(void)
  * The scan iterator against the per-row lookup, with writers and a
  * flusher running: two threads install ever newer versions (one in five
  * a tombstone) of the rows of table 1 over a manifest, a third flushes
- * the nursery to runs back to back, and two scanners walk the table with
- * rl_iter_next.  Around each walk a scanner reads every RID with rl_get,
- * before and after.  The walk must return rowids in strictly rising
- * order (no row twice), every RID the read before held (no row skipped),
- * and for each a version with a record naming its RID and stamp, no
- * older than the read before and no newer than the read after.
+ * the nursery to a run each time it holds IT_FLUSH_ROWS rows, and two
+ * scanners walk the table with rl_iter_next.  Around each walk a scanner
+ * reads every RID with rl_get, before and after.  The walk must return
+ * rowids in strictly rising order (no row twice), every RID the read
+ * before held (no row skipped), and for each a version with a record
+ * naming its RID and stamp, no older than the read before and no newer
+ * than the read after.
+ *
+ * The flusher waits for IT_FLUSH_ROWS rows so the run count is set by
+ * the workload (at most 2 * IT_OPS / IT_FLUSH_ROWS runs), not by how
+ * fast an fsync is.  Every run holds a descriptor open and nothing
+ * merges runs yet, so flushing back to back made one run per few
+ * installs wherever a flush was cheap (tmpfs, or the writers slowed by
+ * valgrind) and the flush failed with EMFILE (XTC_E_IO) at about 1020
+ * runs under a 1024 descriptor limit.
  */
 #define IT_ROWS 3000
 #define IT_OPS  30000
+#define IT_FLUSH_ROWS 500
 
 static int g_it_stop;
 
@@ -808,6 +818,10 @@ it_flush(void *arg)
 
 	(void)arg;
 	while (!xtc_atomic_load_i32(&g_it_stop, xtc_mo_acquire)) {
+		if (rl_nursery_rows(g_rl) < IT_FLUSH_ROWS) {
+			(void)xtc_thrd_sleep_ns(100 * 1000);
+			continue;
+		}
 		rc = rl_flush(g_rl, fl_boundary, NULL);
 		CK(rc == XTC_OK || rc == XTC_E_NOTFOUND);
 	}
