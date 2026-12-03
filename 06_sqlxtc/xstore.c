@@ -7613,7 +7613,8 @@ xs_wal_log(xstore_ctx_t *cx, uint64_t ts, uint64_t *clsn)
 
 	for (i = 0; i < cx->wn; i++) {
 		uint16_t vl = cx->wbuf[i].deleted ? 0 : (uint16_t)cx->wbuf[i].len;
-		if (!wbuf_is_newest(cx, i))
+		/* planted 238 logs every buffered write, as the engines did */
+		if (!XTC_DST_BUG(XTC_DST_BUG_FIRSTWINS) && !wbuf_is_newest(cx, i))
 			continue;
 		sz += (size_t)XL_HDR_LEN + xl_update_size(vl, 0);
 	}
@@ -7625,7 +7626,7 @@ xs_wal_log(xstore_ctx_t *cx, uint64_t ts, uint64_t *clsn)
 	for (i = 0; i < cx->wn; i++) {
 		xs_wrec_t *w = &cx->wbuf[i];
 		uint16_t vl = w->deleted ? 0 : (uint16_t)w->len;
-		if (!wbuf_is_newest(cx, i))
+		if (!XTC_DST_BUG(XTC_DST_BUG_FIRSTWINS) && !wbuf_is_newest(cx, i))
 			continue;
 		h.type = XL_UPDATE; h.txn_id = ts; h.prev_lsn = 0;
 		memset(&b, 0, sizeof b);
@@ -12139,7 +12140,8 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 	for (i = 0; i < nupd; i++) {
 		xl_hdr_t uh;
 		xl_body_t b;
-		uint32_t at = uo[nupd - 1 - i];
+		uint32_t at = XTC_DST_BUG(XTC_DST_BUG_FIRSTWINS) ? uo[i]
+		    : uo[nupd - 1 - i];   /* planted 238: in frame order */
 		rl = xl_record_len(base + at, len - at);
 		if (xl_parse_update(base + at, (uint32_t)rl, &uh, &b) != XTC_OK ||
 		    b.tableid == XS_STAGE_TID)
