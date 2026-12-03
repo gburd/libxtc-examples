@@ -31,7 +31,9 @@
  *	    frame it lands in stops checking, but whole frames follow it, so
  *	    this is damage at rest and not the torn tail a crash leaves; it
  *	    is refused, twice, with the segment unchanged, rather than the
- *	    log being cut there and the commits after it dropped;
+ *	    log being cut there and the commits after it dropped; the same
+ *	    when every row is a 2048-byte zeroblob, whose frames hold
+ *	    all-zero sectors by content;
  *	  - zero one 512-byte file-aligned sector inside a frame, leaving
  *	    the later frames whole: that is what a power cut inside one
  *	    group-commit write leaves, none of it acknowledged, so the open
@@ -272,16 +274,22 @@ live_end(int fd)
  * refuse, say the damage is inside the log, and change nothing (a second
  * open refuses the same way), after a crash and after a clean close
  * alike.
+ *
+ * `zero` stores a 2048-byte zeroblob in each row instead of text, so
+ * every frame holds 512-byte file-aligned sectors whose bytes are all
+ * zero by content.  The flip in such a frame must still read as damage:
+ * an all-zero sector may only mean "never written" (STORAGE_DESIGN
+ * phase c/d's per-sector marker), not "the row holds zeros".
  */
 static void
-mid_flip(const char *path, int pct)
+mid_flip(const char *path, int pct, int zero)
 {
 	char wal[300], seg[700], sql[300], msg[1024];
 	struct stat a, b;
 	sx_db *h = NULL;
 	off_t live, at;
 	uint8_t byte;
-	int i, fd, k;
+	int i, fd, k, rows = zero ? 400 : 2000;
 
 	t_store_rm(path);
 	snprintf(wal, sizeof wal, "%s-wal", path);
@@ -289,16 +297,20 @@ mid_flip(const char *path, int pct)
 	CK(sx_open(":memory:", &h) == SX_OK);
 	if (h == NULL)
 		return;
-	CK(sx_exec(h, "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) ==
-	    SX_OK);
-	for (i = 0; i < 2000; i++) {
-		snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, '%0100d')",
-		    i, i);
+	CK(sx_exec(h, zero ? "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)" :
+	    "CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)", NULL) == SX_OK);
+	for (i = 0; i < rows; i++) {
+		if (zero)
+			snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, "
+			    "zeroblob(2048))", i);
+		else
+			snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, "
+			    "'%0100d')", i, i);
 		CK(sx_exec(h, sql, NULL) == SX_OK);
 	}
 	sx_close(h);
 	/* A crash, so the whole log is the nursery the open replays: every
-	 * one of the 2000 rows is a frame the flip can orphan. */
+	 * row is a frame the flip can orphan. */
 	sx_storage_abandon();
 
 	snprintf(seg, sizeof seg, "%s/wal-%08u.log", wal, 1u);
@@ -319,8 +331,9 @@ mid_flip(const char *path, int pct)
 		if (rc == SX_OK) {
 			/* The loss this guards against: the log was cut at the
 			 * damaged frame and the commits after it are gone. */
-			printf("  a byte flipped %d%% in: OPENED, serving %d of "
-			    "2000 acknowledged rows\n", pct, count_rows());
+			printf("  a byte flipped %d%% in%s: OPENED, serving %d "
+			    "of %d acknowledged rows\n", pct,
+			    zero ? " (zeroblob rows)" : "", count_rows(), rows);
 			(void)sx_storage_close();
 			break;
 		}
@@ -331,8 +344,8 @@ mid_flip(const char *path, int pct)
 		    b.st_mtim.tv_nsec == a.st_mtim.tv_nsec);
 		if (k == 1)
 			printf("  a byte flipped %d%% into the newest segment's "
-			    "frames: refused twice, the segment unchanged\n",
-			    pct);
+			    "frames%s: refused twice, the segment unchanged\n",
+			    pct, zero ? " (zeroblob rows)" : "");
 	}
 	t_store_rm(path);
 }
@@ -850,9 +863,12 @@ main(void)
 
 	lost_tail(path, 0, 0, "clean close, newest segment lost");
 	lost_tail(path, 1, 1, "crash, the segment of the boundary lost");
-	mid_flip(path, 25);
-	mid_flip(path, 50);
-	mid_flip(path, 75);
+	mid_flip(path, 25, 0);
+	mid_flip(path, 50, 0);
+	mid_flip(path, 75, 0);
+	mid_flip(path, 25, 1);
+	mid_flip(path, 50, 1);
+	mid_flip(path, 75, 1);
 	power_cut(path, 0);
 	power_cut(path, 1);
 	cut_logged(path, 1);
