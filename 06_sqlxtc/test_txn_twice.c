@@ -35,6 +35,17 @@
  *	And the log holds what the commit applied: a transaction that
  *	updates one row 100 times logs no more than two autocommit UPDATEs
  *	of it do.
+ *
+ *	A store that those engines reopened, and then flushed, holds the
+ *	first write for good, and no open can bring the later ones back.
+ *	Their clean close kept the indexes, which name the last write, under
+ *	the index format 3 trust tag.  The fixed engine's first open of such
+ *	a store checks those indexes against the rows before it rebuilds
+ *	them, logs each table that disagrees at ERROR and counts it
+ *	(sx_storage_index_mismatches), and opens.  The last part builds that
+ *	state (the row put back to an earlier write at its own timestamp,
+ *	flushed, the tag rewritten to format 3) and checks the error, and
+ *	that a format 3 store with no such row opens silently.
  *	Off a loop (synchronous log).
  */
 
@@ -44,17 +55,25 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "btnode.h"
+#include "btree.h"
+#include "bufmgr.h"
 #include "engine.h"
+#include "rowlog.h"
 #include "wal.h"
 #include "xlog.h"
 #include "xstore.h"
 #include "xstore_share.h"
 #include "xtc.h"
+#include "xtc_log.h"
 #include "t_tmp.h"
 
 #define FRAMES 256
 #define NPAD   3000
 #define NSTEAL 120         /* 120 x 3000 bytes: past the 256 KiB spill mark */
+/* The index trust tag v2026.11.29 to v2026.12.03 write at a clean close
+ * ("XIDX", index format 3). */
+#define TAG_V3 ((0x58494458ull << 32) | 3u)
 
 static sx_db *g_h;
 
@@ -365,6 +384,149 @@ old_frame(const char *path)
 	CK(sx_storage_close() == SX_OK);
 }
 
+/* The ERROR lines an open writes, through a log sink (they go to the
+ * default logger).  g_err holds the first, g_nerr counts them. */
+static char g_err[1024];
+static int  g_nerr;
+
+static int
+err_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len)
+{
+	(void)user;
+	if (lvl < XTC_LOG_ERROR)
+		return 0;
+	if (g_nerr++ == 0)
+		snprintf(g_err, sizeof g_err, "%.*s", (int)len, buf);
+	return 0;
+}
+
+/* Open path with the ERROR lines captured, and an sx_db on it. */
+static void
+open_logged(const char *path)
+{
+	xtc_log_opts_t o = XTC_LOG_OPTS_INIT;
+	xtc_log_t *log = NULL;
+
+	g_err[0] = '\0';
+	g_nerr = 0;
+	o.floor = XTC_LOG_WARN;
+	o.sink = err_sink;
+	CK(xtc_log_create(&o, &log) == XTC_OK);
+	CK(xtc_log_set_default(log) == XTC_OK);
+	CK(sx_storage_open(path, FRAMES) == SX_OK);
+	(void)xtc_log_drain(log);
+	(void)xtc_log_set_default(NULL);
+	xtc_log_destroy(log);
+	CK(sx_open(":memory:", &g_h) == SX_OK);
+}
+
+/* Rewrite the closed store's index trust tag (superblock word 0) to tag,
+ * the way the engine opens its page file. */
+static void
+set_tag(const char *path, uint64_t tag)
+{
+	bm_opts_t o = BM_OPTS_DEFAULT;
+	bm_t *bm = NULL;
+	bt_t *bt = NULL;
+
+	o.path = path;
+	o.reopen = 1;
+	o.lsn_off = 0;
+	o.cksum_off = BTNODE_CKSUM_OFF;
+	o.cksum = wal_crc32c;
+	CK(bm_create(&o, &bm) == XTC_OK);
+	if (bm == NULL)
+		return;
+	CK(bt_reopen(bm, &bt) == XTC_OK);
+	if (bt != NULL) {
+		CK(bt_get_ext(bt, 0) != 0);         /* the close trusted them */
+		bt_set_ext(bt, 0, tag);
+		CK(bt_write_super(bt) == XTC_OK && bm_sync(bm) == XTC_OK);
+		bt_close(bt);
+	}
+	bm_destroy(bm);
+}
+
+/*
+ * A store a release from v2026.11.29 to v2026.12.03 reopened and flushed
+ * (revert 1), or one with no such row (revert 0), as the fixed engine
+ * first opens it.  The row log holds the reverted row at its own commit
+ * timestamp, as that replay left it, while the indexes the close kept
+ * name the transaction's last write: the open reports the mismatch,
+ * rebuilds the indexes and serves the row as it is.  With nothing
+ * reverted it reports nothing.  The next open trusts the rebuilt
+ * indexes (format 4) and reports nothing either way.
+ */
+static void
+format3(const char *path, int revert)
+{
+	const char *when = revert ? "a reverted format 3 store"
+	    : "a format 3 store";
+	uint8_t rec[16];
+	uint32_t tid = 0;
+	uint64_t r0;
+	rl_ver_t v;
+	int i, n;
+
+	t_store_rm(path);
+	CK(sx_storage_open(path, FRAMES) == SX_OK);
+	CK(sx_open(":memory:", &g_h) == SX_OK);
+	ex("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER)");
+	ex("CREATE INDEX a_v ON a(v)");
+	ex("INSERT INTO a VALUES(1, 0)");
+	ex("BEGIN");
+	for (i = 0; i < 5; i++)
+		ex("UPDATE a SET v = v + 1 WHERE id = 1");
+	ex("COMMIT");
+	if (revert) {
+		rowlog_t *rl = bt_user(sx_storage_bt());
+
+		CK(xstore_table_id(sx_storage_bt(), "a", &tid) == 1);
+		CK(rl != NULL && rl_get(rl, tid, 1, &v, NULL, 0) == 1);
+		rec[0] = 1;
+		n = xstore_rec_put(rec, 1, (int)sizeof rec, XSTORE_C_INT, 1, 0,
+		    NULL, 0);
+		CK(n > 0 && rl != NULL &&
+		    rl_install(rl, tid, 1, v.ts, 0, rec, (uint32_t)n, v.ts) == 1);
+	}
+	CK(sx_storage_checkpoint() == SX_OK);
+	sx_close(g_h);
+	g_h = NULL;
+	CK(sx_storage_close() == SX_OK);
+	set_tag(path, TAG_V3);
+
+	r0 = xstore_index_rebuild_count();
+	open_logged(path);
+	CK(xstore_index_rebuild_count() == r0 + 1);
+	if (revert) {
+		CK(sx_storage_index_mismatches() > 0);
+		CK(g_nerr == 1 && strstr(g_err, "table a: index a_v") != NULL &&
+		    strstr(g_err, "KNOWN_ISSUES") != NULL);
+		want(when, "SELECT v FROM a WHERE id = 1", 1);
+		want(when, "SELECT count(*) FROM a WHERE v = 1", 1);
+		printf("  %s: %s\n", when, g_err);
+	} else {
+		CK(sx_storage_index_mismatches() == 0 && g_nerr == 0);
+		want(when, "SELECT v FROM a WHERE id = 1", 5);
+		want(when, "SELECT count(*) FROM a WHERE v = 5", 1);
+	}
+	if (g_fail)
+		fprintf(stderr, "FAIL %s: %llu mismatches, %d ERROR lines: %s\n",
+		    when, (unsigned long long)sx_storage_index_mismatches(),
+		    g_nerr, g_err);
+	sx_close(g_h);
+	g_h = NULL;
+	CK(sx_storage_close() == SX_OK);
+
+	r0 = xstore_index_rebuild_count();
+	open_logged(path);
+	CK(xstore_index_rebuild_count() == r0);
+	CK(sx_storage_index_mismatches() == 0 && g_nerr == 0);
+	sx_close(g_h);
+	g_h = NULL;
+	CK(sx_storage_close() == SX_OK);
+}
+
 int
 main(void)
 {
@@ -379,6 +541,8 @@ main(void)
 	round_trip(path, 0);
 	round_trip(path, 1);
 	old_frame(path);
+	format3(path, 0);
+	format3(path, 1);
 	(void)sx_shutdown();
 	t_store_rm(path);
 	if (g_fail) {

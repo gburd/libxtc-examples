@@ -61,6 +61,7 @@
 #include "xstore.h"
 
 #include <pthread.h>
+#include <stdarg.h>      /* xs_idx_audit_say */
 #include <stddef.h>      /* offsetof */
 #include <stdint.h>
 #include <stdio.h>
@@ -79,6 +80,7 @@
 #include "xtc_blocking.h"
 #include "xtc_fs.h"
 #include "xtc_io.h"      /* xtc_io_backend_name: no pool threads under sim */
+#include "xtc_log.h"     /* xs_idx_audit_say: the open's ERROR line */
 #include "xtc_proc.h"
 #include "xtc_sync.h"
 #include "sx_dst.h"       /* DST planted bugs (no-op in prod) */
@@ -1812,7 +1814,8 @@ xstore_cat_forget_one(bt_t *bt, const char *name)
  * Otherwise -- a crash, a failed insert, an older format -- every index is
  * rebuilt from the base rows.  Bump XS_IDX_FORMAT whenever the entry
  * encoding (xs_tup_elem, xs_idx_rowkey, the prefix) changes.  Format 2:
- * compact numbers (xs_tup_num).  Format 3: long keys (below).
+ * compact numbers (xs_tup_num).  Format 3: long keys (below).  Format 4:
+ * the same entries, rebuilt once after the replay fix (XS_IDX_TAG_V3).
  *
  * LONG KEYS.  A B-tree key holds at most bt_max_key() = K bytes (497 on
  * 4 KiB pages), and a key tuple is not bounded (a TEXT value takes its
@@ -1868,10 +1871,15 @@ xstore_cat_forget_one(bt_t *bt, const char *name)
  * 0, 0).  A 1.57-format row ("<name>\0<table>\0<col>\0<u>") still
  * parses as a one-column ascending CREATE INDEX.
  * ================================================================== */
-#define XS_IDX_FORMAT     3u            /* index entry encoding version (1: 1.59) */
+#define XS_IDX_FORMAT     4u            /* index entry encoding version (1: 1.59) */
 /* The superblock word a clean close records when the indexes are complete
  * ("XIDX" + the format); xstore_index_open trusts only this value. */
 #define XS_IDX_TRUST_TAG  ((0x58494458ull << 32) | XS_IDX_FORMAT)
+/* Format 3's tag.  Its entries are format 4's; it moved because the
+ * engines that wrote it beside a row log (v2026.11.29 to v2026.12.03)
+ * could reopen a row a transaction wrote twice with its first write,
+ * and kept indexes built from the last (xs_idx_audit). */
+#define XS_IDX_TAG_V3     ((0x58494458ull << 32) | 3u)
 #define XS_IDX_MAX        128           /* in-process index cache size */
 #define XS_IDX_NCOL       16            /* columns per index */
 #define XS_IDX_KMAX       1024          /* >= BT_MAX_KEY on every page size */
@@ -9094,13 +9102,26 @@ xstore_index_trust_tag(bt_t *bt)
 	return unresolved ? 0 : XS_IDX_TRUST_TAG;
 }
 
+/* Index entries the last open's audit found wrong (xs_idx_audit). */
+static uint64_t g_idx_mismatch;
+static void xs_idx_audit(bt_t *bt, uint64_t garbage);
+
 int
 xstore_index_open(bt_t *bt, uint64_t tag, uint64_t garbage, int fresh,
     int workers)
 {
 	int rc;
 	if (bt == NULL) return 0;
+	g_idx_mismatch = 0;
 	xtc_atomic_store_i32(&g_idx_taint, 0, xtc_mo_release);
+	if (!fresh && tag == XS_IDX_TAG_V3) {
+		/* Kept by an affected engine: check, then rebuild below. */
+		xs_idx_dead_forget(bt);
+		if ((rc = xs_idxcat_load(bt)) != XTC_OK)
+			return rc;
+		xs_idx_audit(bt, garbage);
+		xtc_atomic_store_i32(&g_idx_taint, 0, xtc_mo_release);
+	}
 	if (!fresh && tag == XS_IDX_TRUST_TAG && garbage < XS_IDX_GARBAGE_MAX) {
 		xs_idx_dead_forget(bt);
 		xtc_atomic_store_u64(&g_idx_garbage, garbage, xtc_mo_relaxed);
@@ -9131,6 +9152,84 @@ xstore_index_rebuild_count(void)
 }
 
 /*
+ * Check one index against the base: *miss counts live rows whose newest
+ * committed version has no entry, *st entries that version does not
+ * carry.  XTC_OK, or the XTC_E_* code of a read that failed (the counts
+ * are then short).  rec holds XS_VMAX bytes.
+ */
+static int
+xs_idx_check_one(bt_t *bt, const struct xs_idx_ent *ie, uint8_t *rec,
+    uint64_t *miss, uint64_t *st)
+{
+	uint8_t key[XS_IDX_KMAX], kk[XS_IDX_KMAX], pfx[5];
+	xstore_scan_t *s = xstore_scan_open(bt, ie->table, 0, 0, 0, 0, 0);
+	bt_cursor_t *cur = NULL;
+	int64_t rowid; const uint8_t *r; int rlen;
+	uint16_t vl;
+	int kl, rl, step = 0, rc, err = 0;
+
+	if (s == NULL) err = XTC_E_NOMEM;
+	while (s != NULL &&
+	    (step = xstore_scan_next(s, &rowid, &r, &rlen)) == 1) {
+		kl = xs_idx_rowkey(&ie->rt, r, rlen, rowid, 1, key,
+		    (int)sizeof key, NULL);
+		rc = kl < 0 ? XTC_E_NOTFOUND :
+		    bt_lookup(bt, key, (uint16_t)kl, kk, 0, &vl);
+		if (rc == XTC_E_NOTFOUND)
+			(*miss)++;
+		else if (rc != XTC_OK)
+			err = rc;     /* unread: not "missing" */
+	}
+	if (step < 0) err = XTC_E_IO;
+	xstore_scan_close(s);
+	(void)xs_idx_prefix(ie->rt.idx_id, pfx);
+	if ((rc = bt_cursor_open(bt, pfx, 5, &cur)) != XTC_OK)
+		return rc;
+	for (;;) {
+		const void *k = NULL, *vv = NULL; uint16_t klen = 0, vlen = 0;
+		int64_t rid;
+		rc = bt_cursor_next(cur, &k, &klen, &vv, &vlen);
+		if (rc != XTC_OK && rc != XTC_E_NOTFOUND) err = rc;
+		if (rc != XTC_OK || klen < 13 || memcmp(k, pfx, 5) != 0)
+			break;
+		memcpy(key, k, klen);
+		kl = klen;
+		rid = (int64_t)(xs_get_be64(key + kl - 8) ^ 0x8000000000000000ull);
+		bt_cursor_park(cur);
+		rl = xs_read_rec(bt, ie->rt.tableid, rid, rec, XS_VMAX);
+		if (rl < 0) err = rl;
+		if (rl <= 0 || xs_idx_rowkey(&ie->rt, rec, rl, rid, 1, kk,
+		    (int)sizeof kk, NULL) != kl || memcmp(kk, key, (size_t)kl) != 0)
+			(*st)++;
+		if ((rc = bt_cursor_resume(cur)) != XTC_OK) {
+			err = rc;
+			break;
+		}
+	}
+	bt_cursor_close(cur);
+	return err;
+}
+
+/* The cached indexes of `bt` that resolved, copied into a new array:
+ * *n of them (0 and NULL when out of memory). */
+static struct xs_idx_ent *
+xs_idx_snapshot(bt_t *bt, int *n)
+{
+	struct xs_idx_ent *snap = malloc(sizeof *snap * XS_IDX_MAX);
+	int i;
+
+	*n = 0;
+	if (snap == NULL)
+		return NULL;
+	xs_cat_lock();
+	for (i = 0; i < g_idx_n && *n < XS_IDX_MAX; i++)
+		if (g_idx[i].bt == bt && g_idx[i].rt.tableid != 0)
+			snap[(*n)++] = g_idx[i];
+	xs_cat_unlock();
+	return snap;
+}
+
+/*
  * Check every cached index of `bt` against the base: *missing counts live
  * rows whose newest committed version has no entry (a seek or a UNIQUE
  * check would miss the row), *stale counts entries the row's newest
@@ -9142,70 +9241,123 @@ int
 xstore_index_check(bt_t *bt, uint64_t *missing, uint64_t *stale)
 {
 	struct xs_idx_ent *snap;
-	uint8_t key[XS_IDX_KMAX], kk[XS_IDX_KMAX], pfx[5];
-	uint8_t *rec = NULL;
-	int ns = 0, i, kl, rl, step = 0, rc, err = 0;
+	uint8_t *rec;
 	uint64_t miss = 0, st = 0;
+	int ns = 0, i, rc, err = 0;
+
 	if (bt == NULL) return 0;
-	snap = malloc(sizeof *snap * XS_IDX_MAX);
+	snap = xs_idx_snapshot(bt, &ns);
 	rec = malloc(XS_VMAX);
 	if (snap == NULL || rec == NULL) { free(snap); free(rec); return 0; }
-	xs_cat_lock();
-	for (i = 0; i < g_idx_n && ns < XS_IDX_MAX; i++)
-		if (g_idx[i].bt == bt && g_idx[i].rt.tableid != 0)
-			snap[ns++] = g_idx[i];
-	xs_cat_unlock();
-	for (i = 0; i < ns; i++) {
-		xstore_scan_t *s = xstore_scan_open(bt, snap[i].table, 0, 0, 0, 0, 0);
-		bt_cursor_t *cur = NULL;
-		int64_t rowid; const uint8_t *r; int rlen;
-		uint16_t vl;
-		if (s == NULL) err = XTC_E_NOMEM;
-		while (s != NULL &&
-		    (step = xstore_scan_next(s, &rowid, &r, &rlen)) == 1) {
-			kl = xs_idx_rowkey(&snap[i].rt, r, rlen, rowid, 1, key,
-			    (int)sizeof key, NULL);
-			rc = kl < 0 ? XTC_E_NOTFOUND :
-			    bt_lookup(bt, key, (uint16_t)kl, kk, 0, &vl);
-			if (rc == XTC_E_NOTFOUND)
-				miss++;
-			else if (rc != XTC_OK)
-				err = rc;     /* unread: not "missing" */
-		}
-		if (step < 0) err = XTC_E_IO;
-		xstore_scan_close(s);
-		(void)xs_idx_prefix(snap[i].rt.idx_id, pfx);
-		if ((rc = bt_cursor_open(bt, pfx, 5, &cur)) != XTC_OK) {
+	for (i = 0; i < ns; i++)
+		if ((rc = xs_idx_check_one(bt, &snap[i], rec, &miss, &st)) != XTC_OK)
 			err = rc;
-			continue;
-		}
-		for (;;) {
-			const void *k = NULL, *vv = NULL; uint16_t klen = 0, vlen = 0;
-			int64_t rid;
-			rc = bt_cursor_next(cur, &k, &klen, &vv, &vlen);
-			if (rc != XTC_OK && rc != XTC_E_NOTFOUND) err = rc;
-			if (rc != XTC_OK || klen < 13 || memcmp(k, pfx, 5) != 0)
-				break;
-			memcpy(key, k, klen);
-			kl = klen;
-			rid = (int64_t)(xs_get_be64(key + kl - 8) ^ 0x8000000000000000ull);
-			bt_cursor_park(cur);
-			rl = xs_read_rec(bt, snap[i].rt.tableid, rid, rec, XS_VMAX);
-			if (rl < 0) err = rl;
-			if (rl <= 0 || xs_idx_rowkey(&snap[i].rt, rec, rl, rid, 1, kk,
-			    (int)sizeof kk, NULL) != kl || memcmp(kk, key, (size_t)kl) != 0)
-				st++;
-			if ((rc = bt_cursor_resume(cur)) != XTC_OK) {
-				err = rc;
-				break;
-			}
-		}
-		bt_cursor_close(cur);
-	}
 	free(snap); free(rec);
 	if (missing) *missing = miss;
 	if (stale) *stale = st;
 	return err != 0 ? err : ns;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static void xs_idx_audit_say(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+#endif
+
+/* At ERROR on the default logger, or on stderr when there is none. */
+static void
+xs_idx_audit_say(const char *fmt, ...)
+{
+	va_list ap;
+	xtc_log_t *log = xtc_log_default();
+
+	va_start(ap, fmt);
+	if (log != NULL)
+		xtc_log_vwrite(log, XTC_LOG_ERROR, fmt, ap);
+	else {
+		vfprintf(stderr, fmt, ap);
+		fputc('\n', stderr);
+	}
+	va_end(ap);
+}
+
+/* One index's result in xs_idx_audit. */
+struct xs_idx_tally { uint64_t miss, st; int rc; };
+
+/*
+ * Report the index entries that disagree with their rows, on a store
+ * whose indexes the clean close of an engine from v2026.11.29 to
+ * v2026.12.03 kept (XS_IDX_TAG_V3).  Such an engine could reopen a row
+ * that one transaction wrote more than once with its first write while
+ * the indexes kept the last write's entries, and a flush in that session
+ * made the first write permanent.  The entries still name the last
+ * write: an entry missing for a row, or more stale entries than the
+ * close counted (garbage), points at a row that went back.  Logged at
+ * ERROR for every index that disagrees; the count is kept for
+ * xstore_index_mismatches.  The rows cannot be repaired from here (the
+ * later writes are no longer in the store), and the store still opens:
+ * its other rows are good, and hiding them would not help.  A row that
+ * no index covers leaves no evidence and is not found.
+ */
+static void
+xs_idx_audit(bt_t *bt, uint64_t garbage)
+{
+	struct xs_idx_ent *snap;
+	struct xs_idx_tally *t;
+	uint64_t tm = 0, ts = 0;
+	uint8_t *rec;
+	int ns = 0, i, bad = 0;
+
+	/* Check every index first: the close counted its stale entries for
+	 * all of them together, so one index's count says nothing alone. */
+	snap = xs_idx_snapshot(bt, &ns);
+	rec = malloc(XS_VMAX);
+	t = calloc(XS_IDX_MAX, sizeof *t);
+	if (snap == NULL || rec == NULL || t == NULL) {
+		free(snap); free(rec); free(t);
+		g_idx_mismatch = 1;
+		xs_idx_audit_say("sqlxtc: out of memory checking the indexes "
+		    "a v2026.11.29 to v2026.12.03 close kept: the store may "
+		    "hold rows reverted to an earlier write by that release's "
+		    "multi-write defect (KNOWN_ISSUES, FIXED 2.7.0)");
+		return;
+	}
+	for (i = 0; i < ns; i++) {
+		t[i].rc = xs_idx_check_one(bt, &snap[i], rec, &t[i].miss,
+		    &t[i].st);
+		tm += t[i].miss;
+		ts += t[i].st;
+		bad |= t[i].rc != XTC_OK;
+	}
+	/* Missing entries never come from a clean close; stale ones do, up
+	 * to its count.  An index that could not be read counts as one. */
+	g_idx_mismatch = tm + (ts > garbage ? ts - garbage : 0);
+	if (bad && g_idx_mismatch == 0)
+		g_idx_mismatch = 1;
+	for (i = 0; g_idx_mismatch > 0 && i < ns; i++) {
+		if (t[i].rc != XTC_OK)
+			xs_idx_audit_say("sqlxtc: table %s: index %s could not "
+			    "be checked for rows reverted by the v2026.11.29 to "
+			    "v2026.12.03 multi-write defect (KNOWN_ISSUES, FIXED "
+			    "2.7.0): error %d", snap[i].table, snap[i].name,
+			    t[i].rc);
+		else if (t[i].miss > 0 || t[i].st > 0)
+			xs_idx_audit_say("sqlxtc: table %s: index %s has %llu "
+			    "rows with no entry and %llu entries no row carries: "
+			    "the table may hold rows reverted to an earlier write "
+			    "by the v2026.11.29 to v2026.12.03 multi-write defect, "
+			    "which 2.7.0 cannot undo (KNOWN_ISSUES, FIXED 2.7.0); "
+			    "its indexes are rebuilt from the rows as they are",
+			    snap[i].table, snap[i].name,
+			    (unsigned long long)t[i].miss,
+			    (unsigned long long)t[i].st);
+	}
+	free(snap); free(rec); free(t);
+}
+
+uint64_t
+xstore_index_mismatches(void)
+{
+	return g_idx_mismatch;
 }
 
 int

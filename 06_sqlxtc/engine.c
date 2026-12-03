@@ -786,6 +786,12 @@ sx_storage_cksum_rebuilds(void)
 	return g_cksum_rebuilds;
 }
 
+uint64_t
+sx_storage_index_mismatches(void)
+{
+	return xstore_index_mismatches();
+}
+
 /* WAL segment size (wal_opts_t.segment_bytes): sx_storage_set_segment. */
 static uint64_t g_seg_bytes = 64ull << 20;
 
