@@ -7587,12 +7587,15 @@ xs_sync(xsql_vtab *pv)
 /*
  * Serialize the transaction's buffered versions into one WAL record and
  * make it DURABLE before any of them touch the B-tree.  The record is a
- * run of XL_UPDATE sub-records (one per buffered version) followed by an
- * XL_COMMIT, all sharing this transaction's commit timestamp as txn_id;
- * see xlog.h.  Packing the whole transaction into one WAL frame keeps it
- * atomically durable with a single fsync (group commit), exactly the
- * NO-STEAL discipline: a crash either has the complete frame (redo it)
- * or not (nothing reached the B-tree, nothing to undo).
+ * run of XL_UPDATE sub-records followed by an XL_COMMIT, all sharing
+ * this transaction's commit timestamp as txn_id; see xlog.h.  A row the
+ * transaction wrote more than once gets one sub-record, its last write:
+ * exactly the version the commit applies (wbuf_is_newest).  Its earlier
+ * writes carry the same timestamp, so no replay could tell them from
+ * the last one by it.  Packing the whole transaction into one WAL frame
+ * keeps it atomically durable with a single fsync (group commit),
+ * exactly the NO-STEAL discipline: a crash either has the complete frame
+ * (redo it) or not (nothing reached the B-tree, nothing to undo).
  *
  * Logging before applying is what lets recovery redo the commit from the
  * log (idempotent -- version keys (rowid, ~commit_ts) are immutable).
@@ -7610,6 +7613,8 @@ xs_wal_log(xstore_ctx_t *cx, uint64_t ts, uint64_t *clsn)
 
 	for (i = 0; i < cx->wn; i++) {
 		uint16_t vl = cx->wbuf[i].deleted ? 0 : (uint16_t)cx->wbuf[i].len;
+		if (!wbuf_is_newest(cx, i))
+			continue;
 		sz += (size_t)XL_HDR_LEN + xl_update_size(vl, 0);
 	}
 	*clsn = 0;
@@ -7620,6 +7625,8 @@ xs_wal_log(xstore_ctx_t *cx, uint64_t ts, uint64_t *clsn)
 	for (i = 0; i < cx->wn; i++) {
 		xs_wrec_t *w = &cx->wbuf[i];
 		uint16_t vl = w->deleted ? 0 : (uint16_t)w->len;
+		if (!wbuf_is_newest(cx, i))
+			continue;
 		h.type = XL_UPDATE; h.txn_id = ts; h.prev_lsn = 0;
 		memset(&b, 0, sizeof b);
 		b.tableid = w->tableid; b.rowid = w->rowid; b.commit_ts = ts;
@@ -12069,7 +12076,8 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 {
 	struct xs_nreplay *r = user;
 	const uint8_t *base = rec;
-	uint32_t off = 0;
+	uint32_t off = 0, *uo;
+	size_t i, nupd = 0;
 	int committed = 0, rl, rc;
 	xl_hdr_t h;
 
@@ -12094,6 +12102,8 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 			break;
 		if (h.type == XL_COMMIT)
 			committed = 1;
+		if (h.type == XL_UPDATE)
+			nupd++;
 		if (h.type == XL_CHECKPOINT) {
 			uint64_t clk, start;
 			if (xl_parse_checkpoint(base + off, (uint32_t)rl, &clk,
@@ -12102,22 +12112,43 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 		}
 		off += (uint32_t)rl;
 	}
-	if (!committed)
+	if (!committed || nupd == 0)
 		return 0;
+	/*
+	 * Install the updates LAST FIRST.  Every record of a commit carries
+	 * its one timestamp, and the engines released with the row log
+	 * logged each write of a row the transaction wrote more than once,
+	 * in order, while they applied only the last (xs_wal_log now logs
+	 * the last alone).  Installed last first, the row's last record goes
+	 * in and its earlier ones meet a version of the same timestamp,
+	 * which RL_NEWER refuses.  A frame with one record per row installs
+	 * the same either way.
+	 */
+	if ((uo = malloc(nupd * sizeof *uo)) == NULL) {
+		r->rc = XTC_E_NOMEM;
+		return 1;
+	}
+	nupd = 0;
 	for (off = 0; off < len; off += (uint32_t)rl) {
-		xl_hdr_t uh;
-		xl_body_t b;
 		if ((rl = xl_record_len(base + off, len - off)) <= 0 ||
 		    xl_parse_hdr(base + off, (uint32_t)rl, &h) != XTC_OK)
 			break;
-		if (h.type != XL_UPDATE ||
-		    xl_parse_update(base + off, (uint32_t)rl, &uh, &b) != XTC_OK ||
+		if (h.type == XL_UPDATE)
+			uo[nupd++] = off;
+	}
+	for (i = 0; i < nupd; i++) {
+		xl_hdr_t uh;
+		xl_body_t b;
+		uint32_t at = uo[nupd - 1 - i];
+		rl = xl_record_len(base + at, len - at);
+		if (xl_parse_update(base + at, (uint32_t)rl, &uh, &b) != XTC_OK ||
 		    b.tableid == XS_STAGE_TID)
 			continue;
 		rc = rl_install(r->rl, b.tableid, b.rowid, b.commit_ts,
 		    b.flags & XS_F_DELETED ? RL_F_DELETED : 0, b.redo,
 		    b.redo_len, RL_NEWER);
 		if (rc < 0) {
+			free(uo);
 			r->rc = rc;
 			return 1;
 		}
@@ -12125,6 +12156,7 @@ xs_nreplay_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
 		if (b.commit_ts > r->max_ts)
 			r->max_ts = b.commit_ts;
 	}
+	free(uo);
 	return 0;
 }
 
