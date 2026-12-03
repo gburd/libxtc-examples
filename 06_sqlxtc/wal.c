@@ -70,8 +70,12 @@
  * which hold exactly one block start (a stamp).  That is what lets the
  * open read an all-zero share as a sector the write never reached
  * (wal_tail_is_torn).  The checksum is over the unstamped bytes, and the
- * reader checks every stamp besides, so a frame checks only when each of
- * its bytes is the one the writer wrote.
+ * reader checks every stamp besides.  It must: a frame of a zero BLOB
+ * whose middle sector a torn write never reached reads back with the
+ * right data and only its stamp missing, and accepted, it would sit in
+ * the log with an all-zero share, where a later flipped bit in it would
+ * read as a tear.  One flipped bit cannot zero a share (WAL_STAMP has
+ * four bits set, the tag byte three).
  * One-file logs (segment_bytes 0) have no header to carry a version and
  * keep the plain frame.
  */
@@ -130,13 +134,12 @@ wal_trl_put(uint8_t *trl, uint64_t crc, int stamped)
 /* A sink for a frame's bytes, in order: 1, or 0 to stop (a failed write). */
 typedef int (*wal_put_fn)(void *ctx, const void *src, size_t n);
 
-/* Emit the stamped image of the frame (hdr, body, trl) through put: 1, or
- * 0 if put stopped. */
+/* Emit the stamped image of the frame (hdr, body, trl) through put, with
+ * `stamp` as the stamp byte: 1, or 0 if put stopped. */
 static int
 wal_stamp_emit(const uint8_t *hdr, const void *body, uint32_t len,
-    const uint8_t *trl, wal_put_fn put, void *ctx)
+    const uint8_t *trl, uint8_t stamp, wal_put_fn put, void *ctx)
 {
-	static const uint8_t stamp = WAL_STAMP;
 	const uint8_t *src[3] = { hdr, body, trl }, *p;
 	size_t n[3] = { WAL_REC_HDR, len, WAL_REC_CRC }, room = 0, k;
 	int i;
@@ -609,7 +612,9 @@ wal_st_blocks(struct wal_st *s, const uint8_t *f, size_t n)
 
 	for (i = 0; i < n; i += WAL_STAMP_RUN + 1u) {
 		k = n - i < WAL_STAMP_RUN + 1u ? n - i : WAL_STAMP_RUN + 1u;
+#if !XTC_DST_BUG(XTC_DST_BUG_STAMPSKIP)  /* planted bug: stamps unchecked */
 		s->badstamp |= f[i] != WAL_STAMP;
+#endif
 		if (k > 1)
 			wal_st_bytes(s, f + i + 1, k - 1);
 	}
@@ -1473,6 +1478,9 @@ wal_tail_is_torn(int fd, int stamped, off_t off, uint64_t last, off_t fsize,
 				continue;
 			/* A stamped frame's LSN follows its first stamp. */
 			h = at + (off_t)i - (stamped ? 1 : 0);
+#if XTC_DST_BUG(XTC_DST_BUG_TORNPLAIN)   /* planted bug: searched as plain */
+			h = at + (off_t)i;
+#endif
 			if (h >= off && wal_frame_ok(fd, h, fsize, stamped,
 			    &lsn, &len) && lsn == next) {
 				if (gap_at != NULL)
@@ -1852,7 +1860,8 @@ wal_open(const wal_opts_t *opts, wal_t **out)
 	 * stamp: its frames are read, but this build writes only stamped
 	 * frames, so the first one goes to a new segment.  The roll writes
 	 * no frame; a failed one fails the open. */
-	if (w->seg_bytes != 0 && !w->stamped) {
+	if (w->seg_bytes != 0 && !w->stamped &&
+	    !XTC_DST_BUG(XTC_DST_BUG_V1APPEND)) {  /* planted: append to v1 */
 		w->stamped = 1;
 		if (wal_roll(w) != XTC_OK) {
 			wal_close(w);
@@ -1967,7 +1976,8 @@ wal_ring_frame(wal_t *w, uint64_t start, const uint8_t *hdr,
 		wal_buggify_yield("wal.append.copy_yield");
 		k.w = w;
 		k.pos = start;
-		(void)wal_stamp_emit(hdr, record, len, trl, wal_ring_sink_put, &k);
+		(void)wal_stamp_emit(hdr, record, len, trl, WAL_STAMP,
+		    wal_ring_sink_put, &k);
 		return;
 	}
 	ring_put(w, start, hdr, WAL_REC_HDR);
@@ -2370,8 +2380,14 @@ static int
 wal_big_frame(wal_t *w, struct wal_big_sink *k, const uint8_t *hdr,
     const void *record, uint32_t len, const uint8_t *trl)
 {
+	uint8_t stamp = WAL_STAMP;
+
+#if XTC_DST_BUG(XTC_DST_BUG_STAMPBIG)    /* planted bug: big frames unstamped */
+	stamp = 0;
+#endif
 	if (w->stamped)
-		return wal_stamp_emit(hdr, record, len, trl, wal_big_sink_put, k);
+		return wal_stamp_emit(hdr, record, len, trl, stamp,
+		    wal_big_sink_put, k);
 	return wal_big_put(w, &k->fill, &k->at, hdr, WAL_REC_HDR) &&
 	    wal_big_put(w, &k->fill, &k->at, record, len) &&
 	    wal_big_put(w, &k->fill, &k->at, trl, WAL_REC_CRC);
