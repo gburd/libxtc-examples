@@ -89,6 +89,11 @@ typedef struct wal_opts {
 	                            * not read: no replay from check_from
 	                            * reads them, so their damage can hide no
 	                            * commit.  0: from the oldest. */
+	int         defer_upgrade; /* segmented append only: 1 leaves a
+	                            * version 1 newest segment as it is, and
+	                            * the caller must call wal_upgrade before
+	                            * the first commit; 0 starts the version 2
+	                            * segment in wal_open (wal_upgrade). */
 } wal_opts_t;
 
 typedef struct wal_stats {
@@ -321,6 +326,16 @@ void wal_seg_range(wal_t *w, uint32_t *lo, uint32_t *cur);
  * the boundary allows, first).  For tests and a clean close that wants
  * the retention applied; XTC_E_INVAL on a one-file log. */
 int  wal_roll(wal_t *w);
+
+/* When the newest segment is a version 1 one (a build before the stamp),
+ * start a version 2 segment, since this build writes only stamped
+ * frames: XTC_OK, or the roll's error.  XTC_OK and nothing done for a
+ * version 2 log or a one-file log.  wal_open does it unless
+ * wal_opts_t.defer_upgrade asked it not to; a caller that defers does it
+ * once nothing below it can still refuse the open, so a crash in the
+ * roll cannot leave behind a log its own records disagree with (sqlxtc's
+ * clean-close tail, written before the roll, names the old end). */
+int  wal_upgrade(wal_t *w);
 
 /*
  * Replay a segmented log in <dir> from the segment holding from_wa (0:

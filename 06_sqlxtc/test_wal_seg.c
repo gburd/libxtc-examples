@@ -815,6 +815,7 @@ t_old(void)
 	uint64_t lsn = 0, wa = 0, fl;
 	uint32_t lo, cur, i;
 	char p[300];
+	wal_opts_t wo;
 	wal_t *w;
 	int fd, k;
 
@@ -823,6 +824,31 @@ t_old(void)
 	old_seg_write();
 	CK(wal_scan_segs(g_dir, 0, old_cb, &a) == XTC_OK);
 	CK(a.count == OLD_N && !a.bad);
+	/* An open that defers the upgrade writes nothing: the old segment
+	 * stays the newest, until wal_upgrade moves past it. */
+	memset(&wo, 0, sizeof wo);
+	wo.path = g_dir;
+	wo.append = 1;
+	wo.segment_bytes = SEG_BYTES;
+	wo.defer_upgrade = 1;
+	CK(wal_open(&wo, &w) == XTC_OK);
+	if (w == NULL)
+		return;
+	wal_seg_range(w, &lo, &cur);
+	CK(lo == 1 && cur == 1);
+	seg_path(2, p, sizeof p);
+	CK(access(p, F_OK) != 0);
+	CK(wal_upgrade(w) == XTC_OK);
+	wal_seg_range(w, &lo, &cur);
+	CK(lo == 1 && cur == 2);
+	CK(seg_ver(1) == 1 && seg_ver(2) == 2);
+	CK(wal_upgrade(w) == XTC_OK);           /* a version 2 log: nothing */
+	wal_seg_range(w, &lo, &cur);
+	CK(cur == 2);
+	wal_close(w);
+	cleanup();
+	CK(mkdir(g_dir, 0700) == 0);
+	old_seg_write();
 	/* The append open moves past the old segment before any commit. */
 	w = open_log(1);
 	if (w == NULL)
@@ -865,7 +891,8 @@ t_old(void)
 	CK(lsn == OLD_N + 5 && WAL_WA_SEG(wa) == 2);
 	wal_close(w);
 	printf("  old: a version 1 segment reads frame for frame; the append "
-	    "open writes on in a version 2 segment, stamped\n");
+	    "open writes on in a version 2 segment, stamped; a deferred "
+	    "upgrade writes nothing until wal_upgrade\n");
 }
 
 /* 1 when valgrind runs this process: it preloads its vgpreload_*.so. */

@@ -1000,6 +1000,11 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	 * it to the end: below it the segments wait for retention, and no
 	 * recovery reads them, so the chain check starts there too. */
 	wo.check_from = rl_boundary(rl);
+	/* A log a build before the stamp wrote moves to a version 2 segment
+	 * only below, once the page file no longer says "clean": the roll
+	 * moves the log's end past the clean close's SX_SUP_TAIL, and a
+	 * crash between the two would leave a store this check refuses. */
+	wo.defer_upgrade = 1;
 	if (wal_open(&wo, &g_xwal) != XTC_OK) {
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
@@ -1027,6 +1032,10 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	} else if (bm_truncate(g_xbm) != XTC_OK ||
 	    bt_open(g_xbm, &g_xbt) != XTC_OK) {
 		/* A fresh page file: it starts empty. */
+		sx_storage_open_fail(rl);
+		return SX_ERROR;
+	}
+	if (wal_upgrade(g_xwal) != XTC_OK) {
 		sx_storage_open_fail(rl);
 		return SX_ERROR;
 	}

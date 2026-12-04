@@ -1939,20 +1939,29 @@ wal_open(const wal_opts_t *opts, wal_t **out)
 		(void)xtc_blocking_run(wal_dio_job, w, &(int){ 0 });
 	else
 		wal_dio_setup(w);
-	/* The newest segment is a version 1 one, from a build before the
-	 * stamp: its frames are read, but this build writes only stamped
-	 * frames, so the first one goes to a new segment.  The roll writes
-	 * no frame; a failed one fails the open. */
-	if (w->seg_bytes != 0 && !w->stamped &&
-	    !XTC_DST_BUG(XTC_DST_BUG_V1APPEND)) {  /* planted: append to v1 */
-		w->stamped = 1;
-		if (wal_roll(w) != XTC_OK) {
-			wal_close(w);
-			return XTC_E_IO;
-		}
+	/* A failed upgrade fails the open; a deferred one is the caller's
+	 * (wal_upgrade). */
+	if (!opts->defer_upgrade && wal_upgrade(w) != XTC_OK) {
+		wal_close(w);
+		return XTC_E_IO;
 	}
 	*out = w;
 	return XTC_OK;
+}
+
+/*
+ * The newest segment is a version 1 one, from a build before the stamp:
+ * its frames are read, but this build writes only stamped frames, so the
+ * first one goes to a new segment.  The roll writes no frame.
+ */
+int
+wal_upgrade(wal_t *w)
+{
+	if (w == NULL || w->seg_bytes == 0 || w->stamped ||
+	    XTC_DST_BUG(XTC_DST_BUG_V1APPEND))     /* planted: append to v1 */
+		return XTC_OK;
+	w->stamped = 1;
+	return wal_roll(w);
 }
 
 void
