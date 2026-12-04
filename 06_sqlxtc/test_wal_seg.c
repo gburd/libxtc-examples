@@ -20,6 +20,12 @@
  *	             complete frame, a torn tail of the newest segment is
  *	             dropped, and a newest segment with no header (a roll
  *	             that crashed after its create) is removed;
+ *	  pre        the next segment is made ahead of its roll: a commit
+ *	             that fills a segment rolls into it, the roll leaves
+ *	             the unlinks the release allows to the step after it,
+ *	             and a crash while it is unused (with a torn frame at
+ *	             the end of the segment before it) reopens past the
+ *	             last complete frame, removing it;
  *	  lsn        the LSN never restarts: not after a release at the log
  *	             end plus a roll, a reopen and another roll (no segment
  *	             holds a frame), and not after a crash between a roll's
@@ -395,6 +401,88 @@ t_lsn(void)
 	    "released\n");
 }
 
+/* Commit 3000-byte records until one lands in segment `seg`; the last
+ * LSN and address in *lsn, *wa. */
+static void
+fill_to(wal_t *w, uint32_t seg, uint64_t *lsn, uint64_t *wa)
+{
+	static char rec[3000];
+	int i;
+
+	memset(rec, 'p', sizeof rec);
+	for (i = 0; i < 1000 && WAL_WA_SEG(*wa) < seg; i++)
+		CK(wal_commit_wa(w, rec, sizeof rec, lsn, wa) == XTC_OK);
+}
+
+/* The size of segment seg's file, or -1 if it is not there. */
+static long
+seg_size(uint32_t seg)
+{
+	char p[300];
+	struct stat sb;
+
+	seg_path(seg, p, sizeof p);
+	return stat(p, &sb) == 0 ? (long)sb.st_size : -1;
+}
+
+static void
+t_pre(void)
+{
+	struct scan_acc a = { 0, 0, 0, 0 };
+	static char blank[2 * WAL_SEG_HDR];
+	uint8_t torn[16];
+	uint64_t lsn = 0, wa = 0, lsn1 = 0, wa1 = 0, next;
+	uint32_t lo, cur;
+	char p[300];
+	wal_t *w;
+	int fd;
+
+	memset(g_wa, 0, sizeof g_wa);
+	w = open_log(0);
+	if (w == NULL)
+		return;
+	/* A roll on the commit path makes the next segment after it: no
+	 * header yet, zeros through the first frame's block. */
+	fill_to(w, 2, &lsn, &wa);
+	CK(WAL_WA_SEG(wa) == 2 && seg_size(3) == (long)sizeof blank);
+	/* That roll is a switch to it; the unlinks the release allows run
+	 * in the step after the roll, not in it. */
+	wal_set_release(w, WAL_WA(2, 0));
+	fill_to(w, 3, &lsn, &wa);
+	wal_seg_range(w, &lo, &cur);
+	CK(cur == 3 && lo == 2 && seg_size(1) < 0 && seg_size(4) > 0);
+	/* A crash now: the made segment 4 is unused, and segment 3 ends in
+	 * a frame whose write was cut short.  wal_close removes segment 4,
+	 * so it is put back as the crash leaves it. */
+	CK(wal_commit_wa(w, "last", 4, &lsn, &wa) == XTC_OK);
+	wal_close(w);
+	CK(seg_size(4) < 0);
+	seg_path(4, p, sizeof p);
+	CK((fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0 &&
+	    write(fd, blank, sizeof blank) == (ssize_t)sizeof blank);
+	close(fd);
+	seg_path(3, p, sizeof p);
+	next = lsn + 1;
+	memcpy(torn, &next, 8);
+	memcpy(torn + 8, "\x40\0\0\0junk", 8);
+	CK((fd = open(p, O_RDWR)) >= 0 &&
+	    pwrite(fd, torn, sizeof torn, (off_t)WAL_WA_OFF(wa) + 4 + 8) ==
+	    (ssize_t)sizeof torn);
+	close(fd);
+	/* Recovery and the append open both read segment 3 as the end. */
+	CK(wal_scan_segs(g_dir, 0, scan_cb, &a) == XTC_OK && !a.bad);
+	CK(a.expect == lsn + 1);
+	w = open_log(1);
+	if (w == NULL)
+		return;
+	CK(seg_size(4) < 0);
+	CK(wal_commit_wa(w, "after", 5, &lsn1, &wa1) == XTC_OK);
+	CK(lsn1 == lsn + 1 && wa1 == wa + 4 + 8 + 12);
+	wal_close(w);
+	printf("  pre: a roll switches to a segment made ahead of it, unlinks "
+	    "follow it; an unused one is removed at reopen\n");
+}
+
 static int
 count_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len, void *u)
 {
@@ -601,6 +689,7 @@ main(void)
 	run_group(4, "4-loop executor");
 	t_big_and_release();
 	t_reopen();
+	t_pre();
 	t_lsn();
 	t_chain();
 	t_refuse();

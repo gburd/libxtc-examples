@@ -51,6 +51,8 @@
 
 /* The message that stops the writer proc. */
 #define WAL_KIND_STOP    'S'
+/* The message that asks the writer proc to run wal_bg_job. */
+#define WAL_KIND_PRE     'P'
 
 #define WAL_REC_HDR      12u     /* on-disk per-record header: u64 lsn + u32 len */
 #define WAL_REC_CRC      8u      /* on-disk per-record trailer: u64 checksum */
@@ -519,7 +521,8 @@ struct wal {
 	 * oldest segment still on disk, release the retention boundary (a
 	 * wa: segments below WAL_WA_SEG(release) may go).  All of these
 	 * change only at open and in wal_roll, which holds the leadership
-	 * and the direct flag, so a writer sees them stable. */
+	 * and the direct flag, so a writer sees them stable; seg_lo also
+	 * rises in wal_bg_job (under res_mu), which a roll never overlaps. */
 	uint64_t   seg_bytes;
 	uint32_t   seg;
 	uint32_t   seg_lo;
@@ -579,7 +582,32 @@ struct wal {
 	uint64_t s_bytes;
 	uint64_t s_maxbatch;
 	uint64_t s_failed;            /* commits refused by a failed log write */
+
+	/* The background segment step (wal_bg_job): the deferred unlinks
+	 * and the next segment, created ahead of its roll.  pre_st is the
+	 * WAL_PRE_* state; the pre_* fields below it belong to whoever
+	 * moved pre_st last (the job writes them and publishes READY, a
+	 * roll or wal_close takes READY over). */
+	int32_t    pre_st;
+	uint32_t   pre_seg;           /* the segment created (w->seg + 1) */
+	int        pre_fd;            /* its append fd, as wal_open_fd */
+	int        pre_hfd;           /* a plain fd for its header */
+	int        pre_dsync;
+	int        pre_dio;           /* pre_fd is O_DIRECT (wal_pre_dio) */
+	int        seg_made;          /* this handle made the current
+	                               * segment durable (created or rolled
+	                               * to it): wal_bg_job may unlink */
 };
+
+/* pre_st.  NONE: no step queued or running.  QUEUED: asked for (the
+ * writer proc or the asking committer runs it).  RUNNING: wal_bg_job is
+ * running (only it leaves RUNNING).  READY: the next segment exists.
+ * ROLLING: a roll or wal_close owns the step (no job starts). */
+#define WAL_PRE_NONE    0
+#define WAL_PRE_QUEUED  1
+#define WAL_PRE_RUNNING 2
+#define WAL_PRE_READY   3
+#define WAL_PRE_ROLLING 4
 
 /* The file offset of log position pos in the current segment. */
 static inline int64_t
@@ -706,19 +734,28 @@ wal_open_fd(const char *path, int flags, int *dsync)
 #ifndef WAL_DIO
 #define WAL_DIO 1
 #endif
+#if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
+/* 1 if fd's filesystem takes WAL_BLK direct I/O (see above). */
+static int
+wal_dio_align_ok(int fd)
+{
+	size_t mem = 0, off = 0, len = 0;
+
+	return xtc_fs_dio_align(fd, &mem, &off, &len) == XTC_OK &&
+	    mem <= WAL_BLK && off <= WAL_BLK && len <= WAL_BLK &&
+	    (WAL_BLK % (off ? off : 1)) == 0;
+}
+#endif
+
 static void
 wal_dio_setup(wal_t *w)
 {
 #if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
-	size_t mem = 0, off = 0, len = 0, n;
+	size_t n;
 	uint64_t a;
 	int fl;
 	w->dio = 0;
-	if (!w->dsync)
-		return;
-	if (xtc_fs_dio_align(w->fd, &mem, &off, &len) != XTC_OK ||
-	    mem > WAL_BLK || off > WAL_BLK || len > WAL_BLK ||
-	    (WAL_BLK % (off ? off : 1)) != 0)
+	if (!w->dsync || !wal_dio_align_ok(w->fd))
 		return;
 	if (w->stage == NULL &&
 	    (w->stage = xtc_aligned_alloc(WAL_BLK, WAL_STAGE)) == NULL)
@@ -926,8 +963,11 @@ struct wal_roll_job {
 	uint64_t first_lsn;      /* its header */
 	uint64_t base;
 	uint32_t del_upto;       /* unlink segments [w->seg_lo, del_upto) */
-	int      fd;             /* out: the new segment's fd, or -1 */
-	int      dsync;          /* out */
+	int      pre;            /* seg is the one wal_pre_create made */
+	int      hfd;            /* pre: its header fd */
+	int      dio;            /* pre: fd is O_DIRECT */
+	int      fd;             /* the new segment's fd (out unless pre) */
+	int      dsync;          /* out unless pre */
 };
 
 static int
@@ -938,22 +978,38 @@ wal_roll_io(void *arg)
 	char p[1200];
 	uint32_t k;
 
-	wal_seg_path(j->w->dir, j->seg, p, sizeof p);
-	j->fd = wal_open_fd(p, O_RDWR | O_CREAT | O_TRUNC, &j->dsync);
-	if (j->fd < 0)
-		return -1;
-	/* The new segment's header and its name are durable before an old
-	 * segment goes: a crash in between leaves the old segments, and an
-	 * empty new one whose header carries the next LSN. */
 	h.seg = j->seg;
 	h.first_lsn = j->first_lsn;
 	h.base = j->base;
-	if (wal_seg_hdr_write(j->fd, &h) != 0) {
-		(void)close(j->fd);
-		j->fd = -1;
-		return -1;
+	wal_seg_path(j->w->dir, j->seg, p, sizeof p);
+	if (j->pre) {
+		/* The file, its size and its name are durable already
+		 * (wal_pre_create), so the header is an overwrite of zeros in
+		 * place: one fdatasync, no directory fsync.  A crash before it
+		 * returns leaves a newest segment with no valid header and
+		 * zeros past it, which the open removes. */
+		if (wal_seg_hdr_write(j->hfd, &h) != 0) {
+			(void)close(j->hfd);
+			(void)close(j->fd);
+			j->fd = -1;
+			return -1;
+		}
+		(void)close(j->hfd);
+	} else {
+		j->fd = wal_open_fd(p, O_RDWR | O_CREAT | O_TRUNC, &j->dsync);
+		if (j->fd < 0)
+			return -1;
+		/* The new segment's header and its name are durable before an
+		 * old segment goes: a crash in between leaves the old
+		 * segments, and an empty new one whose header carries the next
+		 * LSN. */
+		if (wal_seg_hdr_write(j->fd, &h) != 0) {
+			(void)close(j->fd);
+			j->fd = -1;
+			return -1;
+		}
+		wal_sync_dir(p);
 	}
-	wal_sync_dir(p);
 	/* The old segment is durable and nobody writes it (the roll holds
 	 * the leadership and the direct flag): close it here, off the loop;
 	 * wal_roll_swap installs the new fd. */
@@ -989,6 +1045,7 @@ wal_seg_create(wal_t *w, uint32_t seg, uint64_t first_lsn, uint64_t base)
 	wal_sync_dir(p);
 	w->seg = w->seg_lo = seg;
 	w->seg_base = base;
+	w->seg_made = 1;
 	return 0;
 }
 
@@ -1329,22 +1386,47 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	return rc;
 }
 
+/* 1 if segment `seg` of `dir` has no valid header and only zeros past
+ * the header block: a segment made ahead of its roll (wal_pre_create),
+ * or a roll's create, that never took a frame. */
+static int
+wal_seg_blank(const char *dir, uint32_t seg)
+{
+	struct wal_seg_hdr h;
+	char p[1200];
+	int fd, blank;
+
+	wal_seg_path(dir, seg, p, sizeof p);
+	if ((fd = open(p, O_RDONLY)) < 0)
+		return 0;
+	blank = !wal_seg_hdr_read(fd, seg, &h) &&
+	    wal_zero_from(fd, (off_t)WAL_SEG_HDR);
+	close(fd);
+	return blank;
+}
+
 static int
 wal_seg_walk(struct wal_walk *k, uint32_t first, uint32_t hi)
 {
 	char p[1200];
 	uint64_t s;                      /* hi may be WAL_WA_MAX_SEG */
+	uint64_t top = hi;               /* the newest segment with a frame */
 	int fd, rc = XTC_OK;
 
 	k->last = UINT64_MAX;
 	k->end = (off_t)WAL_SEG_HDR;
 	k->stopped = k->nohdr = 0;
+	/* A blank segment hi is created before the one below it is done
+	 * (wal_pre_create), so that one may end in a torn frame: it is the
+	 * end of the log, and is walked as the newest. */
+	if (hi > first && wal_seg_blank(k->dir, hi))
+		top = hi - 1u;
 	for (s = first; s <= hi && rc == XTC_OK && !k->stopped; s++) {
 		wal_seg_path(k->dir, (uint32_t)s, p, sizeof p);
 		if ((fd = open(p, O_RDONLY)) < 0)
 			return wal_walk_bad(k->dir, (uint32_t)s,
 			    "missing from the chain");
-		rc = wal_walk_seg(k, fd, (uint32_t)s, s == hi);
+		rc = wal_walk_seg(k, fd, (uint32_t)s, s >= top);
 		close(fd);
 	}
 	if (k->last == UINT64_MAX)
@@ -1460,6 +1542,7 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
  * unlinks and chain read run off the loop (xtc_blocking_run; inline
  * off a loop). */
 static void wal_nap(void);
+static int wal_pre_take(wal_t *w);
 
 struct wal_open_job {
 	wal_t            *w;
@@ -1570,8 +1653,21 @@ void
 wal_close(wal_t *w)
 {
 	struct wal_waiter *q;
+	char p[1200];
+
 	if (w == NULL)
 		return;
+	/* A segment made ahead of a roll that never came: remove it, so the
+	 * newest segment on disk is the one the log ends in.  The open would
+	 * remove it too (no header); the directory fsync orders it before
+	 * any later unlink, as the roll's unlinks are. */
+	if (w->seg_bytes != 0 && wal_pre_take(w)) {
+		(void)close(w->pre_hfd);
+		(void)close(w->pre_fd);
+		wal_seg_path(w->dir, w->pre_seg, p, sizeof p);
+		(void)unlink(p);
+		wal_sync_dir(p);
+	}
 	while ((q = w->wfree) != NULL) {
 		w->wfree = q->next;
 		xtc_notify_destroy(q->n);
@@ -2066,6 +2162,192 @@ wal_seg_full(const wal_t *w, uint64_t need)
 	    w->res_pos - w->seg_base + need > w->seg_bytes;
 }
 
+/*
+ * The next segment, made ahead of its roll (wal_bg_job), so a roll on
+ * the commit path writes only the new segment's header: the create, the
+ * zeros through the first frame's block, their fdatasync, the directory
+ * fsync that makes the name durable and the direct-I/O probe all run
+ * here, off the commit path.  The file is left with no header (zeros):
+ * a crash before its roll leaves a newest segment that never took a
+ * frame, which the open removes (wal_open_segs).  The roll writes the
+ * header through pre_hfd, a plain fd, as wal_seg_create does.  Caller:
+ * wal_bg_job, the only one running (pre_st RUNNING).  0 or -1.
+ */
+#define WAL_PRE_LEN (WAL_SEG_HDR + WAL_BLK)
+static _Alignas(WAL_BLK) const uint8_t wal_zeros[WAL_PRE_LEN];
+
+/* 1 if fd (O_DSYNC) takes direct I/O for the segment: O_DIRECT set and
+ * the first frame's block written back as zeros (wal_dio_setup's probe,
+ * for an empty segment). */
+static int
+wal_pre_dio(const wal_t *w, int fd, int dsync)
+{
+#if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
+	int fl;
+
+	if (!dsync || w->stage == NULL || !wal_dio_align_ok(fd) ||
+	    (fl = fcntl(fd, F_GETFL)) < 0 ||
+	    fcntl(fd, F_SETFL, fl | O_DIRECT) != 0)
+		return 0;
+	if (pwrite(fd, wal_zeros, WAL_BLK, (off_t)WAL_SEG_HDR) !=
+	    (ssize_t)WAL_BLK) {
+		(void)fcntl(fd, F_SETFL, fl);
+		return 0;
+	}
+	return 1;
+#else
+	(void)w;
+	(void)fd;
+	(void)dsync;
+	return 0;
+#endif
+}
+
+static int
+wal_pre_create(wal_t *w)
+{
+	char p[1200];
+	int hfd, fd, dsync;
+
+	wal_seg_path(w->dir, w->seg + 1, p, sizeof p);
+	if ((hfd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0)
+		return -1;
+	/* The size and the name durable before the roll: then a frame the
+	 * roll lets in is lost to a crash only with its own bytes. */
+	if (pwrite(hfd, wal_zeros, WAL_PRE_LEN, 0) != (ssize_t)WAL_PRE_LEN ||
+	    fdatasync(hfd) != 0) {
+		(void)close(hfd);
+		(void)unlink(p);
+		wal_sync_dir(p);
+		return -1;
+	}
+	wal_sync_dir(p);
+	if ((fd = wal_open_fd(p, O_RDWR, &dsync)) < 0) {
+		(void)close(hfd);
+		(void)unlink(p);
+		wal_sync_dir(p);
+		return -1;
+	}
+	w->pre_seg = w->seg + 1;
+	w->pre_hfd = hfd;
+	w->pre_fd = fd;
+	w->pre_dsync = dsync;
+	w->pre_dio = wal_pre_dio(w, fd, dsync);
+	return 0;
+}
+
+/*
+ * The segment work a roll used to do on the commit path, run after it:
+ * unlink the segments the retention boundary releases (oldest first,
+ * each durable before the next, as wal_roll_io does), then make the next
+ * segment (wal_pre_create).  The unlinks come first, so when one runs
+ * the newest segment is the current one, whose header is durable (a
+ * roll returns only after its fdatasync): the LSN outlives them.  Runs
+ * on a blocking-pool thread for the writer proc (wal_bg_run), or inline
+ * under the simulator and off a loop.  Only one job runs, and never
+ * during a roll: it starts only from QUEUED, and a roll waits out
+ * RUNNING before it looks at the segments (wal_pre_take).
+ */
+static int
+wal_bg_job(void *arg)
+{
+	wal_t *w = arg;
+	char p[1200];
+	int32_t st = WAL_PRE_QUEUED;
+	uint32_t rel, upto, k;
+
+	if (!xtc_atomic_cas_i32(&w->pre_st, &st, WAL_PRE_RUNNING,
+	    xtc_mo_acq_rel, xtc_mo_acquire))
+		return 0;                    /* a roll took the request over */
+	/* Only below a current segment whose header and name this handle
+	 * made durable: an open's newest segment may have been left by a
+	 * process that died between its header write and the syncs. */
+	rel = WAL_WA_SEG(xtc_atomic_load_u64(&w->release, xtc_mo_acquire));
+	upto = !w->seg_made ? 0 : rel < w->seg ? rel : w->seg;
+	for (k = w->seg_lo; k < upto; k++) {
+		wal_seg_path(w->dir, k, p, sizeof p);
+		(void)unlink(p);
+		wal_sync_dir(p);
+		wal_lock(&w->res_mu);
+		w->seg_lo = k + 1u;
+		wal_unlock(&w->res_mu);
+	}
+	st = w->seg != WAL_WA_MAX_SEG &&
+	    !xtc_atomic_load_i32(&w->failed, xtc_mo_acquire) &&
+	    wal_pre_create(w) == 0 ? WAL_PRE_READY : WAL_PRE_NONE;
+	xtc_atomic_store_i32(&w->pre_st, st, xtc_mo_release);
+	return 0;
+}
+
+/* Run a queued wal_bg_job, parking a fiber (the pool runs it).  A job
+ * the pool could not take is dropped: the next roll then does the work
+ * itself. */
+static void
+wal_bg_run(wal_t *w)
+{
+	int32_t st = WAL_PRE_QUEUED;
+	int res = 0;
+
+	if (xtc_atomic_load_i32(&w->pre_st, xtc_mo_acquire) != WAL_PRE_QUEUED)
+		return;
+	if (xtc_blocking_run(wal_bg_job, w, &res) != XTC_OK)
+		(void)xtc_atomic_cas_i32(&w->pre_st, &st, WAL_PRE_NONE,
+		    xtc_mo_acq_rel, xtc_mo_acquire);
+}
+
+/*
+ * Ask for a wal_bg_job.  The writer proc runs it when it is alive (a
+ * message, so the asking committer never waits for it); otherwise the
+ * caller runs it here when `inline_ok` (a roll on the commit path, off
+ * the engine: tests and benches with no writer).  A forced roll does not
+ * (the clean close's roll comes after wal_writer_stop, and a segment
+ * made then would only be deleted by wal_close).  The caller holds no
+ * lock, the direct flag or the leadership.
+ */
+static void
+wal_bg_request(wal_t *w, int inline_ok)
+{
+	uint8_t kind = WAL_KIND_PRE;
+	int32_t st = WAL_PRE_NONE;
+	int alive = xtc_atomic_load_i32(&w->writer_alive, xtc_mo_acquire);
+
+	if ((!alive && !inline_ok) ||
+	    !xtc_atomic_cas_i32(&w->pre_st, &st, WAL_PRE_QUEUED,
+	    xtc_mo_acq_rel, xtc_mo_acquire))
+		return;
+	if (alive && xtc_send(w->writer_pid, &kind, sizeof kind) == XTC_OK)
+		return;
+	if (alive && !inline_ok) {
+		st = WAL_PRE_QUEUED;
+		(void)xtc_atomic_cas_i32(&w->pre_st, &st, WAL_PRE_NONE,
+		    xtc_mo_acq_rel, xtc_mo_acquire);
+		return;
+	}
+	wal_bg_run(w);
+}
+
+/* A roll (direct flag and leadership held) claims the segment step:
+ * waits out a running job, takes a queued one over, and returns 1 when
+ * the next segment is ready (pre_fd, pre_hfd).  pre_st is ROLLING until
+ * the roll stores NONE. */
+static int
+wal_pre_take(wal_t *w)
+{
+	int32_t st;
+
+	for (;;) {
+		st = xtc_atomic_load_i32(&w->pre_st, xtc_mo_acquire);
+		if (st == WAL_PRE_RUNNING) {
+			wal_nap();
+			continue;
+		}
+		if (xtc_atomic_cas_i32(&w->pre_st, &st, WAL_PRE_ROLLING,
+		    xtc_mo_acq_rel, xtc_mo_acquire))
+			return st == WAL_PRE_READY;
+	}
+}
+
+
 /* Swap the handle onto the segment job->seg opened: everything reserved
  * is durable and this caller holds the direct flag and the leadership,
  * so no frame is in the ring.  The new segment's position 0 (j->base) is
@@ -2082,7 +2364,14 @@ wal_roll_swap(wal_t *w, const struct wal_roll_job *j)
 	if (j->del_upto > w->seg_lo)
 		w->seg_lo = j->del_upto;
 	w->seg_base = j->base;
+	w->seg_made = 1;
 	wal_reset_marks(w, j->base + WAL_SEG_HDR, w->next_lsn);
+	if (j->pre) {
+		/* wal_pre_create wrote zeros through the first frame block
+		 * and decided direct I/O on this fd. */
+		w->dio = j->dio;
+		w->pre_end = j->base + WAL_PRE_LEN;
+	}
 	wal_unlock(&w->fl_mu);
 	wal_unlock(&w->res_mu);
 }
@@ -2090,12 +2379,14 @@ wal_roll_swap(wal_t *w, const struct wal_roll_job *j)
 /*
  * Start a new segment if a frame of `need` bytes no longer fits in the
  * current one (force: always), deleting the old segments the retention
- * boundary allows.  Called with no lock held, before a reservation; the
+ * boundary allows (force: before it returns; else in wal_bg_job, after
+ * it).  Called with no lock held, before a reservation; the
  * caller re-checks after (another committer may fill the new segment
  * first).  The roll takes the direct flag, which holds off every new
  * reservation, waits until everything reserved is durable, takes the
- * leadership, and then opens the new file and unlinks the old ones off
- * the loop (xtc_blocking_run).  A failed open fail-stops the log: the
+ * leadership, and then writes the header of the segment made ahead of
+ * it (wal_pre_create), or creates one when none is ready, off the loop
+ * (xtc_blocking_run).  A failed open fail-stops the log: the
  * old segment is full, so no commit could be written anywhere.
  */
 static int
@@ -2140,6 +2431,16 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 	if (rc == XTC_OK) {
 		wal_buggify_yield("wal.roll.durable_yield");
 		memset(&j, 0, sizeof j);
+		/* First, so no wal_bg_job runs from here on (it moves
+		 * seg_lo). */
+		if ((j.pre = wal_pre_take(w)) != 0) {
+			j.fd = w->pre_fd;
+			j.hfd = w->pre_hfd;
+			j.dsync = w->pre_dsync;
+			j.dio = w->pre_dio;
+		} else {
+			j.fd = -1;
+		}
 		j.w = w;
 		j.seg = w->seg + 1;
 		/* Nothing is reserved meanwhile (the direct flag). */
@@ -2147,12 +2448,20 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 		j.base = (target + WAL_BLK - 1) & ~(uint64_t)(WAL_BLK - 1);
 		rel = WAL_WA_SEG(xtc_atomic_load_u64(&w->release,
 		    xtc_mo_acquire));
-		j.del_upto = rel < j.seg ? rel : j.seg;
-		j.fd = -1;
+		/* wal_roll deletes what the boundary allows before it
+		 * returns; a roll on the commit path leaves the unlinks to
+		 * wal_bg_job, after it. */
+		j.del_upto = !force ? w->seg_lo : rel < j.seg ? rel : j.seg;
 		/* A full offload queue did not run the job: wait and retry. */
 		while ((rc = w->seg == WAL_WA_MAX_SEG ? XTC_E_RESOURCE :
 		    xtc_blocking_run(wal_roll_io, &j, &res)) == XTC_E_AGAIN)
 			wal_nap();
+		if (rc != XTC_OK && j.pre) {
+			/* Not run: the pre-created segment stays headerless
+			 * on disk, which the open removes. */
+			(void)close(j.hfd);
+			(void)close(j.fd);
+		}
 		if (rc != XTC_OK || res != 0) {
 			/* The job closed what it opened; the old segment
 			 * stays open and full. */
@@ -2161,8 +2470,11 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 		} else {
 			wal_roll_swap(w, &j);
 			/* Best-effort (a failure leaves it buffered). */
-			(void)xtc_blocking_run(wal_dio_job, w, &res);
+			if (!j.pre)
+				(void)xtc_blocking_run(wal_dio_job, w, &res);
 		}
+		xtc_atomic_store_i32(&w->pre_st, WAL_PRE_NONE,
+		    xtc_mo_release);
 		wal_lock(&w->fl_mu);
 		w->flushing = 0;
 		wal_wake_locked(w, rc == XTC_OK ?
@@ -2173,6 +2485,10 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 	wal_lock(&w->res_mu);
 	w->direct = 0;
 	wal_unlock(&w->res_mu);
+	/* The next segment, and the unlinks this roll left: the writer
+	 * proc's job, or this committer's once it holds nothing. */
+	if (rc == XTC_OK)
+		wal_bg_request(w, !force);
 	return rc;
 }
 
@@ -2467,6 +2783,8 @@ wal_writer_proc(void *arg)
 			free(m);
 			break;
 		}
+		if (n >= 1 && ((const uint8_t *)m)[0] == WAL_KIND_PRE)
+			wal_bg_run(w);
 		free(m);
 	}
 	(void)xtc_mask_enter();          /* as wal_commit_any: no torn flush */
@@ -2495,6 +2813,9 @@ wal_writer_spawn(wal_t *w, xtc_loop_t *loop, xtc_pid_t *pid)
 	w->writer_pid = p;
 	if (pid != NULL)
 		*pid = p;
+	/* The session's first roll finds its segment made. */
+	if (w->seg_bytes != 0)
+		wal_bg_request(w, 0);
 	return XTC_OK;
 }
 
