@@ -532,6 +532,10 @@ typedef struct xstore_ctx {
 	int              did_scan;    /* txn did a full scan (table-level read) */
 	ssi_txn_t       *ssi;         /* this txn's SSI registry slot (or NULL) */
 	int              snap_slot;   /* GC snapshot-hold slot (-1 == none) */
+	struct snap_ovf {             /* the pin when no slot was free */
+		struct snap_ovf *next;
+		uint64_t         ts;      /* SNAP_CLAIMED, or the pinned ts */
+	}                snap_ovf;
 	int              autovacuum;  /* 1 == prune dead versions inline on write */
 	uint64_t         steal_txn;   /* STEAL: logical id once this txn spills (0 = none) */
 	size_t           wbuf_bytes;  /* buffered payload bytes (spill trigger) */
@@ -1034,19 +1038,45 @@ ssi_abort(ssi_txn_t *t)
  */
 #define SNAP_FREE    0u
 #define SNAP_CLAIMED 1u    /* owned, no pin (pins are commit timestamps > 1) */
+#define SNAP_OVF     (-2)  /* snap_slot: the pin lives on the overflow list */
 static uint64_t g_holds[SNAP_MAX];
 static uint64_t g_gc_horizon = 0; /* newest reclaimed commit_ts */
 
-/* Set connection slot *slotp to pin `ts` (0 releases the pin; the slot
- * stays claimed by the connection until snap_slot_free). */
+/*
+ * The overflow list.  A connection keeps its slot for its lifetime, so
+ * once SNAP_MAX connections have run a statement every slot is claimed,
+ * and the server admits more connections than that (max_clients 1000).
+ * A connection that finds no free slot links its own pin record (its
+ * ctx's snap_ovf) on this list for its lifetime, since an unpinned
+ * reader is not safe (above), and the horizon scan reads the list as
+ * well as the slots.  The list is walked under g_snap_ovf_mu;
+ * g_snap_ovf_n lets a scan skip the lock while the list is empty, which
+ * is every scan until the registry first fills.  The pin's ts is still
+ * an atomic store and the scan's load is seq_cst, so snap_pin_visible's
+ * re-read closes the same race for a list entry as for a slot.  Note
+ * that an entry stays on the list until its connection closes, even if
+ * a slot frees up meanwhile.
+ */
+static pthread_mutex_t  g_snap_ovf_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct snap_ovf *g_snap_ovf;
+static int              g_snap_ovf_n;   /* entries on the list */
+
+/* Set the connection's pin to `ts` (0 releases the pin; the slot, or
+ * the overflow entry, stays the connection's until snap_slot_free).
+ * `ovf` is the connection's overflow record, used when no slot is free. */
 static void
-snap_set(int *slotp, uint64_t ts)
+snap_set_ovf(int *slotp, struct snap_ovf *ovf, uint64_t ts)
 {
-	int i;
-	if (*slotp < 0) {
+	int i, full;
+	if (*slotp == -1) {
 		if (ts == 0)
 			return;                       /* nothing to release */
-		for (i = 0; i < SNAP_MAX; i++) {
+		/* Under the simulator a seeded half of the claims takes the
+		 * overflow list, so the DST tiers read on it (they open far
+		 * fewer than SNAP_MAX connections). */
+		full = XTC_SIM_BUGGIFY("xstore.snap.full") &&
+		    xtc_sim_buggify_fault(500);
+		for (i = 0; i < SNAP_MAX && !full; i++) {
 			uint64_t want = SNAP_FREE;
 			if (xtc_atomic_cas_u64(&g_holds[i], &want, SNAP_CLAIMED,
 			        xtc_mo_acq_rel, xtc_mo_relaxed)) {
@@ -1054,42 +1084,72 @@ snap_set(int *slotp, uint64_t ts)
 				break;
 			}
 		}
-		/* registry full: leave unpinned -- horizon stays conservative
-		 * (g_xclock-bounded), so correctness holds; only an as_of pin
-		 * could then be GC'd early. */
-		if (*slotp < 0)
-			return;
+		if (*slotp == -1) {
+			/* Registry full: the pin goes on the overflow list. */
+			xtc_atomic_store_u64(&ovf->ts, SNAP_CLAIMED,
+			    xtc_mo_relaxed);
+			(void)pthread_mutex_lock(&g_snap_ovf_mu);
+			ovf->next = g_snap_ovf;
+			g_snap_ovf = ovf;
+			xtc_atomic_store_i32(&g_snap_ovf_n,
+			    xtc_atomic_load_i32(&g_snap_ovf_n, xtc_mo_relaxed) + 1,
+			    xtc_mo_seq_cst);
+			(void)pthread_mutex_unlock(&g_snap_ovf_mu);
+			*slotp = SNAP_OVF;
+		}
 	}
-	xtc_atomic_store_u64(&g_holds[*slotp], ts != 0 ? ts : SNAP_CLAIMED,
-	    xtc_mo_seq_cst);
+	if (*slotp == SNAP_OVF)
+		xtc_atomic_store_u64(&ovf->ts, ts != 0 ? ts : SNAP_CLAIMED,
+		    xtc_mo_seq_cst);
+	else
+		xtc_atomic_store_u64(&g_holds[*slotp],
+		    ts != 0 ? ts : SNAP_CLAIMED, xtc_mo_seq_cst);
 }
 
 /* Pin and return a snapshot of the current visible horizon (see the
- * race note above).  The slot must be claimable; if the registry is
- * full the snapshot is simply unpinned (as snap_set). */
+ * race note above). */
 static uint64_t
-snap_pin_visible(int *slotp)
+snap_pin_visible_ovf(int *slotp, struct snap_ovf *ovf)
 {
 	uint64_t p = xs_visible(), q;
 	for (;;) {
-		snap_set(slotp, p);
+		snap_set_ovf(slotp, ovf, p);
 		q = xs_visible();
-		if (q == p || *slotp < 0)
+		if (q == p)
 			return p;
 		p = q;
 	}
 }
 
-/* Give the connection's slot back (connection close). */
+/* A connection's pin calls, on its ctx's slot and overflow record. */
+#define snap_set(cx, ts) snap_set_ovf(&(cx)->snap_slot, &(cx)->snap_ovf, (ts))
+#define snap_pin_visible(cx)                                                   \
+	snap_pin_visible_ovf(&(cx)->snap_slot, &(cx)->snap_ovf)
+
+/* Give the connection's slot, or its overflow entry, back (connection
+ * close). */
 static void
-snap_slot_free(int *slotp)
+snap_slot_free_ovf(int *slotp, struct snap_ovf *ovf)
 {
+	struct snap_ovf **pp;
 	if (*slotp >= 0) {
 		xtc_atomic_store_u64(&g_holds[*slotp], SNAP_FREE,
 		    xtc_mo_release);
-		*slotp = -1;
+	} else if (*slotp == SNAP_OVF) {
+		(void)pthread_mutex_lock(&g_snap_ovf_mu);
+		for (pp = &g_snap_ovf; *pp != NULL; pp = &(*pp)->next)
+			if (*pp == ovf) {
+				*pp = ovf->next;
+				break;
+			}
+		xtc_atomic_store_i32(&g_snap_ovf_n,
+		    xtc_atomic_load_i32(&g_snap_ovf_n, xtc_mo_relaxed) - 1,
+		    xtc_mo_seq_cst);
+		(void)pthread_mutex_unlock(&g_snap_ovf_mu);
 	}
+	*slotp = -1;
 }
+#define snap_slot_free(cx) snap_slot_free_ovf(&(cx)->snap_slot, &(cx)->snap_ovf)
 
 /* The GC horizon: the oldest live pinned snapshot, or `now` if none.
  * `now` must have been read (xs_visible) before this call. */
@@ -1108,6 +1168,17 @@ snap_horizon(uint64_t now)
 		uint64_t v = xtc_atomic_load_u64(&g_holds[i], xtc_mo_seq_cst);
 		if (v > SNAP_CLAIMED && v < h) h = v;
 	}
+	if (xtc_atomic_load_i32(&g_snap_ovf_n, xtc_mo_seq_cst) > 0 &&
+	    !XTC_DST_BUG(XTC_DST_BUG_OVFSKIP)) {   /* planted 221 */
+		const struct snap_ovf *o;
+		(void)pthread_mutex_lock(&g_snap_ovf_mu);
+		for (o = g_snap_ovf; o != NULL; o = o->next) {
+			uint64_t v = xtc_atomic_load_u64(&o->ts,
+			    xtc_mo_seq_cst);
+			if (v > SNAP_CLAIMED && v < h) h = v;
+		}
+		(void)pthread_mutex_unlock(&g_snap_ovf_mu);
+	}
 	return h;
 }
 
@@ -1125,7 +1196,7 @@ xs_pin_recompute(xstore_ctx_t *cx)
 		    xtc_atomic_load_u64(&cx->read_snap, xtc_mo_relaxed);
 		if (rs != 0) pin = rs;
 	}
-	snap_set(&cx->snap_slot, pin);
+	snap_set(cx, pin);
 }
 
 /* Order-preserving big-endian; the timestamp half is inverted so that,
@@ -3092,7 +3163,7 @@ xs_enter_ctx(xstore_ctx_t *cx, struct xsql *db)
 	}
 	if (!autocommit && !cx->in_txn) {
 		cx->in_txn = 1;
-		cx->txn_snap = snap_pin_visible(&cx->snap_slot);
+		cx->txn_snap = snap_pin_visible(cx);
 		wbuf_clear(cx);
 		cx->steal_txn = 0;
 		cx->rn = 0;
@@ -7204,7 +7275,7 @@ xs_stmt_pin(xstore_ctx_t *cx, struct xsql *db)
 	xs_rd_err_clear(cx);
 	if (!cx->in_txn &&
 	    xtc_atomic_load_u64(&cx->read_snap, xtc_mo_relaxed) == 0)
-		return cx->stmt_snap = snap_pin_visible(&cx->snap_slot);
+		return cx->stmt_snap = snap_pin_visible(cx);
 	return cx->stmt_snap = xs_visible();
 }
 
@@ -7288,7 +7359,7 @@ xstore_stmt_restart(struct xsql *db)
 	}
 	if (cx->txn_iso < XS_ISO_REPEATABLE_READ) return 1;
 	if (!cx->stmt_first || cx->serializable || cx->wn != 0) return 0;
-	cx->txn_snap = snap_pin_visible(&cx->snap_slot);
+	cx->txn_snap = snap_pin_visible(cx);
 	cx->touched = 0;
 	cx->rn = 0;
 	cx->did_scan = 0;
@@ -7343,7 +7414,7 @@ xstore_stmt_implicit_begin(struct xsql *db)
 	cx->in_txn = 1;
 	cx->implicit = 1;
 	cx->txn_snap = cx->stmt_snap != 0 ? cx->stmt_snap : xs_visible();
-	snap_set(&cx->snap_slot, cx->txn_snap);
+	snap_set(cx, cx->txn_snap);
 	wbuf_clear(cx);
 	cx->steal_txn = 0;
 	cx->rn = 0;
@@ -11460,7 +11531,7 @@ xs_cat_commit(bt_t *bt, const struct xs_ren_row *rows, int n, int *rderr)
 	cx->txn_iso = XS_ISO_SNAPSHOT;
 	cx->isolation = XS_ISO_SNAPSHOT;
 	cx->wmax_ok = 1;
-	cx->txn_snap = snap_pin_visible(&cx->snap_slot);
+	cx->txn_snap = snap_pin_visible(cx);
 	for (i = 0; i < n && rc == SX_OK; i++)
 		rc = wbuf_add(cx, rows[i].tid, rows[i].rid, rows[i].val,
 		    rows[i].len, 0);
@@ -11469,7 +11540,7 @@ xs_cat_commit(bt_t *bt, const struct xs_ren_row *rows, int n, int *rderr)
 	else
 		(void)xs_rollback_ctx(cx);
 	*rderr = cx->rd_rc;
-	snap_slot_free(&cx->snap_slot);
+	snap_slot_free(cx);
 	free(cx->wbuf);
 	free(cx->wmap);
 	free(cx->umap);
@@ -11806,7 +11877,7 @@ static void
 ctx_free(void *p)
 {
 	xstore_ctx_t *cx = p;
-	if (cx != NULL) { ssi_abort(cx->ssi); snap_slot_free(&cx->snap_slot);
+	if (cx != NULL) { ssi_abort(cx->ssi); snap_slot_free(cx);
 	    wbuf_clear(cx); xs_ilk_slot_free(cx); free(cx->ilk); free(cx->wbuf);
 	    free(cx->rset);
 	    free(cx->sp_wn); free(cx->sp_rn); free(cx->wmap); free(cx->umap); }

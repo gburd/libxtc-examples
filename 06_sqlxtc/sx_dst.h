@@ -94,5 +94,8 @@
 /* wal.c: the open appends plain frames to a version 1 newest segment
  * instead of rolling to a stamped one */
 #define XTC_DST_BUG_V1APPEND   227
+/* xstore.c: the GC horizon scan skips the snapshot registry's overflow
+ * list, so a connection that found every slot claimed reads unpinned */
+#define XTC_DST_BUG_OVFSKIP    221
 
 #endif /* SQLXTC_SX_DST_H */
