@@ -35,13 +35,13 @@
  */
 
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "conn.h"
@@ -92,12 +92,19 @@ ms_since(int64_t t0)
 	return (xtc_clock_mono() - t0) / 1000000;
 }
 
+/* The open fds that are neither files nor directories.  A connection
+ * holds sockets and ring fds; the store's log opens a segment and its
+ * directory on its own schedule (the next segment is made ahead of its
+ * roll by a background job, which can be half done when a count is
+ * taken), so those are left out of the count. */
 static int
 nfds(void)
 {
+	struct stat st;
 	int fd, n = 0;
 	for (fd = 0; fd < 4096; fd++)
-		if (fcntl(fd, F_GETFD) != -1)
+		if (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode) &&
+		    !S_ISDIR(st.st_mode))
 			n++;
 	return n;
 }
