@@ -772,6 +772,13 @@ int      xstore_index_open(bt_t *bt, uint64_t tag, uint64_t garbage, int fresh,
 uint64_t xstore_index_close(bt_t *bt);
 /* Full rebuilds run so far (metric; tests prove a trusted reopen does none). */
 uint64_t xstore_index_rebuild_count(void);
+/* Index entries that disagreed with their rows when the last open checked
+ * the indexes a clean close by v2026.11.29 to v2026.12.03 kept, before it
+ * rebuilt them (rows with no entry, plus entries no row carries beyond
+ * the stale ones that close counted); 0 for any other open.  Nonzero:
+ * the store may hold rows that defect reverted (KNOWN_ISSUES, FIXED
+ * 2.7.0), and the open logged which tables at ERROR. */
+uint64_t xstore_index_mismatches(void);
 /* Check every index against the base: *missing = live rows with no entry
  * (wrong answers), *stale = entries no row's newest version carries
  * (harmless).  Quiesced only.  Returns the number of indexes checked,

@@ -79,5 +79,9 @@
  * (made with no stripe held), so a re-INSERT of the rowid in that window
  * is forgotten with it */
 #define XTC_DST_BUG_FORGETRACE 144
+/* xstore.c: a commit logs every buffered write of a row it wrote more
+ * than once, and the replay installs a frame's records first to last, so
+ * a reopen keeps the transaction's FIRST write of the row */
+#define XTC_DST_BUG_FIRSTWINS  238
 
 #endif /* SQLXTC_SX_DST_H */

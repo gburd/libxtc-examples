@@ -211,7 +211,7 @@ clean:
 	rm -f test_sql_results test_txn_fastpath test_wal_crc_once
 	rm -f test_btree_cursor_hop test_btree_smo_stress test_btree_bounded_descent test_btree_inner test_btree_shift test_page_bytes
 	rm -f test_tpcc_seek test_dup_composite test_bulk_insert test_plan_cache test_prepare_concurrent test_prune_horizon test_interim_races
-	rm -f test_wal_zero_step test_btree_delete_merge test_savepoint test_isolation test_ww_conflict test_row_intents test_commit_visibility test_ssi_skew test_ckpt_bound test_dup_insert test_recover_fast
+	rm -f test_wal_zero_step test_btree_delete_merge test_savepoint test_isolation test_ww_conflict test_row_intents test_commit_visibility test_ssi_skew test_ckpt_bound test_dup_insert test_recover_fast test_txn_twice
 	rm -f test_vfs_loop test_vfs_loop.o
 	rm -rf $(AMALG_DIR)
 	rm -f sql_parse_gen.o sql_parse_drv.o
@@ -606,6 +606,15 @@ test_recover_fast: test_recover_fast.c $(ENGINE_NATIVE)
 
 test-recover-fast: test_recover_fast
 	./test_recover_fast
+
+# A row written more than once in one transaction reopens with its last
+# write (clean close, crash, and a log written by an older engine).
+test: test-txn-twice
+test_txn_twice: test_txn_twice.c $(ENGINE_NATIVE)
+	$(CC) $(CFLAGS) -o $@ test_txn_twice.c $(ENGINE_NATIVE) $(LDFLAGS)
+
+test-txn-twice: test_txn_twice
+	TMPDIR=$${TMPDIR:-/tmp} ./test_txn_twice
 
 test_ckpt_bound: test_ckpt_bound.c $(ENGINE_NATIVE)
 	$(CC) $(CFLAGS) -o $@ test_ckpt_bound.c $(ENGINE_NATIVE) $(LDFLAGS)

@@ -170,6 +170,15 @@ void sx_storage_abandon(void);
  * open's one descent to the first index leaf reads it) and rebuilt it
  * from the row log instead. */
 uint64_t sx_storage_cksum_rebuilds(void);
+/* Index entries the last open found disagreeing with their rows, in a
+ * store whose indexes a clean close by v2026.11.29 to v2026.12.03 kept:
+ * nonzero means the store may hold rows those releases reverted to an
+ * earlier write of their transaction (KNOWN_ISSUES, FIXED 2.7.0), and the
+ * open named the tables at ERROR.  The store is open either way, with its
+ * indexes rebuilt from the rows as they are; an embedder that must not
+ * serve such a store checks this after sx_storage_open.  0 for every
+ * other store. */
+uint64_t sx_storage_index_mismatches(void);
 /* Buffer-pool statistics of the open store (zeroed when closed). */
 struct bm_stats;
 void sx_storage_bm_stats(struct bm_stats *out);
