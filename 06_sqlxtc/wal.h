@@ -247,10 +247,12 @@ int wal_checkpoint(wal_t *w, const char *path,
  * even when retention has deleted every segment that held a frame.
  *
  * Retention: wal_set_release(w, wa) says every frame below wa is no
- * longer needed (the caller owns the rule: STORAGE_DESIGN 6.4); a
- * segment roll then unlinks, oldest first, every segment whose number
- * is below WAL_WA_SEG(wa), never the current one.  The boundary only
- * rises.  wal_checkpoint and wal_truncate refuse
+ * longer needed (the caller owns the rule: STORAGE_DESIGN 6.4); after a
+ * segment roll, every segment whose number is below WAL_WA_SEG(wa) is
+ * unlinked, oldest first, never the current one: by wal_roll before it
+ * returns, and after a roll a commit made in the background, with the
+ * next segment, which is created ahead of its roll (by the writer proc
+ * when it runs).  The boundary only rises.  wal_checkpoint and wal_truncate refuse
  * a segmented log (XTC_E_INVAL): it is bounded by deletion instead.
  *
  * Limits: 2^32 - 1 segments of 64 MiB is 256 EiB of log, far beyond any
