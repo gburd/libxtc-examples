@@ -9322,8 +9322,8 @@ xs_idx_audit(bt_t *bt, uint64_t garbage)
 		return;
 	}
 	for (i = 0; i < ns; i++) {
-		t[i].rc = xs_idx_check_one(bt, &snap[i], rec, &t[i].miss,
-		    &t[i].st);
+		t[i].rc = xs_idx_check_one(bt, &snap[i], rec, /* RDERR_OK: logged */
+		    &t[i].miss, &t[i].st);
 		tm += t[i].miss;
 		ts += t[i].st;
 		bad |= t[i].rc != XTC_OK;
