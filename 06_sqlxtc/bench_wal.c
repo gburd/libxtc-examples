@@ -20,8 +20,17 @@
  *	  (scan,records,bytes,seconds,MB/s,cpu_seconds)
  *	       bench_wal copy SRC DST  re-frame SRC's records into a new log
  *	  DST with this build's checksum (wal_commit_sync, one at a time)
+ *
+ *	BENCH_WAL_SEG=N writes a segmented log of N-byte segments (the
+ *	engine's, wal_opts_t.segment_bytes) in a directory instead of one
+ *	file, and adds the log's length (wal_size: frames, segment headers
+ *	and the padding a roll leaves) to the line:
+ *	  ...,max_us,log_bytes
+ *	replay then reads it with wal_scan_segs.  BENCH_WAL_ZERO=1 commits
+ *	all-zero records instead of a byte pattern.
  */
 
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -57,7 +66,8 @@ commit_loop(int id)
 		xtc_atomic_store_i32(&g_bfail, 1, xtc_mo_seq_cst);
 		return;
 	}
-	memset(rec, id & 0xff, (size_t)g_len);
+	memset(rec, getenv("BENCH_WAL_ZERO") != NULL ? 0 : id & 0xff,
+	    (size_t)g_len);
 	while (xtc_clock_mono() < g_end) {
 		uint64_t lsn;
 		int64_t t0 = xtc_clock_mono();
@@ -103,6 +113,34 @@ count_cb(uint64_t lsn, const void *rec, uint32_t len, void *user)
 }
 
 static int
+count_wa_cb(uint64_t lsn, uint64_t wa, const void *rec, uint32_t len,
+    void *user)
+{
+	(void)wa;
+	return count_cb(lsn, rec, len, user);
+}
+
+/* Remove the segment files of the log in dir, and dir. */
+static void
+seg_dir_rm(const char *dir)
+{
+	char p[1300];
+	struct dirent *e;
+	DIR *dh;
+
+	if ((dh = opendir(dir)) == NULL)
+		return;
+	while ((e = readdir(dh)) != NULL) {
+		if (strncmp(e->d_name, "wal-", 4) != 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		(void)unlink(p);
+	}
+	closedir(dh);
+	(void)rmdir(dir);
+}
+
+static int
 copy_cb(uint64_t lsn, const void *rec, uint32_t len, void *user)
 {
 	uint64_t l;
@@ -121,6 +159,8 @@ main(int argc, char **argv)
 	uint32_t *all;
 	long tot = 0, k = 0, nl;
 	int c, i, fd, loops, fiber, secs;
+	const char *segenv = getenv("BENCH_WAL_SEG");
+	uint64_t seg = segenv != NULL ? strtoull(segenv, NULL, 0) : 0;
 	double el;
 	int64_t t0;
 
@@ -171,11 +211,17 @@ main(int argc, char **argv)
 	if (c < 1 || c > MAXC || g_len < 0 || secs < 1 || loops < 1)
 		return 2;
 	t_tmpl(path, sizeof path, "sqlxtc-benchwal");
-	if ((fd = mkstemp(path)) < 0)
-		return 1;
-	close(fd);
+	if (seg != 0) {
+		if (mkdtemp(path) == NULL)
+			return 1;
+	} else {
+		if ((fd = mkstemp(path)) < 0)
+			return 1;
+		close(fd);
+	}
 	memset(&wo, 0, sizeof wo);
 	wo.path = path;
+	wo.segment_bytes = seg;
 	if (wal_open(&wo, &g_wal) != XTC_OK)
 		return 1;
 	for (i = 0; i < c; i++)
@@ -215,21 +261,30 @@ main(int argc, char **argv)
 		k += nl;
 	}
 	qsort(all, (size_t)k, sizeof(uint32_t), cmpu);
-	printf("%s,%d,%d,%.0f,%.0f,%.2f,%u,%u,%u,%u,%u\n",
+	printf("%s,%d,%d,%.0f,%.0f,%.2f,%u,%u,%u,%u,%u",
 	    fiber ? "fiber" : "thread", c, g_len, (double)st.commits / el,
 	    (double)st.batches / el,
 	    st.batches ? (double)st.commits / (double)st.batches : 0.0,
 	    k ? all[k / 2] : 0, k ? all[k * 99 / 100] : 0,
 	    k ? all[k * 999 / 1000] : 0, k ? all[k * 9999 / 10000] : 0,
 	    k ? all[k - 1] : 0);
+	if (seg != 0)
+		printf(",%llu", (unsigned long long)wal_size(g_wal));
+	printf("\n");
 	wal_close(g_wal);
 	if (argc > 6 && strcmp(argv[6], "replay") == 0) {
 		long nrec = 0;
 		int64_t r0 = xtc_clock_mono();
-		(void)wal_scan(path, count_cb, &nrec);
+		if (seg != 0)
+			(void)wal_scan_segs(path, 0, count_wa_cb, &nrec);
+		else
+			(void)wal_scan(path, count_cb, &nrec);
 		el = (double)(xtc_clock_mono() - r0) / 1e9;
 		printf("replay,%ld,%.3f\n", nrec, el);
 	}
-	unlink(path);
+	if (seg != 0)
+		seg_dir_rm(path);
+	else
+		unlink(path);
 	return xtc_atomic_load_i32(&g_bfail, xtc_mo_seq_cst) ? 1 : 0;
 }

@@ -83,5 +83,16 @@
  * than once, and the replay installs a frame's records first to last, so
  * a reopen keeps the transaction's FIRST write of the row */
 #define XTC_DST_BUG_FIRSTWINS  238
+/* wal.c: the reader does not check a stamped frame's stamps, so a frame
+ * of zeros torn in a middle sector checks and stays in the log */
+#define XTC_DST_BUG_STAMPSKIP  224
+/* wal.c: a big record's frame (the direct path) gets 0 for every stamp */
+#define XTC_DST_BUG_STAMPBIG   225
+/* wal.c: the torn-tail search looks for the next LSN where a plain frame
+ * has it, so it never finds a stamped frame and every stop reads as torn */
+#define XTC_DST_BUG_TORNPLAIN  226
+/* wal.c: the open appends plain frames to a version 1 newest segment
+ * instead of rolling to a stamped one */
+#define XTC_DST_BUG_V1APPEND   227
 
 #endif /* SQLXTC_SX_DST_H */

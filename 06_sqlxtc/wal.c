@@ -56,6 +56,110 @@
 #define WAL_REC_CRC      8u      /* on-disk per-record trailer: u64 checksum */
 
 /*
+ * The stamped frame of a version 2 segment.  A frame's bytes are cut into
+ * 512-byte blocks counted from the frame's first byte; byte 0 of every
+ * block is WAL_STAMP, and the other 511 carry the frame as below (lsn,
+ * len, body, trailer) in order.  The blocks count from the frame and not
+ * from the file, so a frame's size depends only on its body, and the
+ * reservation (which sizes a frame before its offset is known) is the
+ * same as for a plain frame.  The trailer goes out little-endian, so
+ * the frame's last byte is the high byte of WAL_SUM_TAG.  So every
+ * 512-byte FILE sector that a written frame reaches holds a non-zero byte
+ * of it, whatever the payload: the sector's share of the frame is its
+ * start (a stamp), its end (the tag byte), or 512 bytes of its middle,
+ * which hold exactly one block start (a stamp).  That is what lets the
+ * open read an all-zero share as a sector the write never reached
+ * (wal_tail_is_torn).  The checksum is over the unstamped bytes, and the
+ * reader checks every stamp besides.  It must: a frame of a zero BLOB
+ * whose middle sector a torn write never reached reads back with the
+ * right data and only its stamp missing, and accepted, it would sit in
+ * the log with an all-zero share, where a later flipped bit in it would
+ * read as a tear.  One flipped bit cannot zero a share (WAL_STAMP has
+ * four bits set, the tag byte three).
+ * One-file logs (segment_bytes 0) have no header to carry a version and
+ * keep the plain frame.
+ */
+#define WAL_STAMP        0xA5u
+#define WAL_STAMP_RUN    511u    /* frame bytes a block carries */
+
+/* The bytes a frame with a body of len takes in the file. */
+static inline uint64_t
+wal_flen(int stamped, uint32_t len)
+{
+	return stamped ? wal_seg_frame_bytes(len) :
+	    WAL_REC_HDR + (uint64_t)len + WAL_REC_CRC;
+}
+_Static_assert(WAL_SEG_BODY_AT == 1u + WAL_REC_HDR &&
+    WAL_SEG_LEN_AT == 1u + 8u && WAL_STAMP_RUN == 511u,
+    "wal.h's description of the stamped frame");
+
+/* The offset of a frame's body from the frame's start. */
+static inline uint32_t
+wal_boff(int stamped)
+{
+	return stamped ? WAL_SEG_BODY_AT : WAL_REC_HDR;
+}
+
+static void
+wal_le64_put(uint8_t *b, uint64_t v)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		b[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t
+wal_le64_get(const uint8_t *b)
+{
+	uint64_t v = 0;
+	int i;
+
+	for (i = 7; i >= 0; i--)
+		v = (v << 8) | b[i];
+	return v;
+}
+
+/* The trailer bytes of a frame: little-endian in a stamped frame, host
+ * order in a plain one (as every build before the stamp wrote it). */
+static void
+wal_trl_put(uint8_t *trl, uint64_t crc, int stamped)
+{
+	if (stamped)
+		wal_le64_put(trl, crc);
+	else
+		memcpy(trl, &crc, WAL_REC_CRC);
+}
+
+/* A sink for a frame's bytes, in order: 1, or 0 to stop (a failed write). */
+typedef int (*wal_put_fn)(void *ctx, const void *src, size_t n);
+
+/* Emit the stamped image of the frame (hdr, body, trl) through put, with
+ * `stamp` as the stamp byte: 1, or 0 if put stopped. */
+static int
+wal_stamp_emit(const uint8_t *hdr, const void *body, uint32_t len,
+    const uint8_t *trl, uint8_t stamp, wal_put_fn put, void *ctx)
+{
+	const uint8_t *src[3] = { hdr, body, trl }, *p;
+	size_t n[3] = { WAL_REC_HDR, len, WAL_REC_CRC }, room = 0, k;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		for (p = src[i]; n[i] > 0; p += k, n[i] -= k, room -= k) {
+			if (room == 0) {
+				if (!put(ctx, &stamp, 1))
+					return 0;
+				room = WAL_STAMP_RUN;
+			}
+			k = n[i] < room ? n[i] : room;
+			if (!put(ctx, p, k))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/*
  * Per-record on-disk layout is now [u64 lsn][u32 len][body:len][u64 crc].
  * The trailer is a checksum over the header bytes (lsn+len) and the body
  * (a tagged CRC32C, or the 64-bit FNV-1a of logs written before it: see
@@ -131,6 +235,9 @@ wal_fnv(uint64_t h, const uint8_t *p, size_t n)
  * than this one reads the first CRC32C frame as the end of the log.
  */
 #define WAL_SUM_TAG 0x43524332u           /* "2CRC" */
+/* The last byte of a stamped frame (the trailer's, little-endian). */
+_Static_assert((WAL_SUM_TAG >> 24) != 0,
+    "a stamped frame's last byte, the high byte of WAL_SUM_TAG, is non-zero");
 #if defined(WAL_C32C_HW)
 /* set by the build: test_wal_crc_sw builds with -DWAL_C32C_HW=0 */
 #elif defined(__GNUC__) && defined(__BYTE_ORDER__) && \
@@ -310,7 +417,9 @@ wal_fsize(int fd)
 struct wal_rd {
 	int      fd;
 	off_t    fsize;
+	int      stamped;             /* frames of a version 2 segment */
 	uint8_t *buf;                 /* WAL_RD_ONE bytes, or NULL */
+	uint8_t *dec;                 /* stamped: WAL_RD_ONE bytes, or NULL */
 	off_t    woff;                /* file offset of buf[0] */
 	size_t   wlen;                /* valid bytes in buf */
 };
@@ -335,9 +444,11 @@ wal_rd_init(struct wal_rd *r, int fd, int buffered)
 {
 	r->fd = fd;
 	r->fsize = wal_fsize(fd);
+	r->stamped = 0;
 	if (buffered)
 		wal_rd_seq(fd);
 	r->buf = buffered ? malloc(WAL_RD_ONE) : NULL;
+	r->dec = NULL;
 	r->woff = 0;
 	r->wlen = 0;
 }
@@ -372,8 +483,26 @@ wal_rd_at(struct wal_rd *r, off_t off, size_t n)
  * transaction and every commit after it in recovery (test_wal_bigtxn).
  * The length must also fit in the file.
  */
+static int wal_rd_frame_st(struct wal_rd *r, off_t off, uint64_t *lsn,
+    uint32_t *len, const uint8_t **body);
+static int wal_rd_frame_v1(struct wal_rd *r, off_t off, uint64_t *lsn,
+    uint32_t *len, const uint8_t **body);
+
 static int
 wal_rd_frame(struct wal_rd *r, off_t off, uint64_t *lsn, uint32_t *len,
+    const uint8_t **body)
+{
+	*body = NULL;
+	if (off < 0 || off + (off_t)wal_boff(r->stamped) > r->fsize)
+		return 0;
+	if (r->stamped)
+		return wal_rd_frame_st(r, off, lsn, len, body);
+	return wal_rd_frame_v1(r, off, lsn, len, body);
+}
+
+/* wal_rd_frame for a plain frame (a one-file log, a version 1 segment). */
+static int
+wal_rd_frame_v1(struct wal_rd *r, off_t off, uint64_t *lsn, uint32_t *len,
     const uint8_t **body)
 {
 	uint8_t hdr[WAL_REC_HDR], trl[WAL_REC_CRC], chunk[64 * 1024];
@@ -382,9 +511,6 @@ wal_rd_frame(struct wal_rd *r, off_t off, uint64_t *lsn, uint32_t *len,
 	uint32_t done, c, k;
 	int tagged, pass;
 
-	*body = NULL;
-	if (off < 0 || off + (off_t)WAL_REC_HDR > r->fsize)
-		return 0;
 	if ((p = wal_rd_at(r, off, WAL_REC_HDR)) != NULL)
 		memcpy(hdr, p, WAL_REC_HDR);
 	else if (pread(r->fd, hdr, WAL_REC_HDR, off) != (ssize_t)WAL_REC_HDR)
@@ -428,15 +554,167 @@ wal_rd_frame(struct wal_rd *r, off_t off, uint64_t *lsn, uint32_t *len,
 	return 0;
 }
 
-/* Verify one frame with no window (the tail-hint check). */
+/*
+ * One pass over a stamped frame's bytes, block by block: the CRC32C
+ * register over its header and body, its trailer, whether every stamp is
+ * WAL_STAMP, and, when out is not NULL, a copy of its body.
+ */
+struct wal_st {
+	uint64_t q;                   /* frame bytes seen, stamps not counted */
+	uint64_t clen;                /* bytes the checksum covers: hdr + body */
+	uint32_t c;                   /* the CRC32C register */
+	int      badstamp;
+	uint8_t  trl[WAL_REC_CRC];
+	uint8_t *out;                 /* the body, or NULL */
+};
+
+static void
+wal_st_init(struct wal_st *s, uint32_t len, uint8_t *out)
+{
+	s->q = 0;
+	s->clen = WAL_REC_HDR + (uint64_t)len;
+	s->c = ~0u;
+	s->badstamp = 0;
+	s->out = out;
+}
+
+/* Feed n frame bytes p (stamps already removed). */
+static void
+wal_st_bytes(struct wal_st *s, const uint8_t *p, size_t n)
+{
+	uint64_t a;
+	size_t m;
+
+	for (; n > 0; p += m, n -= m, s->q += m) {
+		if (s->q >= s->clen) {      /* the trailer */
+			m = n;
+			if (s->q - s->clen < WAL_REC_CRC)
+				memcpy(s->trl + (s->q - s->clen), p,
+				    n < WAL_REC_CRC - (s->q - s->clen) ? n :
+				    (size_t)(WAL_REC_CRC - (s->q - s->clen)));
+			continue;
+		}
+		m = s->clen - s->q < n ? (size_t)(s->clen - s->q) : n;
+		s->c = wal_c32c(s->c, p, m);
+		if (s->out != NULL && s->q + m > WAL_REC_HDR) {
+			a = s->q > WAL_REC_HDR ? s->q : WAL_REC_HDR;
+			memcpy(s->out + (a - WAL_REC_HDR), p + (a - s->q),
+			    (size_t)(s->q + m - a));
+		}
+	}
+}
+
+/* Feed n file bytes f of the frame, starting at a block start. */
+static void
+wal_st_blocks(struct wal_st *s, const uint8_t *f, size_t n)
+{
+	size_t i, k;
+
+	for (i = 0; i < n; i += WAL_STAMP_RUN + 1u) {
+		k = n - i < WAL_STAMP_RUN + 1u ? n - i : WAL_STAMP_RUN + 1u;
+#if !XTC_DST_BUG(XTC_DST_BUG_STAMPSKIP)  /* planted bug: stamps unchecked */
+		s->badstamp |= f[i] != WAL_STAMP;
+#endif
+		if (k > 1)
+			wal_st_bytes(s, f + i + 1, k - 1);
+	}
+}
+
+/* wal_st over the stamped frame at off with a body of len, read from the
+ * file in chunks: 1, or 0 on a short read. */
 static int
-wal_frame_ok(int fd, off_t off, off_t fsize, uint64_t *lsn, uint32_t *len)
+wal_st_file(int fd, off_t off, uint32_t len, struct wal_st *s)
+{
+	uint8_t chunk[64 * 1024];   /* a multiple of the block */
+	uint64_t fl = wal_flen(1, len), done;
+	size_t n;
+
+	for (done = 0; done < fl; done += n) {
+		n = fl - done < sizeof chunk ? (size_t)(fl - done) : sizeof chunk;
+		if (pread(fd, chunk, n, off + (off_t)done) != (ssize_t)n)
+			return 0;
+		wal_st_blocks(s, chunk, n);
+	}
+	return 1;
+}
+
+/* 1 if the pass s checked: every stamp is there and the trailer is the
+ * tagged CRC32C of the rest. */
+static int
+wal_st_ok(const struct wal_st *s)
+{
+	return !s->badstamp && wal_le64_get(s->trl) == WAL_SUM_TRL(s->c);
+}
+
+/*
+ * wal_rd_frame for a stamped frame.  A frame of one block (a body of up
+ * to 499 bytes) is contiguous in the file, and *body points into the
+ * window; a longer one in the window is checked and copied into r->dec
+ * in the same pass, and *body points there.  A frame past the window is
+ * checked from the file in chunks and *body is NULL (wal_rd_body).
+ */
+static int
+wal_rd_frame_st(struct wal_rd *r, off_t off, uint64_t *lsn, uint32_t *len,
+    const uint8_t **body)
+{
+	uint8_t hdr[1 + WAL_REC_HDR];
+	const uint8_t *p;
+	struct wal_st s;
+	uint64_t fl;
+	int multi;
+
+	if ((p = wal_rd_at(r, off, sizeof hdr)) != NULL)
+		memcpy(hdr, p, sizeof hdr);
+	else if (pread(r->fd, hdr, sizeof hdr, off) != (ssize_t)sizeof hdr)
+		return 0;
+	memcpy(lsn, hdr + 1, 8);
+	memcpy(len, hdr + 9, 4);
+	fl = wal_flen(1, *len);
+	if ((uint64_t)off + fl > (uint64_t)r->fsize)
+		return 0;                    /* runs past the end: torn */
+	p = wal_rd_at(r, off, (size_t)fl);
+	multi = fl > WAL_STAMP_RUN + 1u;
+	if (p != NULL && multi && r->dec == NULL)
+		r->dec = malloc(WAL_RD_ONE);
+	if (p == NULL || (multi && r->dec == NULL)) {
+		wal_st_init(&s, *len, NULL);
+		return wal_st_file(r->fd, off, *len, &s) && wal_st_ok(&s);
+	}
+	wal_st_init(&s, *len, multi ? r->dec : NULL);
+	wal_st_blocks(&s, p, (size_t)fl);
+	if (!wal_st_ok(&s))
+		return 0;
+	*body = multi ? r->dec : p + wal_boff(1);
+	return 1;
+}
+
+/* The body of the checked frame at off (len bytes) into out, for a frame
+ * wal_rd_frame gave no body pointer: 1, or 0 on a short read. */
+static int
+wal_rd_body(struct wal_rd *r, off_t off, uint32_t len, uint8_t *out)
+{
+	struct wal_st s;
+
+	if (!r->stamped)
+		return len == 0 || pread(r->fd, out, len,
+		    off + (off_t)WAL_REC_HDR) == (ssize_t)len;
+	wal_st_init(&s, len, out);
+	return wal_st_file(r->fd, off, len, &s);
+}
+
+/* Verify one frame with no window (the tail-hint check, the torn-tail
+ * search).  stamped: the frame of a version 2 segment. */
+static int
+wal_frame_ok(int fd, off_t off, off_t fsize, int stamped, uint64_t *lsn,
+    uint32_t *len)
 {
 	struct wal_rd r;
 	const uint8_t *body;
 	r.fd = fd;
 	r.fsize = fsize;
+	r.stamped = stamped;
 	r.buf = NULL;
+	r.dec = NULL;
 	r.woff = 0;
 	r.wlen = 0;
 	return wal_rd_frame(&r, off, lsn, len, &body);
@@ -527,6 +805,8 @@ struct wal {
 	uint64_t   release;
 	char      *dir;
 	int        dsync;            /* fd is O_DSYNC: see wal_open_fd */
+	int        stamped;          /* frames are stamped (WAL_STAMP):
+	                              * every segment the log writes */
 	int        dio;              /* ... and O_DIRECT: see wal_dio_setup */
 	uint8_t   *stage;            /* dio: WAL_STAGE aligned bytes, leader
 	                              * only: a flush's partial last block, a
@@ -624,11 +904,11 @@ wal_tail_ok(int fd, const wal_tail_t *t)
 	if (t == NULL || !t->valid || t->last_off > t->end ||
 	    t->end > (uint64_t)fsize)
 		return 0;
-	if (wal_frame_ok(fd, (off_t)t->end, fsize, &lsn, &len))
+	if (wal_frame_ok(fd, (off_t)t->end, fsize, 0, &lsn, &len))
 		return 0;                    /* the log goes on past the hint */
 	if (t->last_off == t->end)       /* an empty log */
 		return t->end == 0 && t->max_lsn == 0;
-	return wal_frame_ok(fd, (off_t)t->last_off, fsize, &lsn, &len) &&
+	return wal_frame_ok(fd, (off_t)t->last_off, fsize, 0, &lsn, &len) &&
 	    t->last_off + WAL_REC_HDR + len + WAL_REC_CRC == t->end &&
 	    lsn == t->max_lsn;
 }
@@ -866,13 +1146,16 @@ _Static_assert(WAL_SEG_BYTES_MAX % WAL_BLK == 0 &&
     WAL_SEG_BYTES_MAX + WAL_BLK - 1u <= WAL_WA_OFF_MASK,
     "a segment rounded up to WAL_BLK fits the offset field");
 #define WAL_SEG_MAGIC "SXWALSEG"
-#define WAL_SEG_VER   1u
+/* Version 2: stamped frames (WAL_STAMP).  Version 1 segments, from
+ * before the stamp, are read; the open never appends to one. */
+#define WAL_SEG_VER   2u
 #define WAL_SEG_HLEN  36u
 
 struct wal_seg_hdr {
 	uint32_t seg;
 	uint64_t first_lsn;
 	uint64_t base;
+	uint32_t ver;                 /* wal_seg_hdr_read: 1 or 2 */
 };
 
 /* Write segment header h to fd and make it durable.  0 or -1. */
@@ -913,7 +1196,8 @@ wal_seg_hdr_read(int fd, uint32_t seg, struct wal_seg_hdr *h)
 	memcpy(&h->first_lsn, b + 16, 8);
 	memcpy(&h->base, b + 24, 8);
 	memcpy(&crc, b + 32, 4);
-	return v == WAL_SEG_VER && crc == wal_crc32c(0, b, 32) &&
+	h->ver = v;
+	return (v == 1 || v == WAL_SEG_VER) && crc == wal_crc32c(0, b, 32) &&
 	    h->seg == seg && h->first_lsn != 0 &&
 	    (h->base & (WAL_BLK - 1)) == 0;
 }
@@ -1095,7 +1379,8 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  * The two are told apart by the log itself, in two steps.  First, where
  * does the failing frame end?  It would have carried LSN `last + 1`, so
  * the frame after it carries `last + 2`: the search is for those 8 bytes
- * (a frame's first field) with a checksum check per hit, so a hit by
+ * (a frame's first field, after the first stamp in a stamped frame) with
+ * a checksum check per hit, so a hit by
  * chance inside a body costs only that check.  Nothing but zeros past
  * `off` ends it at once, which is the usual tail after a crash and after
  * a clean close (the preallocated region).  With no complete `last + 2`
@@ -1108,7 +1393,7 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  * (wal_gap_has_zero_sector).  Otherwise it is damage and the caller
  * refuses the log.
  *
- * That is sound here because of three properties of this writer:
+ * That is sound here because of four properties of this writer:
  *
  *   1. A device persists a sector all or nothing, so a byte of the
  *      failing frame that is wrong lies in a sector the write did not
@@ -1134,27 +1419,26 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  *      O_DSYNC the flush's own writes stay buffered until its fdatasync,
  *      so more than one may be unpersisted; property 2 covers that, since
  *      each of those bytes is still written once and was zero before.)
+ *   4. Every 512-byte sector of the file that a written frame reaches
+ *      holds a non-zero byte of it, whatever the row: the stamp at every
+ *      512th byte of the frame and the checksum tag at its end
+ *      (WAL_STAMP).  So an all-zero share means the write did not reach
+ *      that sector, never that the row holds zeros.
  *
  * So a power cut inside one group-commit write, whose several KB the
  * device may persist out of order, leaves a zeroed sector in the frame
  * that failed, and the open ends the log there -- none of those frames
  * was acknowledged, because the write never returned.
  *
- * THE LIMIT: a frame whose extent legitimately holds an all-zero sector
- * -- because the row it carries does -- reads as a tear however it was
- * damaged, so one flipped bit in it ends the log there and the
- * acknowledged commits after it are dropped silently.  That is the
- * behaviour this check replaced, now confined to that shape.  It is not
- * rare for every payload: measured over real logs, 0 of 115,268 frames
- * of text and short rows hold such a sector, against 81 to 99.5% of
- * frames on rows holding a zero-padded fixed-width binary value or an
- * all-zero BLOB over about a kilobyte.  Closing it needs per-sector
- * evidence in the frame, which a header checksum cannot give (the torn
- * image and the flipped-bit image have byte-identical valid headers);
- * storage phase (c)/(d) gives the writer a guaranteed non-zero marker
- * byte per sector, which makes an all-zero sector mean "unwritten" by
- * construction.  A device that tears INSIDE a sector breaks property 1
- * and so breaks the test.
+ * Property 4 holds only for a segment of version 2.  In a version 1
+ * segment (unstamped frames, written by a build before the stamp, which
+ * this build reads but never appends to) a frame whose extent holds an
+ * all-zero sector by content, a zero BLOB or a zero-padded value, or
+ * whose first 1 to 7 bytes are the zero low bytes of its LSN at the end
+ * of a sector, reads as a tear however it was damaged; there one flipped
+ * bit ends the log and drops the acknowledged commits after it.  A
+ * device that tears INSIDE a sector breaks property 1 and so breaks the
+ * test.
  *
  * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
  * refuses the log).  A read error reads as damage, since an unreadable
@@ -1164,12 +1448,13 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
  * clean close), so the caller can report what the stop discards.
  */
 static int
-wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
+wal_tail_is_torn(int fd, int stamped, off_t off, uint64_t last, off_t fsize,
+    off_t *gap_at)
 {
 	uint8_t win[256 * 1024], pat[8];
 	uint64_t next = last + 2, lsn;
 	uint32_t len;
-	off_t at = off;
+	off_t at = off, h;
 	ssize_t n;
 	size_t i;
 
@@ -1191,12 +1476,16 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
 		for (i = 0; i + sizeof pat <= (size_t)n; i++) {
 			if (memcmp(win + i, pat, sizeof pat) != 0)
 				continue;
-			if (wal_frame_ok(fd, at + (off_t)i, fsize, &lsn, &len) &&
-			    lsn == next) {
+			/* A stamped frame's LSN follows its first stamp. */
+			h = at + (off_t)i - (stamped ? 1 : 0);
+#if XTC_DST_BUG(XTC_DST_BUG_TORNPLAIN)   /* planted bug: searched as plain */
+			h = at + (off_t)i;
+#endif
+			if (h >= off && wal_frame_ok(fd, h, fsize, stamped,
+			    &lsn, &len) && lsn == next) {
 				if (gap_at != NULL)
-					*gap_at = at + (off_t)i;
-				return wal_gap_has_zero_sector(fd, off,
-				    at + (off_t)i);
+					*gap_at = h;
+				return wal_gap_has_zero_sector(fd, off, h);
 			}
 		}
 		/* Overlap, so a pattern across the window boundary is seen. */
@@ -1211,9 +1500,9 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
  * A stop that cuts COMPLETE frames away deserves an operator's
  * attention.  After a crash those frames were never acknowledged, since
  * the write that would have put the failing frame there never returned.
- * But under the limit of wal_tail_is_torn above they may have been, and
- * then a part of the database has gone; without this line a truncated
- * history looks exactly like a clean start.
+ * But in a version 1 segment (see wal_tail_is_torn above) they may have
+ * been, and then a part of the database has gone; without this line a
+ * truncated history looks exactly like a clean start.
  *
  * `stop` is where the log ends and `gap` the offset of the first complete
  * frame past it.  A `gap` of 0 means nothing whole follows, which is
@@ -1227,8 +1516,8 @@ wal_tail_is_torn(int fd, off_t off, uint64_t last, off_t fsize, off_t *gap_at)
  * directory; what the cut can mean is in sqlxtc.md, not here.
  */
 static void
-wal_warn_discarded(const char *dir, uint32_t seg, int fd, off_t stop,
-    off_t gap, off_t fsize)
+wal_warn_discarded(const char *dir, uint32_t seg, int fd, int stamped,
+    off_t stop, off_t gap, off_t fsize)
 {
 	off_t at = gap, last = gap;
 	uint64_t lsn;
@@ -1237,8 +1526,8 @@ wal_warn_discarded(const char *dir, uint32_t seg, int fd, off_t stop,
 
 	if (gap == 0)
 		return;
-	while (at < fsize && wal_frame_ok(fd, at, fsize, &lsn, &len)) {
-		at += (off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC;
+	while (at < fsize && wal_frame_ok(fd, at, fsize, stamped, &lsn, &len)) {
+		at += (off_t)wal_flen(stamped, len);
 		last = at;
 		n++;
 	}
@@ -1274,13 +1563,14 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 		    "follow the previous segment");
 	k->last = h.first_lsn - 1;
 	wal_rd_init(&r, fd, 1);
+	r.stamped = h.ver >= 2;
 	while (wal_rd_frame(&r, off, &lsn, &len, &body)) {
 		if (lsn != k->last + 1) {
 			rc = wal_walk_bad(k->dir, seg,
 			    "a frame's LSN breaks the sequence");
 			break;
 		}
-		wa = WAL_WA(seg, (uint64_t)off + WAL_REC_HDR);
+		wa = WAL_WA(seg, (uint64_t)off + wal_boff(r.stamped));
 		if (body == NULL && k->cb != NULL && wa >= k->from_wa) {
 			if (len > cap) {
 				uint8_t *nb = realloc(buf, len);
@@ -1291,14 +1581,13 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 				buf = nb;
 				cap = len;
 			}
-			if (len > 0 && pread(fd, buf, len,
-			    off + (off_t)WAL_REC_HDR) != (ssize_t)len) {
+			if (!wal_rd_body(&r, off, len, buf)) {
 				rc = XTC_E_IO;
 				break;
 			}
 			body = buf;
 		}
-		off += (off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC;
+		off += (off_t)wal_flen(r.stamped, len);
 		k->last = lsn;
 		if (k->cb != NULL && wa >= k->from_wa &&
 		    k->cb(lsn, wa, body, len, k->user) != 0) {
@@ -1307,6 +1596,7 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 		}
 	}
 	free(r.buf);
+	free(r.dec);
 	free(buf);
 	k->end = off;
 	/* Only the newest segment may end before its last byte in anything
@@ -1319,12 +1609,14 @@ wal_walk_seg(struct wal_walk *k, int fd, uint32_t seg, int newest)
 	if (rc == XTC_OK && !k->stopped && newest) {
 		off_t gap = 0;
 
-		if (!wal_tail_is_torn(fd, off, k->last, r.fsize, &gap))
+		if (!wal_tail_is_torn(fd, r.stamped, off, k->last, r.fsize,
+		    &gap))
 			rc = wal_walk_bad(k->dir, seg, "a frame that does not "
 			    "check with whole frames of the log after it: the "
 			    "damage is inside the log, not a torn tail");
 		else
-			wal_warn_discarded(k->dir, seg, fd, off, gap, r.fsize);
+			wal_warn_discarded(k->dir, seg, fd, r.stamped, off, gap,
+			    r.fsize);
 	}
 	return rc;
 }
@@ -1429,6 +1721,7 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	if (hi == 0) {
 		if (wal_seg_create(w, 1, 1, 0) != 0)
 			return XTC_E_INTERNAL;
+		w->stamped = 1;
 		*o = (off_t)WAL_SEG_HDR;
 		*maxlsn = 0;
 		return XTC_OK;
@@ -1440,6 +1733,7 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	w->seg = hi;
 	w->seg_lo = lo;
 	w->seg_base = h.base;
+	w->stamped = h.ver >= 2;      /* 0: wal_open rolls past it */
 	/* k.last is at least the newest header's first LSN - 1 (the walk
 	 * starts each segment from its header). */
 	*maxlsn = k.last;
@@ -1562,6 +1856,18 @@ wal_open(const wal_opts_t *opts, wal_t **out)
 		(void)xtc_blocking_run(wal_dio_job, w, &(int){ 0 });
 	else
 		wal_dio_setup(w);
+	/* The newest segment is a version 1 one, from a build before the
+	 * stamp: its frames are read, but this build writes only stamped
+	 * frames, so the first one goes to a new segment.  The roll writes
+	 * no frame; a failed one fails the open. */
+	if (w->seg_bytes != 0 && !w->stamped &&
+	    !XTC_DST_BUG(XTC_DST_BUG_V1APPEND)) {  /* planted: append to v1 */
+		w->stamped = 1;
+		if (wal_roll(w) != XTC_OK) {
+			wal_close(w);
+			return XTC_E_IO;
+		}
+	}
 	*out = w;
 	return XTC_OK;
 }
@@ -1639,6 +1945,46 @@ ring_put(wal_t *w, uint64_t pos, const void *src, size_t n)
 		memcpy(w->ring + at, src, k);
 		memcpy(w->ring, (const uint8_t *)src + k, n - k);
 	}
+}
+
+/* A wal_put_fn into the ring at an advancing position. */
+struct wal_ring_sink {
+	wal_t   *w;
+	uint64_t pos;
+};
+
+static int
+wal_ring_sink_put(void *ctx, const void *src, size_t n)
+{
+	struct wal_ring_sink *k = ctx;
+
+	ring_put(k->w, k->pos, src, n);
+	k->pos += n;
+	return 1;
+}
+
+/* Copy the frame (hdr, record, trl) into the ring at start, stamped if
+ * the log is.  The yield is the window between the reservation and the
+ * publication that test_sim_wal_kill kills a committer in. */
+static void
+wal_ring_frame(wal_t *w, uint64_t start, const uint8_t *hdr,
+    const void *record, uint32_t len, const uint8_t *trl)
+{
+	struct wal_ring_sink k;
+
+	if (w->stamped) {
+		wal_buggify_yield("wal.append.copy_yield");
+		k.w = w;
+		k.pos = start;
+		(void)wal_stamp_emit(hdr, record, len, trl, WAL_STAMP,
+		    wal_ring_sink_put, &k);
+		return;
+	}
+	ring_put(w, start, hdr, WAL_REC_HDR);
+	wal_buggify_yield("wal.append.copy_yield");   /* reserved, unpublished */
+	if (len)
+		ring_put(w, start + WAL_REC_HDR, record, len);
+	ring_put(w, start + WAL_REC_HDR + len, trl, WAL_REC_CRC);
 }
 
 /* fl_mu held: advance the contiguous-completed watermark. */
@@ -2013,6 +2359,40 @@ wal_big_put(wal_t *w, size_t *fill, uint64_t *at, const void *src, size_t n)
 	return 1;
 }
 
+/* wal_big_put as a wal_put_fn, for a stamped frame's stream. */
+struct wal_big_sink {
+	wal_t   *w;
+	size_t   fill;
+	uint64_t at;
+};
+
+static int
+wal_big_sink_put(void *ctx, const void *src, size_t n)
+{
+	struct wal_big_sink *k = ctx;
+
+	return wal_big_put(k->w, &k->fill, &k->at, src, n);
+}
+
+/* The frame (hdr, record, trl) through wal_big_put, stamped if the log
+ * is: 1 if every full stage was written. */
+static int
+wal_big_frame(wal_t *w, struct wal_big_sink *k, const uint8_t *hdr,
+    const void *record, uint32_t len, const uint8_t *trl)
+{
+	uint8_t stamp = WAL_STAMP;
+
+#if XTC_DST_BUG(XTC_DST_BUG_STAMPBIG)    /* planted bug: big frames unstamped */
+	stamp = 0;
+#endif
+	if (w->stamped)
+		return wal_stamp_emit(hdr, record, len, trl, stamp,
+		    wal_big_sink_put, k);
+	return wal_big_put(w, &k->fill, &k->at, hdr, WAL_REC_HDR) &&
+	    wal_big_put(w, &k->fill, &k->at, record, len) &&
+	    wal_big_put(w, &k->fill, &k->at, trl, WAL_REC_CRC);
+}
+
 /*
  * The big record at `start`, direct I/O: the whole blocks from the one
  * holding `start` (its earlier, durable bytes come from the ring, as a
@@ -2026,34 +2406,53 @@ static int
 wal_write_big_dio(wal_t *w, uint64_t start, const uint8_t *hdr,
     const void *record, uint32_t len, const uint8_t *trl)
 {
-	uint64_t at = start & ~(uint64_t)(WAL_BLK - 1);
-	uint64_t end = start + WAL_REC_HDR + len + WAL_REC_CRC;
+	struct wal_big_sink bs;
+	uint64_t end = start + wal_flen(w->stamped, len);
 	uint64_t ea = end & ~(uint64_t)(WAL_BLK - 1), b;
-	size_t fill = 0, k;
-	if (!wal_big_put(w, &fill, &at, w->ring + (at & (WAL_RING - 1)),
-	    (size_t)(start - at)) ||
-	    !wal_big_put(w, &fill, &at, hdr, WAL_REC_HDR) ||
-	    !wal_big_put(w, &fill, &at, record, len) ||
-	    !wal_big_put(w, &fill, &at, trl, WAL_REC_CRC))
+	size_t k;
+
+	bs.w = w;
+	bs.fill = 0;
+	bs.at = start & ~(uint64_t)(WAL_BLK - 1);
+	if (!wal_big_put(w, &bs.fill, &bs.at,
+	    w->ring + (bs.at & (WAL_RING - 1)), (size_t)(start - bs.at)) ||
+	    !wal_big_frame(w, &bs, hdr, record, len, trl))
 		return 0;
-	if (fill > 0) {
-		k = (fill + WAL_BLK - 1) & ~(size_t)(WAL_BLK - 1);
-		memset(w->stage + fill, 0, k - fill);
+	if (bs.fill > 0) {
+		k = (bs.fill + WAL_BLK - 1) & ~(size_t)(WAL_BLK - 1);
+		memset(w->stage + bs.fill, 0, k - bs.fill);
 		if (xtc_aio_pwrite(w->fd, w->stage, (uint32_t)k,
-		    wal_foff(w, at)) != (int)k)
+		    wal_foff(w, bs.at)) != (int)k)
 			return 0;
 	}
 	/* Its partial tail block [ea, end) into the ring, for the next
-	 * flush: byte b of the frame is header, body or trailer. */
-	for (b = ea > start ? ea : start; b < end; b++) {
-		uint64_t i = b - start;
-		uint8_t c = i < WAL_REC_HDR ? hdr[i] :
-		    i < WAL_REC_HDR + (uint64_t)len ?
-		    ((const uint8_t *)record)[i - WAL_REC_HDR] :
-		    trl[i - WAL_REC_HDR - len];
-		w->ring[b & (WAL_RING - 1)] = c;
-	}
+	 * flush: the stage still holds it (from bs.at, a block start at or
+	 * below ea; nothing when the frame ended on a stage boundary). */
+	b = ea > start ? ea : start;
+	if (b < end)
+		ring_put(w, b, w->stage + (b - bs.at), (size_t)(end - b));
 	return 1;
+}
+
+/* The big stamped record at `start`, buffered: its stream staged and
+ * written WAL_STAGE at a time (the stage is the leader's, allocated
+ * here when the log has no direct I/O). */
+static int
+wal_write_big_st(wal_t *w, uint64_t start, const uint8_t *hdr,
+    const void *record, uint32_t len, const uint8_t *trl)
+{
+	struct wal_big_sink bs;
+
+	if (w->stage == NULL &&
+	    (w->stage = xtc_aligned_alloc(WAL_BLK, WAL_STAGE)) == NULL)
+		return 0;
+	bs.w = w;
+	bs.fill = 0;
+	bs.at = start;
+	if (!wal_big_frame(w, &bs, hdr, record, len, trl))
+		return 0;
+	return bs.fill == 0 || xtc_aio_pwrite(w->fd, w->stage,
+	    (uint32_t)bs.fill, wal_foff(w, bs.at)) == (int)bs.fill;
 }
 
 /* res_mu held: 1 if a frame of `need` bytes must go to a new segment
@@ -2191,9 +2590,11 @@ wal_write_big(wal_t *w, uint64_t start, uint64_t lsn, const void *record,
 	memcpy(hdr, &lsn, 8);
 	memcpy(hdr + 8, &len, 4);
 	crc = wal_rec_crc(lsn, len, record);
-	memcpy(trl, &crc, WAL_REC_CRC);
+	wal_trl_put(trl, crc, w->stamped);
 	if (w->dio)
 		return wal_write_big_dio(w, start, hdr, record, len, trl);
+	if (w->stamped)
+		return wal_write_big_st(w, start, hdr, record, len, trl);
 	ok = xtc_aio_pwrite(w->fd, hdr, WAL_REC_HDR, wal_foff(w, start)) ==
 	    (int)WAL_REC_HDR;
 	/* The body in pieces of at most 16 MiB per aio. */
@@ -2222,7 +2623,7 @@ static uint64_t
 wal_append_direct(wal_t *w, const void *record, uint32_t len, uint64_t *end,
     uint64_t *wa, int *rc)
 {
-	uint64_t need = (uint64_t)WAL_REC_HDR + len + WAL_REC_CRC, start, lsn;
+	uint64_t need = wal_flen(w->stamped, len), start, lsn;
 	uint64_t target;
 	struct wal_slot *s;
 	int ok;
@@ -2268,7 +2669,7 @@ wal_append_direct(wal_t *w, const void *record, uint32_t len, uint64_t *end,
 	lsn = ++w->next_lsn;
 	start = w->res_pos;              /* == target: nobody reserved since */
 	*wa = w->seg_bytes == 0 ? 0 :
-	    WAL_WA(w->seg, start - w->seg_base + WAL_REC_HDR);
+	    WAL_WA(w->seg, start - w->seg_base + wal_boff(w->stamped));
 	w->last_pos = start;
 	w->res_pos = start + need;
 	xtc_atomic_store_u64(&w->off, w->res_pos, xtc_mo_relaxed);
@@ -2317,7 +2718,7 @@ static uint64_t
 wal_append(wal_t *w, const void *record, uint32_t len, uint64_t *end,
     uint64_t *wa, int *rc)
 {
-	uint64_t need = (uint64_t)WAL_REC_HDR + len + WAL_REC_CRC, start, lsn, crc;
+	uint64_t need = wal_flen(w->stamped, len), start, lsn, crc;
 	uint8_t hdr[WAL_REC_HDR], trl[WAL_REC_CRC];
 	struct wal_slot *s;
 
@@ -2368,7 +2769,7 @@ wal_append(wal_t *w, const void *record, uint32_t len, uint64_t *end,
 	lsn = ++w->next_lsn;
 	start = w->res_pos;
 	*wa = w->seg_bytes == 0 ? 0 :
-	    WAL_WA(w->seg, start - w->seg_base + WAL_REC_HDR);
+	    WAL_WA(w->seg, start - w->seg_base + wal_boff(w->stamped));
 	w->last_pos = start;
 	w->res_pos += need;
 	xtc_atomic_store_u64(&w->off, w->res_pos, xtc_mo_relaxed);
@@ -2377,12 +2778,8 @@ wal_append(wal_t *w, const void *record, uint32_t len, uint64_t *end,
 	memcpy(hdr, &lsn, 8);
 	memcpy(hdr + 8, &len, 4);
 	crc = wal_rec_crc(lsn, len, record);
-	memcpy(trl, &crc, WAL_REC_CRC);
-	ring_put(w, start, hdr, WAL_REC_HDR);
-	wal_buggify_yield("wal.append.copy_yield");   /* reserved, unpublished */
-	if (len)
-		ring_put(w, start + WAL_REC_HDR, record, len);
-	ring_put(w, start + WAL_REC_HDR + len, trl, WAL_REC_CRC);
+	wal_trl_put(trl, crc, w->stamped);
+	wal_ring_frame(w, start, hdr, record, len, trl);
 	s = &w->slot[lsn & (WAL_SLOTS - 1)];
 	s->end = start + need;
 	xtc_atomic_store_u64(&s->lsn, lsn, xtc_mo_release); /* publish */
@@ -2404,8 +2801,8 @@ wal_commit_any(wal_t *w, const void *record, uint32_t len, uint64_t *lsn,
 	/* In a segmented log every byte of the frame must have an address
 	 * (else wal_end_wa past it would wrap): a record alone in its
 	 * segment starts after the header. */
-	if (w->seg_bytes != 0 && (uint64_t)WAL_SEG_HDR + WAL_REC_HDR + len +
-	    WAL_REC_CRC > WAL_WA_OFF_MASK + 1u)
+	if (w->seg_bytes != 0 && (uint64_t)WAL_SEG_HDR + wal_flen(w->stamped,
+	    len) > WAL_WA_OFF_MASK + 1u)
 		return XTC_E_INVAL;
 	/*
 	 * A kill (xtc_exit_pid, a linked exit) raised at a park point below

@@ -394,7 +394,7 @@ scan_diag(const char *path)
 	if (fd < 0)
 		return;
 	fsize = wal_fsize(fd);
-	while (wal_frame_ok(fd, o, fsize, &lsn, &len)) {
+	while (wal_frame_ok(fd, o, fsize, 0, &lsn, &len)) {
 		o += (off_t)WAL_REC_HDR + (off_t)len + (off_t)WAL_REC_CRC;
 		n++;
 	}

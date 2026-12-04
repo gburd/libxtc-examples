@@ -236,13 +236,15 @@ int wal_checkpoint(wal_t *w, const char *path,
  *
  *     wa = seg (32 bits) | byte offset in the segment (32 bits)
  *
- * so wa 0 is "none", and wa order is log order.  A record's sub-record
- * at byte k of the body the committer built is at wa + k.  The first
- * WAL_SEG_HDR bytes of a segment are its header (the segment number,
- * the first LSN it issues and its log position, under a CRC32C),
+ * so wa 0 is "none", and wa order is log order.  wa is the file offset
+ * of the record's body; a sub-record at byte k of the body is ordered by
+ * wa + k, but a body longer than 499 bytes is not contiguous in the file
+ * (WAL_SEG_BODY_AT below), so read it through a scan, not at wa + k.  The
+ * first WAL_SEG_HDR bytes of a segment are its header (the segment
+ * number, the first LSN it issues and its log position, under a CRC32C),
  * durable before the segment takes a frame, so the first frame's body
- * is at offset WAL_SEG_HDR + 12 and the LSN keeps rising even when
- * retention has deleted every segment that held a frame.
+ * is at offset WAL_SEG_HDR + WAL_SEG_BODY_AT and the LSN keeps rising
+ * even when retention has deleted every segment that held a frame.
  *
  * Retention: wal_set_release(w, wa) says every frame below wa is no
  * longer needed (the caller owns the rule: STORAGE_DESIGN 6.4); a
@@ -270,6 +272,25 @@ int wal_checkpoint(wal_t *w, const char *path,
 /* The largest segment_bytes: rounded up to the 4 KiB direct-I/O block,
  * a segment's every offset still fits the offset field. */
 #define WAL_SEG_BYTES_MAX (WAL_WA_OFF_MASK + 1u - 4096u)
+
+/*
+ * A segment's frame (header version 2; wal.c, WAL_STAMP): a stamp byte at
+ * every 512th byte of the frame from its first, and between them the LSN
+ * (8), the body length (4), the body and the checksum (8).  So the
+ * length is the u32 at byte WAL_SEG_LEN_AT of the frame, and the body
+ * starts at WAL_SEG_BODY_AT, where its WAL address points.  A body of up
+ * to 499 bytes is contiguous from there; a longer one has a stamp every
+ * 511 bytes.  For tools and tests that walk a segment by hand.
+ */
+#define WAL_SEG_LEN_AT  9u
+#define WAL_SEG_BODY_AT 13u
+static inline uint64_t
+wal_seg_frame_bytes(uint32_t len)
+{
+	uint64_t p = 20u + (uint64_t)len;
+
+	return p + (p + 510u) / 511u;
+}
 
 /* wal_commit that also returns the WAL address of the record's body in
  * *wa (0 for a one-file log).  The address is assigned with the LSN. */
