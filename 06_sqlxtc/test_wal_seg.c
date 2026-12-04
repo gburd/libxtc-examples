@@ -492,8 +492,11 @@ t_pre(void)
 	close(fd);
 	seg_path(3, p, sizeof p);
 	next = lsn + 1;
-	memcpy(torn, &next, 8);
-	memcpy(torn + 8, "\x40\0\0\0junk", 8);
+	/* A version 2 frame: the stamp, then the lsn and a length that
+	 * promises more than is there (wal.h, WAL_SEG_LEN_AT). */
+	torn[0] = 0xA5;
+	memcpy(torn + 1, &next, 8);
+	memcpy(torn + 9, "\x40\0\0\0jun", 7);
 	CK((fd = open(p, O_RDWR)) >= 0 &&
 	    pwrite(fd, torn, sizeof torn, (off_t)WAL_WA_OFF(wa) + 4 + 8) ==
 	    (ssize_t)sizeof torn);
@@ -506,7 +509,7 @@ t_pre(void)
 		return;
 	CK(seg_size(4) < 0);
 	CK(wal_commit_wa(w, "after", 5, &lsn1, &wa1) == XTC_OK);
-	CK(lsn1 == lsn + 1 && wa1 == wa + 4 + 8 + 12);
+	CK(lsn1 == lsn + 1 && wa1 == wa + 4 + 8 + WAL_SEG_BODY_AT);
 	wal_close(w);
 	printf("  pre: a roll switches to a segment made ahead of it, unlinks "
 	    "follow it; an unused one is removed at reopen\n");
