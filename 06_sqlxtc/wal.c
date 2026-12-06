@@ -58,10 +58,12 @@
 #define WAL_REC_CRC      8u      /* on-disk per-record trailer: u64 checksum */
 
 /*
- * The stamped frame of a version 2 segment.  A frame's bytes are cut into
- * 512-byte blocks counted from the frame's first byte; byte 0 of every
- * block is WAL_STAMP, and the other 511 carry the frame as below (lsn,
- * len, body, trailer) in order.  The blocks count from the frame and not
+ * The stamped frame of a version 2 or 3 segment.  A frame's bytes are cut
+ * into 512-byte blocks counted from the frame's first byte; byte 0 of
+ * every block is WAL_STAMP (in version 3 the first block's may be
+ * WAL_STAMP_SYNC instead, a flush boundary: see wal_tail_is_torn), and
+ * the other 511 carry the frame as below (lsn, len, body, trailer) in
+ * order.  The blocks count from the frame and not
  * from the file, so a frame's size depends only on its body, and the
  * reservation (which sizes a frame before its offset is known) is the
  * same as for a plain frame.  The trailer goes out little-endian, so
@@ -76,8 +78,8 @@
  * whose middle sector a torn write never reached reads back with the
  * right data and only its stamp missing, and accepted, it would sit in
  * the log with an all-zero share, where a later flipped bit in it would
- * read as a tear.  One flipped bit cannot zero a share (WAL_STAMP has
- * four bits set, the tag byte three).
+ * read as a tear.  One flipped bit cannot zero a share (each stamp value
+ * has four bits set, the tag byte three).
  * One-file logs (segment_bytes 0) have no header to carry a version and
  * keep the plain frame.
  */
@@ -1572,24 +1574,35 @@ wal_marked_from(const struct wal_tail_q *q, off_t h, uint64_t lo)
  * block): the frames after the damaged one are whole, and they hold
  * commits this store acknowledged.
  *
- * The two are told apart by the log itself, in two steps.  First, where
- * does the failing frame end?  It would have carried LSN `last + 1`, so
- * the frame after it carries `last + 2`: the search is for those 8 bytes
- * (a frame's first field, after the first stamp in a stamped frame) with
- * a checksum check per hit, so a hit by
- * chance inside a body costs only that check.  Nothing but zeros past
- * `off` ends it at once, which is the usual tail after a crash and after
- * a clean close (the preallocated region).  With no complete `last + 2`
- * frame anywhere past `off`, nothing acknowledged follows and the stop is
- * a tail.
+ * The two are told apart by the log itself.  Nothing but zeros past
+ * `off` ends the log at once, which is the usual tail after a crash and
+ * after a clean close (the preallocated region).  Otherwise, in steps:
  *
- * Second, with a complete `last + 2` frame at `h`, the failing frame's
- * true extent is [off, h), and the stop is a tear exactly when some
- * 512-byte sector of the file has its bytes inside that extent all zero
- * (wal_gap_has_zero_sector).  Otherwise it is damage and the caller
- * refuses the log.
+ * First, in a stamped segment, is the failing frame WHOLE (wal_st_whole:
+ * its extent, by the length it carries, fits in the file, and every stamp
+ * and its last byte are non-zero)?  Then the write reached every sector
+ * of it (property 4 below), so it was written in full and has changed
+ * since: damage, wherever it is, the last durable frame too.
  *
- * That is sound here because of four properties of this writer:
+ * Second, where does the failing frame end?  It would have carried LSN
+ * `last + 1`, so a frame after it carries a higher one, at most one per
+ * smallest frame the rest of the file could hold: the search is for any
+ * of those LSNs (wal_next_frame), checked per hit, and the first complete
+ * frame in file order, at `h`, bounds the failing extent [off, h).  More
+ * than one damaged frame in a row is then still bounded by the first
+ * whole frame after them.  With no complete frame anywhere past `off`,
+ * nothing acknowledged follows and the stop is a tail.
+ *
+ * Third, in a version 3 segment, is there a flush boundary past the stop
+ * (property 5: a checking frame from `h` on whose first stamp is
+ * WAL_STAMP_SYNC, wal_marked_from)?  Then the failing frame was durable
+ * before that frame was written: damage.
+ *
+ * Last, the stop is a tear exactly when some 512-byte sector of the file
+ * has its bytes inside [off, h) all zero (wal_gap_has_zero_sector).
+ * Otherwise it is damage and the caller refuses the log.
+ *
+ * That is sound here because of five properties of this writer:
  *
  *   1. A device persists a sector all or nothing, so a byte of the
  *      failing frame that is wrong lies in a sector the write did not
@@ -1620,28 +1633,49 @@ wal_marked_from(const struct wal_tail_q *q, off_t h, uint64_t lo)
  *      512th byte of the frame and the checksum tag at its end
  *      (WAL_STAMP).  So an all-zero share means the write did not reach
  *      that sector, never that the row holds zeros.
+ *   5. A flush whose range starts where everything before it is already
+ *      durable (`from == durable_off` in wal_flush_locked, read under
+ *      fl_mu) writes its first frame's first stamp as WAL_STAMP_SYNC;
+ *      every other stamp is WAL_STAMP.  So a marked frame was written
+ *      only after every byte before it was durable, and no frame before
+ *      a marked one can be torn by a power cut.  A big record's direct
+ *      write leaves `written` past durable_off until a flush syncs it, so
+ *      the flush after it does not mark.  One flipped bit cannot turn
+ *      one stamp value into the other (they differ in all eight bits).
  *
  * So a power cut inside one group-commit write, whose several KB the
  * device may persist out of order, leaves a zeroed sector in the frame
- * that failed, and the open ends the log there -- none of those frames
- * was acknowledged, because the write never returned.
+ * that failed and no marked frame after it, and the open ends the log
+ * there -- none of those frames was acknowledged, because the write
+ * never returned.
  *
- * Property 4 holds only for a segment of version 2.  In a version 1
- * segment (unstamped frames, written by a build before the stamp, which
- * this build reads but never appends to) a frame whose extent holds an
- * all-zero sector by content, a zero BLOB or a zero-padded value, or
- * whose first 1 to 7 bytes are the zero low bytes of its LSN at the end
- * of a sector, reads as a tear however it was damaged; there one flipped
- * bit ends the log and drops the acknowledged commits after it.  A
- * device that tears INSIDE a sector breaks property 1 and so breaks the
- * test.
+ * What the rule still reads as a tear: damage that leaves an all-zero
+ * sector in a frame that no checking marked frame follows, which is the
+ * frames of the last group commit (and of the one flush right after a
+ * big record's direct write, which is not marked), and a flipped bit in the
+ * length field that lengthens the newest frame past what was written, so
+ * the frame no longer reads as whole.  Either loses the frames from the
+ * damage to the end of the log, normally at most the last group commit,
+ * and the open reports the whole ones among them (wal_warn_discarded).
+ *
+ * Property 4 holds only for a segment of version 2 or 3, and property 5
+ * only for version 3.  In a version 2 segment (written by a build before
+ * the flush mark, which this build reads but never appends to) a block
+ * zeroed in the middle of the log reads as a tear when whole frames
+ * follow it.  In a version 1 segment (unstamped frames, written by a
+ * build before the stamp) a frame whose extent holds an all-zero sector
+ * by content, a zero BLOB or a zero-padded value, or whose first 1 to 7
+ * bytes are the zero low bytes of its LSN at the end of a sector, reads
+ * as a tear however it was damaged; there one flipped bit ends the log
+ * and drops the acknowledged commits after it.  A device that tears
+ * INSIDE a sector breaks property 1 and so breaks the test.
  *
  * 1 (a torn tail: end the log at `off`), or 0 (damage: the caller
  * refuses the log).  A read error reads as damage, since an unreadable
  * tail cannot be shown to hold nothing.  *gap_at, when non-NULL, takes
- * the offset of the complete `last + 2` frame found past `off`, or 0
- * when nothing whole follows (the all-zeros tail of every crash and
- * clean close), so the caller can report what the stop discards.
+ * the offset of the first complete frame found past `off`, or 0 when
+ * nothing whole follows (the all-zeros tail of every crash and clean
+ * close), so the caller can report what the stop discards.
  */
 static int
 wal_tail_is_torn(int fd, uint32_t ver, off_t off, uint64_t last, off_t fsize,
@@ -1686,8 +1720,9 @@ wal_tail_is_torn(int fd, uint32_t ver, off_t off, uint64_t last, off_t fsize,
  * A stop that cuts COMPLETE frames away deserves an operator's
  * attention.  After a crash those frames were never acknowledged, since
  * the write that would have put the failing frame there never returned.
- * But in a version 1 segment (see wal_tail_is_torn above) they may have
- * been, and then a part of the database has gone; without this line a
+ * But in a version 1 or 2 segment, or past damage that the rule still
+ * reads as a tear (see wal_tail_is_torn above), they may have been, and
+ * then a part of the database has gone; without this line a
  * truncated history looks exactly like a clean start.
  *
  * `stop` is where the log ends and `gap` the offset of the first complete

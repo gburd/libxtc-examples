@@ -90,10 +90,11 @@ typedef struct wal_opts {
 	                            * reads them, so their damage can hide no
 	                            * commit.  0: from the oldest. */
 	int         defer_upgrade; /* segmented append only: 1 leaves a
-	                            * version 1 newest segment as it is, and
-	                            * the caller must call wal_upgrade before
-	                            * the first commit; 0 starts the version 2
-	                            * segment in wal_open (wal_upgrade). */
+	                            * version 1 or 2 newest segment as it is,
+	                            * and the caller must call wal_upgrade
+	                            * before the first commit; 0 starts the
+	                            * version 3 segment in wal_open
+	                            * (wal_upgrade). */
 } wal_opts_t;
 
 typedef struct wal_stats {
@@ -281,9 +282,11 @@ int wal_checkpoint(wal_t *w, const char *path,
 #define WAL_SEG_BYTES_MAX (WAL_WA_OFF_MASK + 1u - 4096u)
 
 /*
- * A segment's frame (header version 2; wal.c, WAL_STAMP): a stamp byte at
- * every 512th byte of the frame from its first, and between them the LSN
- * (8), the body length (4), the body and the checksum (8).  So the
+ * A segment's frame (header version 2 or 3; wal.c, WAL_STAMP): a stamp
+ * byte at every 512th byte of the frame from its first (0xA5; in version
+ * 3 the first may be 0x5A, which marks the first frame of a flush that
+ * started once everything before it was durable), and between them the
+ * LSN (8), the body length (4), the body and the checksum (8).  So the
  * length is the u32 at byte WAL_SEG_LEN_AT of the frame, and the body
  * starts at WAL_SEG_BODY_AT, where its WAL address points.  A body of up
  * to 499 bytes is contiguous from there; a longer one has a stamp every
@@ -327,10 +330,10 @@ void wal_seg_range(wal_t *w, uint32_t *lo, uint32_t *cur);
  * the retention applied; XTC_E_INVAL on a one-file log. */
 int  wal_roll(wal_t *w);
 
-/* When the newest segment is a version 1 one (a build before the stamp),
- * start a version 2 segment, since this build writes only stamped
+/* When the newest segment is a version 1 or 2 one (an older build),
+ * start a version 3 segment, since this build writes only version 3
  * frames: XTC_OK, or the roll's error.  XTC_OK and nothing done for a
- * version 2 log or a one-file log.  wal_open does it unless
+ * version 3 log or a one-file log.  wal_open does it unless
  * wal_opts_t.defer_upgrade asked it not to; a caller that defers does it
  * once nothing below it can still refuse the open, so a crash in the
  * roll cannot leave behind a log its own records disagree with (sqlxtc's
