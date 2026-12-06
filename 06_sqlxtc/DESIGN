@@ -362,7 +362,15 @@ file-aligned sector of the failing frame's extent is all zero, which
 means the write never reached it (so nothing past it was acknowledged,
 and the log ends there), where an extent written whole and then
 changed is damage and refuses the store rather than drop the commits
-behind it.  A cut that discards WHOLE frames is logged at WARN with
+behind it.  A failing frame whose stamps and last byte are all present
+was written whole, so the newest frame is refused too, with nothing
+behind it; and a frame marked as a flush boundary (segment version 3:
+the first frame of a flush that started once everything before it was
+durable) behind the failing one proves the failing one was durable, so
+a zeroed block is refused although it leaves a zero sector.  What still
+reads as torn is damage inside the last group commit and a flipped bit
+that lengthens the newest frame's length field.  A cut that discards
+WHOLE frames is logged at WARN with
 their count and byte span, so a truncated history does not look like a
 clean start; a plain crash or clean close leaves only zeros past the
 stop, and that case is silent.
@@ -382,7 +390,8 @@ discarded at WARN.  Closing it needs per-sector evidence in the frame
 (a frame-header checksum cannot: the torn image and the flipped-bit
 image have byte-identical valid headers), so phase (c)/(d) gives the
 writer a guaranteed non-zero marker byte per 512-byte sector, which
-makes an all-zero sector mean "unwritten" by construction.
+makes an all-zero sector mean "unwritten" by construction (segment
+version 2; version 3 adds the flush-boundary mark).
 
 What an operator does after a refusal.  The refusal names its cause
 and leaves every file as it was, so each step below can be tried and
