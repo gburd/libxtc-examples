@@ -97,5 +97,9 @@
 /* xstore.c: the GC horizon scan skips the snapshot registry's overflow
  * list, so a connection that found every slot claimed reads unpinned */
 #define XTC_DST_BUG_OVFSKIP    221
+/* wal.c: the open does not read a whole stamped newest-segment frame that
+ * fails its check as damage, so a flip in the newest durable frame cuts
+ * the log before it */
+#define XTC_DST_BUG_WHOLEOFF   222
 
 #endif /* SQLXTC_SX_DST_H */

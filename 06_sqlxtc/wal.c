@@ -1422,6 +1422,39 @@ wal_gap_has_zero_sector(int fd, off_t off, off_t next)
 }
 
 /*
+ * 1 if the stamped frame at off reached the disk in full: its extent, by
+ * the length it carries, fits in the file, and every stamp and its last
+ * byte are non-zero.  A write cut short leaves a sector of the extent
+ * the device never got, whose share holds a stamp or the last byte, all
+ * zero (property 4 of wal_tail_is_torn below); that holds when the cut
+ * falls in the length field too, since the sector after the frame's
+ * first holds the stamp at frame byte 512, or, for a frame that short,
+ * its last byte.  So such a frame that fails its check was damaged at
+ * rest.  The test is for a
+ * non-zero byte and not for the stamp's value: a flipped bit cannot zero
+ * a stamp (WAL_STAMP) or the tag byte, and a stamp with a flipped bit
+ * must still count as written.  0 also on a read error.
+ */
+static int
+wal_st_whole(int fd, off_t off, off_t fsize)
+{
+	uint8_t hdr[WAL_SEG_BODY_AT], b;
+	uint64_t fl, k;
+	uint32_t len;
+
+	if (pread(fd, hdr, sizeof hdr, off) != (ssize_t)sizeof hdr)
+		return 0;
+	memcpy(&len, hdr + WAL_SEG_LEN_AT, 4);
+	fl = wal_flen(1, len);
+	if ((uint64_t)off + fl > (uint64_t)fsize)
+		return 0;
+	for (k = 0; k < fl; k += WAL_STAMP_RUN + 1u)
+		if (pread(fd, &b, 1, off + (off_t)k) != 1 || b == 0)
+			return 0;
+	return pread(fd, &b, 1, off + (off_t)fl - 1) == 1 && b != 0;
+}
+
+/*
  * Is the newest segment's stop at `off` a TORN TAIL (what a crash, a kill
  * or a power cut leaves) rather than damage in the middle of the log?
  *
@@ -1521,6 +1554,12 @@ wal_tail_is_torn(int fd, int stamped, off_t off, uint64_t last, off_t fsize,
 	 * a clean close (the preallocated region, which ends every scan). */
 	if (wal_zero_from(fd, off))
 		return 1;
+#if !XTC_DST_BUG(XTC_DST_BUG_WHOLEOFF)   /* planted bug: no whole-frame rule */
+	/* A whole stamped frame that does not check: damage, wherever it is
+	 * (the last durable frame too, which nothing whole follows). */
+	if (stamped && wal_st_whole(fd, off, fsize))
+		return 0;
+#endif
 	memcpy(pat, &next, sizeof pat);
 	while (at < fsize) {
 		n = pread(fd, win, sizeof win, at);
