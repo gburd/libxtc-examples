@@ -101,5 +101,8 @@
  * fails its check as damage, so a flip in the newest durable frame cuts
  * the log before it */
 #define XTC_DST_BUG_WHOLEOFF   222
+/* wal.c: the torn-tail search looks only for the frame of LSN last + 2,
+ * so when that frame is damaged too the stop reads as a tear */
+#define XTC_DST_BUG_NEXTONLY   223
 
 #endif /* SQLXTC_SX_DST_H */

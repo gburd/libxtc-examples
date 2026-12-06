@@ -1455,6 +1455,54 @@ wal_st_whole(int fd, off_t off, off_t fsize)
 }
 
 /*
+ * The first checking frame at or past `from` whose LSN is in (lo, hi]: 1
+ * with its offset in *h, 0 when there is none before the end of the file,
+ * -1 on a read error.  The search is for the 8 LSN bytes (a frame's first
+ * field, after the first stamp in a stamped frame) with a checksum check
+ * per hit, so a hit by chance inside a body costs only that check; in a
+ * stamped frame the byte before them must be a stamp, which keeps the
+ * stamps of a zero BLOB (WAL_STAMP and then zeros, read as a small LSN)
+ * from costing a check each.
+ */
+static int
+wal_next_frame(int fd, int stamped, off_t from, uint64_t lo, uint64_t hi,
+    off_t fsize, off_t *h)
+{
+	uint8_t win[256 * 1024];
+	uint64_t v, lsn;
+	uint32_t len;
+	off_t at = from;
+	ssize_t n;
+	size_t i, s = stamped ? 1 : 0;
+
+	while (at < fsize) {
+		n = pread(fd, win, sizeof win, at);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			return -1;
+		if ((size_t)n < s + 8)
+			return 0;            /* no frame can start in what is left */
+		for (i = 0; i + s + 8 <= (size_t)n; i++) {
+			memcpy(&v, win + i + s, 8);
+			if (v <= lo || v > hi || (s != 0 && win[i] != WAL_STAMP))
+				continue;
+			*h = at + (off_t)i;
+#if XTC_DST_BUG(XTC_DST_BUG_TORNPLAIN)   /* planted bug: searched as plain */
+			*h = at + (off_t)i + (off_t)s;
+#endif
+			if (wal_frame_ok(fd, *h, fsize, stamped, &lsn, &len) &&
+			    lsn == v)
+				return 1;
+		}
+		/* Overlap, so a frame start across the window boundary is
+		 * seen. */
+		at += n - (off_t)(s + 8 - 1);
+	}
+	return 0;
+}
+
+/*
  * Is the newest segment's stop at `off` a TORN TAIL (what a crash, a kill
  * or a power cut leaves) rather than damage in the middle of the log?
  *
@@ -1541,12 +1589,9 @@ static int
 wal_tail_is_torn(int fd, int stamped, off_t off, uint64_t last, off_t fsize,
     off_t *gap_at)
 {
-	uint8_t win[256 * 1024], pat[8];
-	uint64_t next = last + 2, lsn;
-	uint32_t len;
-	off_t at = off, h;
-	ssize_t n;
-	size_t i;
+	uint64_t lo = last + 1, hi;
+	off_t h;
+	int r;
 
 	if (gap_at != NULL)
 		*gap_at = 0;
@@ -1560,34 +1605,18 @@ wal_tail_is_torn(int fd, int stamped, off_t off, uint64_t last, off_t fsize,
 	if (stamped && wal_st_whole(fd, off, fsize))
 		return 0;
 #endif
-	memcpy(pat, &next, sizeof pat);
-	while (at < fsize) {
-		n = pread(fd, win, sizeof win, at);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return n == 0;       /* end of file: torn; error: damage */
-		if ((size_t)n < sizeof pat)
-			return 1;            /* no frame can start in what is left */
-		for (i = 0; i + sizeof pat <= (size_t)n; i++) {
-			if (memcmp(win + i, pat, sizeof pat) != 0)
-				continue;
-			/* A stamped frame's LSN follows its first stamp. */
-			h = at + (off_t)i - (stamped ? 1 : 0);
-#if XTC_DST_BUG(XTC_DST_BUG_TORNPLAIN)   /* planted bug: searched as plain */
-			h = at + (off_t)i;
+	/* The frame of LSN last + 1 + k starts at least k smallest frames
+	 * past off, so no frame of the log past off carries a higher LSN. */
+	hi = lo + (uint64_t)(fsize - off) / wal_flen(stamped, 0) + 1u;
+#if XTC_DST_BUG(XTC_DST_BUG_NEXTONLY)    /* planted bug: only last + 2 */
+	hi = lo + 1u;
 #endif
-			if (h >= off && wal_frame_ok(fd, h, fsize, stamped,
-			    &lsn, &len) && lsn == next) {
-				if (gap_at != NULL)
-					*gap_at = h;
-				return wal_gap_has_zero_sector(fd, off, h);
-			}
-		}
-		/* Overlap, so a pattern across the window boundary is seen. */
-		at += n - (off_t)(sizeof pat - 1);
-	}
-	return 1;
+	r = wal_next_frame(fd, stamped, off, lo, hi, fsize, &h);
+	if (r <= 0)
+		return r == 0;               /* none: torn; error: damage */
+	if (gap_at != NULL)
+		*gap_at = h;
+	return wal_gap_has_zero_sector(fd, off, h);
 }
 
 /*
