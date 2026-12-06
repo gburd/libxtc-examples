@@ -104,5 +104,8 @@
 /* wal.c: the torn-tail search looks only for the frame of LSN last + 2,
  * so when that frame is damaged too the stop reads as a tear */
 #define XTC_DST_BUG_NEXTONLY   223
+/* wal.c: a flush never marks its first frame as a flush boundary
+ * (WAL_STAMP_SYNC), so a zeroed block in the log reads as a tear */
+#define XTC_DST_BUG_SYNCOFF    228
 
 #endif /* SQLXTC_SX_DST_H */

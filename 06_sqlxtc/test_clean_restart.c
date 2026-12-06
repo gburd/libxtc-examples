@@ -398,6 +398,28 @@ cut_log_end(void)
 }
 
 /*
+ * Make the frames from `at` (a frame start) to the end of the newest
+ * segment's live frames one group-commit write: a flush marks only its
+ * first frame (WAL_STAMP_SYNC, wal.c), so every frame start gets the
+ * plain stamp, 0xA5.  The checksum leaves the stamps out.  The tests
+ * below build a power cut's image from a log of separate commits, and a
+ * real cut leaves whole frames past a hole only inside the one write it
+ * interrupted.
+ */
+static void
+one_write_from(int fd, off_t at)
+{
+	static const uint8_t stamp = 0xA5;
+	off_t end = live_end(fd);
+	uint32_t len;
+
+	while (at < end && pread(fd, &len, 4, at + WAL_SEG_LEN_AT) == 4) {
+		CK(pwrite(fd, &stamp, 1, at) == 1);
+		at += (off_t)wal_seg_frame_bytes(len);
+	}
+}
+
+/*
  * A power cut leaves whole frames past the stop, so the open discards
  * them and must SAY SO: an operator cannot otherwise tell a truncated
  * history from a clean start, which matters because under the limit of
@@ -458,6 +480,7 @@ cut_logged(const char *path, int power)
 		s = stop + (512 - stop % 512) % 512;
 		CK(s + 512 <= next);
 		CK(pwrite(fd, zeros, 512, s) == 512);
+		one_write_from(fd, next);
 		close(fd);
 		keep = CUT_ROWS / 2;
 	}
@@ -574,11 +597,13 @@ power_cut(const char *path, int tail)
 	if (tail) {
 		CK(stop != 0 && next - stop < 512);
 		zat = next - 512 > stop ? next - 512 : stop;
+		one_write_from(fd, next);
 	} else {
 		stop = ends[PC_ROWS / 2 - 1];
 		next = ends[PC_ROWS / 2];
 		s = stop + (512 - stop % 512) % 512;
 		CK(s + 512 <= next);     /* a whole sector inside the frame */
+		one_write_from(fd, next);
 		zat = s;
 		next = s + 512;
 	}

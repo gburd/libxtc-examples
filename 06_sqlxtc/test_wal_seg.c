@@ -841,8 +841,8 @@ t_old(void)
 	CK(wal_upgrade(w) == XTC_OK);
 	wal_seg_range(w, &lo, &cur);
 	CK(lo == 1 && cur == 2);
-	CK(seg_ver(1) == 1 && seg_ver(2) == 2);
-	CK(wal_upgrade(w) == XTC_OK);           /* a version 2 log: nothing */
+	CK(seg_ver(1) == 1 && seg_ver(2) == 3);
+	CK(wal_upgrade(w) == XTC_OK);           /* a version 3 log: nothing */
 	wal_seg_range(w, &lo, &cur);
 	CK(cur == 2);
 	wal_close(w);
@@ -855,7 +855,7 @@ t_old(void)
 		return;
 	wal_seg_range(w, &lo, &cur);
 	CK(lo == 1 && cur == 2);
-	CK(seg_ver(1) == 1 && seg_ver(2) == 2);
+	CK(seg_ver(1) == 1 && seg_ver(2) == 3);
 	for (k = 0; k < 3; k++)
 		CK(wal_commit_wa(w, "new-rec", 7, &lsn, &wa) == XTC_OK);
 	CK(lsn == OLD_N + 3 && WAL_WA_SEG(wa) == 2);
@@ -891,7 +891,7 @@ t_old(void)
 	CK(lsn == OLD_N + 5 && WAL_WA_SEG(wa) == 2);
 	wal_close(w);
 	printf("  old: a version 1 segment reads frame for frame; the append "
-	    "open writes on in a version 2 segment, stamped; a deferred "
+	    "open writes on in a version 3 segment, stamped; a deferred "
 	    "upgrade writes nothing until wal_upgrade\n");
 }
 
