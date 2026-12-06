@@ -41,9 +41,22 @@
  *	             libxtc-examples 8484024 and earlier wrote them, built
  *	             here byte by byte) is read, frame for frame; the append
  *	             open leaves it as it is and puts the next commit in a new
- *	             segment of version 2, whose frames carry a stamp at every
+ *	             segment of version 3, whose frames carry a stamp at every
  *	             512th byte and end in the checksum tag's high byte; the
- *	             chain of both reads back whole, and reopens.
+ *	             chain of both reads back whole, and reopens;
+ *	  tail       the newest segment's stop, on segments built byte by
+ *	             byte (versions 2 and 3): a flipped bit in the newest
+ *	             frame, in two adjacent frames, or in the length field
+ *	             where it shortens the frame refuses the log; a 4 KiB
+ *	             block zeroed in the middle refuses it when a marked frame
+ *	             (a flush boundary, version 3) follows, and reads as a
+ *	             tear in version 2; a torn last write (a zero sector in
+ *	             it, nothing marked after), a length field a tear split,
+ *	             and a length flip that lengthens the newest frame end
+ *	             the log there; the marked stamp does not check in a
+ *	             version 2 segment or as an inner stamp; a version 2
+ *	             newest segment rolls to version 3, whose first flush is
+ *	             marked.
  *
  *	Under valgrind it needs --fair-sched=yes, as test/test_valgrind.sh
  *	runs it (with XTC_UNDER_VALGRIND=1).  While a roll writes the new
@@ -895,6 +908,242 @@ t_old(void)
 	    "upgrade writes nothing until wal_upgrade\n");
 }
 
+/*
+ * The newest segment's stop (t_tail), on segment 1 built byte by byte:
+ * header version `ver`, n frames with text bodies of lens[i] bytes, LSNs
+ * 1..n, then zeros.  The frames form flushes of TFLUSH, and in version 3
+ * the first frame of each is marked (first stamp 0x5A, wal.c
+ * WAL_STAMP_SYNC), as the writer marks a flush that starts once
+ * everything before it is durable.  tail_off[i] is frame i + 1's offset.
+ */
+#define TN     40
+#define TBODY  300
+#define TFLUSH 5
+static off_t tail_off[TN + 1];
+
+/* The stamped image of frame (lsn, body of len) into f, its first stamp
+ * `first`: its size (wal_seg_frame_bytes). */
+static size_t
+tail_frame(uint8_t *f, uint64_t lsn, const uint8_t *body, uint32_t len,
+    uint8_t first)
+{
+	static uint8_t st[20 + 4096];
+	uint64_t trl;
+	size_t i, n = 0;
+
+	memcpy(st, &lsn, 8);
+	memcpy(st + 8, &len, 4);
+	memcpy(st + 12, body, len);
+	trl = (uint64_t)0x43524332u << 32 | crc32c(0, st, 12u + len);
+	for (i = 0; i < 8; i++)
+		st[12 + len + i] = (uint8_t)(trl >> (8 * i));
+	for (i = 0; i < 20u + len; i++) {
+		if (n % 512 == 0) {
+			f[n] = n == 0 ? first : 0xA5;
+			n++;
+		}
+		f[n++] = st[i];
+	}
+	return n;
+}
+
+static void
+tail_build(uint32_t ver, const uint32_t *lens, int n)
+{
+	static uint8_t f[8192], body[4096], zeros[8192];
+	uint8_t h[36];
+	uint32_t seg = 1, c;
+	uint64_t first = 1, base = 0;
+	off_t at = WAL_SEG_HDR;
+	size_t fl;
+	char p[300];
+	int fd, i;
+
+	cleanup();
+	CK(mkdir(g_dir, 0700) == 0);
+	seg_path(1, p, sizeof p);
+	CK((fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600)) >= 0);
+	if (fd < 0)
+		return;
+	memset(h, 0, sizeof h);
+	memcpy(h, "SXWALSEG", 8);
+	memcpy(h + 8, &ver, 4);
+	memcpy(h + 12, &seg, 4);
+	memcpy(h + 16, &first, 8);
+	memcpy(h + 24, &base, 8);
+	c = crc32c(0, h, 32);
+	memcpy(h + 32, &c, 4);
+	CK(pwrite(fd, zeros, WAL_SEG_HDR, 0) == WAL_SEG_HDR);
+	CK(pwrite(fd, h, sizeof h, 0) == (ssize_t)sizeof h);
+	for (i = 0; i < n; i++) {
+		memset(body, 'a' + i % 26, lens[i]);
+		fl = tail_frame(f, (uint64_t)i + 1, body, lens[i],
+		    ver >= 3 && i % TFLUSH == 0 ? 0x5A : 0xA5);
+		CK(fl == wal_seg_frame_bytes(lens[i]));
+		CK(pwrite(fd, f, fl, at) == (ssize_t)fl);
+		tail_off[i] = at;
+		at += (off_t)fl;
+	}
+	tail_off[n] = at;
+	CK(pwrite(fd, zeros, sizeof zeros, at) == (ssize_t)sizeof zeros);
+	close(fd);
+}
+
+/* XOR the byte at `at` of segment 1 with x. */
+static void
+tail_flip(off_t at, uint8_t x)
+{
+	uint8_t b;
+	char p[300];
+	int fd;
+
+	seg_path(1, p, sizeof p);
+	CK((fd = open(p, O_RDWR)) >= 0);
+	CK(pread(fd, &b, 1, at) == 1);
+	b ^= x;
+	CK(pwrite(fd, &b, 1, at) == 1);
+	close(fd);
+}
+
+/* Zero bytes [a, b) of segment 1. */
+static void
+tail_zero(off_t a, off_t b)
+{
+	static const uint8_t zeros[4096];
+	char p[300];
+	int fd;
+
+	seg_path(1, p, sizeof p);
+	CK(b - a <= (off_t)sizeof zeros);
+	CK((fd = open(p, O_RDWR)) >= 0);
+	CK(pwrite(fd, zeros, (size_t)(b - a), a) == b - a);
+	close(fd);
+}
+
+/* The scan's rc; *n the frames it read. */
+static int
+tail_scan(int *n)
+{
+	*n = 0;
+	return wal_scan_segs(g_dir, 0, count_cb, n);
+}
+
+/* The log ends after frame `keep`: the scan reads exactly those, and
+ * the append open goes on from there. */
+static void
+tail_cut(int keep)
+{
+	uint64_t lsn = 0, wa = 0;
+	wal_t *w;
+	int n;
+
+	CK(tail_scan(&n) == XTC_OK && n == keep);
+	w = open_log(1);
+	if (w == NULL)
+		return;
+	CK(wal_commit_wa(w, "after", 5, &lsn, &wa) == XTC_OK &&
+	    lsn == (uint64_t)keep + 1);
+	wal_close(w);
+}
+
+static void
+t_tail(void)
+{
+	uint32_t lens[TN], ver, lo, cur;
+	uint64_t lsn = 0, wa = 0;
+	off_t s;
+	uint8_t b = 0;
+	char p[300];
+	wal_t *w;
+	int i, n, fd;
+
+	for (i = 0; i < TN; i++)
+		lens[i] = TBODY;
+	for (ver = 2; ver <= 3; ver++) {
+		tail_build(ver, lens, TN);
+		CK(tail_scan(&n) == XTC_OK && n == TN);
+		/* A flipped bit in the newest frame: it is whole, so it was
+		 * written in full and changed since. */
+		tail_build(ver, lens, TN);
+		tail_flip(tail_off[TN - 1] + 100, 0x01);
+		CK(tail_scan(&n) == XTC_E_IO && n == TN - 1);
+		/* Two adjacent frames, so the frame after the first failing
+		 * one fails too. */
+		tail_build(ver, lens, TN);
+		tail_flip(tail_off[19] + 100, 0x01);
+		tail_flip(tail_off[20] + 100, 0x01);
+		CK(tail_scan(&n) == XTC_E_IO && n == 19);
+		/* The newest frame's length 300 (0x12c) flipped to 44: the
+		 * shorter frame it claims ends on a body byte, non-zero, so it
+		 * reads as whole and damaged. */
+		tail_build(ver, lens, TN);
+		tail_flip(tail_off[TN - 1] + WAL_SEG_LEN_AT + 1, 0x01);
+		CK(tail_scan(&n) == XTC_E_IO && n == TN - 1);
+		/* ... flipped to 556: the frame it claims reaches the zeros
+		 * past the log, so it reads as torn (the stated residual). */
+		tail_build(ver, lens, TN);
+		tail_flip(tail_off[TN - 1] + WAL_SEG_LEN_AT + 1, 0x02);
+		tail_cut(TN - 1);
+		/* A torn last write: a zero sector in frames 37 to 39 of the
+		 * last flush (36 to 40), whole frame 40 after it. */
+		tail_build(ver, lens, TN);
+		s = (tail_off[36] + 511) & ~(off_t)511;
+		CK(s + 512 <= tail_off[39]);
+		tail_zero(s, s + 512);
+		tail_cut(36);
+		/* The 4 KiB block [8192, 12288) zeroed at rest: frames 13 to
+		 * 26 fail, 27 to 40 are whole, and frame 31 starts a flush. */
+		tail_build(ver, lens, TN);
+		CK(tail_off[12] < 8192 && tail_off[26] >= 12288);
+		tail_zero(8192, 12288);
+		if (ver >= 3)
+			CK(tail_scan(&n) == XTC_E_IO && n == 12);
+		else
+			tail_cut(12);      /* version 2: no mark to tell */
+		/* A tear split the newest frame's length field: the frame
+		 * starts 502 bytes into a sector (after a frame of 481), and
+		 * the sector from its byte 10 on was not written, so its
+		 * length reads 0x2c and the frame it claims ends there. */
+		lens[0] = 481;
+		tail_build(ver, lens, 2);
+		lens[0] = TBODY;
+		CK(tail_off[1] % 512 == 502);
+		tail_zero(tail_off[1] + 10, tail_off[2]);
+		tail_cut(1);
+	}
+	/* The marked stamp: a frame's first stamp in a version 2 segment,
+	 * and an inner stamp (frame byte 512) in a version 3 one, does not
+	 * check. */
+	tail_build(2, lens, TN);
+	tail_flip(tail_off[19], 0xA5 ^ 0x5A);
+	CK(tail_scan(&n) == XTC_E_IO && n == 19);
+	lens[19] = 1200;
+	tail_build(3, lens, TN);
+	lens[19] = TBODY;
+	tail_flip(tail_off[19] + 512, 0xA5 ^ 0x5A);
+	CK(tail_scan(&n) == XTC_E_IO && n == 19);
+	/* A version 2 newest segment reads, and the append open rolls to a
+	 * version 3 one whose first flush is marked. */
+	tail_build(2, lens, TN);
+	w = open_log(1);
+	if (w == NULL)
+		return;
+	wal_seg_range(w, &lo, &cur);
+	CK(lo == 1 && cur == 2 && seg_ver(2) == 3);
+	CK(wal_commit_wa(w, "new-rec", 7, &lsn, &wa) == XTC_OK);
+	CK(lsn == TN + 1 && WAL_WA_SEG(wa) == 2);
+	wal_close(w);
+	seg_path(2, p, sizeof p);
+	CK((fd = open(p, O_RDONLY)) >= 0 &&
+	    pread(fd, &b, 1, (off_t)WAL_SEG_HDR) == 1);
+	close(fd);
+	CK(b == 0x5A);
+	CK(tail_scan(&n) == XTC_OK && n == TN + 1);
+	printf("  tail: a whole damaged newest frame, two adjacent ones, and "
+	    "a zeroed block before a flush mark refuse the log; a torn last "
+	    "write ends it; a version 2 segment rolls to version 3\n");
+}
+
 /* 1 when valgrind runs this process: it preloads its vgpreload_*.so. */
 static int
 under_valgrind(void)
@@ -930,6 +1179,7 @@ main(void)
 	t_chain();
 	t_refuse();
 	t_old();
+	t_tail();
 	cleanup();
 	if (!g_fail)
 		printf("ok test_wal_seg\n");

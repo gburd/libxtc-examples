@@ -1691,12 +1691,11 @@ wal_tail_is_torn(int fd, uint32_t ver, off_t off, uint64_t last, off_t fsize,
 	 * a clean close (the preallocated region, which ends every scan). */
 	if (wal_zero_from(fd, off))
 		return 1;
-#if !XTC_DST_BUG(XTC_DST_BUG_WHOLEOFF)   /* planted bug: no whole-frame rule */
 	/* A whole stamped frame that does not check: damage, wherever it is
 	 * (the last durable frame too, which nothing whole follows). */
-	if (ver >= 2 && wal_st_whole(fd, off, fsize))
+	if (ver >= 2 && !XTC_DST_BUG(XTC_DST_BUG_WHOLEOFF) &&  /* planted */
+	    wal_st_whole(fd, off, fsize))
 		return 0;
-#endif
 	/* The frame of LSN last + 1 + k starts at least k smallest frames
 	 * past off, so no frame of the log past off carries a higher LSN. */
 	q.hi = last + 2u + (uint64_t)(fsize - off) / wal_flen(ver >= 2, 0);
