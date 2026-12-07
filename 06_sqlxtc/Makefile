@@ -192,7 +192,7 @@ clean:
 	rm -f test_wal_kill test_wal_tail test_wal_kill_engine test_uniq_commit test_uniq_long
 	rm -f test_steal_leaf test_cat_reopen test_drop_id test_flush_online test_wal_group_sync test_intents_thread test_torn_base test_snap_registry test_rowid_minmax test_btree_fill test_wal_bigtxn test_steal_reclaim test_dio_restart test_wal_prealloc
 	rm -f test_bufmgr test_bufmgr.o bufmgr.o test_bufmgr_dio test_bufmgr_dio.o
-	rm -f test_bm_files test_wal_seg test_ef ef.o test_run run.o test_keydir keydir.o test_rowlog rowlog.o test_manifest manifest.o test_onloop_io test_durable_order test_wal_wide
+	rm -f test_bm_files test_wal_seg test_wal_dirsync test_ef ef.o test_run run.o test_keydir keydir.o test_rowlog rowlog.o test_manifest manifest.o test_onloop_io test_durable_order test_wal_wide
 	rm -f test_bufmgr_mt
 	rm -f test_drop_reserved test_evict_revalidate_sampled
 	rm -f test_bg_idle test_bg_kill test_ckpt_offloop test_scan_resist test_sweep_bound test_evict_revalidate test_btree_late_load test_flush_pin test_trickler_select test_pp_slice test_pp_idle_writes test_tr_slice test_publication_pin test_private_frame test_pid_writeback bm_sweep_bench
@@ -420,6 +420,14 @@ test_wal_seg: test_wal_seg.c wal.o
 
 test-wal-seg: test_wal_seg
 	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_seg
+
+# A failed directory fsync fails the commit that depends on the name.
+test: test-wal-dirsync
+test_wal_dirsync: test_wal_dirsync.c
+	$(CC) $(CFLAGS) -o $@ test_wal_dirsync.c $(LDFLAGS)
+
+test-wal-dirsync: test_wal_dirsync
+	TMPDIR=$${TMPDIR:-/tmp} ./test_wal_dirsync
 
 test_wal_compact: test_wal_compact.c $(ENGINE_NATIVE) $(LEGACY_OBJ)
 	$(CC) $(CFLAGS) -o $@ test_wal_compact.c $(ENGINE_NATIVE) $(LEGACY_OBJ) $(LDFLAGS)

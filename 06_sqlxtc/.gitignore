@@ -168,6 +168,7 @@ test_order_limit
 test_qsel
 test_bm_files
 test_wal_seg
+test_wal_dirsync
 test_ef
 test_run
 test_keydir
