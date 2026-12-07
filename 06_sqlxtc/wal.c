@@ -1270,6 +1270,7 @@ struct wal_roll_job {
 	int      dio;            /* pre: fd is O_DIRECT */
 	int      fd;             /* the new segment's fd (out unless pre) */
 	int      dsync;          /* out unless pre */
+	int      err;            /* out: errno of a failed directory fsync */
 };
 
 static int
@@ -1310,7 +1311,15 @@ wal_roll_io(void *arg)
 			j->fd = -1;
 			return -1;
 		}
-		wal_sync_dir(p);
+		/* No frame may go into a segment whose name a crash can
+		 * lose: the commit would be acknowledged and then gone.  The
+		 * file stays, an empty newest segment the open appends to. */
+		if (wal_sync_dir(p) != 0) {
+			j->err = errno;
+			(void)close(j->fd);
+			j->fd = -1;
+			return -1;
+		}
 	}
 	/* The old segment is durable and nobody writes it (the roll holds
 	 * the leadership and the direct flag): close it here, off the loop;
@@ -1322,7 +1331,12 @@ wal_roll_io(void *arg)
 	for (k = j->w->seg_lo; k < j->del_upto; k++) {
 		wal_seg_path(j->w->dir, k, p, sizeof p);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		/* A failed fsync stops the unlinks, which the next step
+		 * retries from k (wal_bg_job says why no commit is lost). */
+		if (wal_sync_dir(p) != 0) {
+			j->del_upto = k;
+			break;
+		}
 	}
 	return 0;
 }
@@ -1342,9 +1356,8 @@ wal_seg_create(wal_t *w, uint32_t seg, uint64_t first_lsn, uint64_t base)
 	h.seg = seg;
 	h.first_lsn = first_lsn;
 	h.base = base;
-	if (wal_seg_hdr_write(w->fd, &h) != 0)
+	if (wal_seg_hdr_write(w->fd, &h) != 0 || wal_sync_dir(p) != 0)
 		return -1;
-	wal_sync_dir(p);
 	w->seg = w->seg_lo = seg;
 	w->seg_base = base;
 	w->seg_made = 1;
@@ -1922,10 +1935,14 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 		return XTC_E_INVAL;          /* must fit the offset field */
 	if ((w->dir = strdup(opts->path)) == NULL)
 		return XTC_E_NOMEM;
-	if (mkdir(w->dir, 0700) == 0)
-		wal_sync_dir(w->dir);        /* the new directory's own name */
-	else if (errno != EEXIST)
+	/* Every directory fsync of the open is checked: a log whose names
+	 * may not be durable takes no commit.  The directory's own name is
+	 * synced even when it exists: an earlier open may have made it and
+	 * then failed this fsync. */
+	if (mkdir(w->dir, 0700) != 0 && errno != EEXIST)
 		return XTC_E_INTERNAL;
+	if (wal_sync_dir(w->dir) != 0)
+		return XTC_E_IO;
 	w->seg_bytes = opts->segment_bytes;
 	wal_seg_list(w->dir, &lo, &hi);
 	if (!opts->append && hi != 0) {
@@ -1935,7 +1952,8 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 		for (s = lo; s <= hi; s++) {
 			wal_seg_path(w->dir, (uint32_t)s, p, sizeof p);
 			(void)unlink(p);
-			wal_sync_dir(p);
+			if (wal_sync_dir(p) != 0)
+				return XTC_E_IO;
 		}
 		lo = hi = 0;
 	}
@@ -1958,7 +1976,8 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 			    "carries the LSN");
 		wal_seg_path(w->dir, hi, p, sizeof p);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		if (wal_sync_dir(p) != 0)
+			return XTC_E_IO;
 		if (--hi < lo)
 			hi = 0;                  /* the first segment's create */
 		else if ((rc = wal_seg_walk(&k, hi, hi)) != XTC_OK)
@@ -1966,13 +1985,18 @@ wal_open_segs(wal_t *w, const wal_opts_t *opts, off_t *o, uint64_t *maxlsn)
 	}
 	if (hi == 0) {
 		if (wal_seg_create(w, 1, 1, 0) != 0)
-			return XTC_E_INTERNAL;
+			return XTC_E_IO;
 		w->stamped = w->synced = 1;
 		*o = (off_t)WAL_SEG_HDR;
 		*maxlsn = 0;
 		return XTC_OK;
 	}
 	wal_seg_path(w->dir, hi, p, sizeof p);
+	/* The names an earlier process made are durable before this one
+	 * appends: its directory fsync may have failed (a roll that
+	 * fail-stopped on it leaves its new segment as the newest). */
+	if (wal_sync_dir(p) != 0)
+		return XTC_E_IO;
 	w->fd = wal_open_fd(p, O_RDWR, &w->dsync);
 	if (w->fd < 0 || !wal_seg_hdr_read(w->fd, hi, &h))
 		return XTC_E_IO;
@@ -2148,7 +2172,7 @@ wal_close(wal_t *w)
 		(void)close(w->pre_fd);
 		wal_seg_path(w->dir, w->pre_seg, p, sizeof p);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		(void)wal_sync_dir(p);      /* lost: a blank segment, removed */
 	}
 	while ((q = w->wfree) != NULL) {
 		w->wfree = q->next;
@@ -2805,14 +2829,22 @@ wal_pre_create(wal_t *w)
 	    fdatasync(hfd) != 0) {
 		(void)close(hfd);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		(void)wal_sync_dir(p);
 		return -1;
 	}
-	wal_sync_dir(p);
+	/* A name that is not durable is not used: the roll then creates
+	 * the segment itself, and its own directory fsync decides.  The
+	 * unlink is not synced (that just failed); a name a crash brings
+	 * back is a segment with no header, which the open removes. */
+	if (wal_sync_dir(p) != 0) {
+		(void)close(hfd);
+		(void)unlink(p);
+		return -1;
+	}
 	if ((fd = wal_open_fd(p, O_RDWR, &dsync)) < 0) {
 		(void)close(hfd);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		(void)wal_sync_dir(p);
 		return -1;
 	}
 	w->pre_seg = w->seg + 1;
@@ -2854,7 +2886,13 @@ wal_bg_job(void *arg)
 	for (k = w->seg_lo; k < upto; k++) {
 		wal_seg_path(w->dir, k, p, sizeof p);
 		(void)unlink(p);
-		wal_sync_dir(p);
+		/* A failed fsync here loses no commit: a segment a crash
+		 * brings back is below the flush boundary, which recovery
+		 * starts from.  So it is reported (wal_sync_dir), and the
+		 * unlinks stop at k, which the next job retries: the range
+		 * left stays contiguous. */
+		if (wal_sync_dir(p) != 0)
+			break;
 		wal_lock(&w->res_mu);
 		w->seg_lo = k + 1u;
 		wal_unlock(&w->res_mu);
@@ -3053,7 +3091,11 @@ wal_roll_if(wal_t *w, uint64_t need, int force)
 		if (rc != XTC_OK || res != 0) {
 			/* The job closed what it opened; the old segment
 			 * stays open and full. */
-			wal_fail_now(w, "starting the segment after", rc);
+			if (rc == XTC_OK && j.err != 0)
+				wal_fail_now(w, "the directory fsync naming the "
+				    "segment after", xtc_err_from_errno(j.err));
+			else
+				wal_fail_now(w, "starting the segment after", rc);
 			rc = XTC_E_IO;
 		} else {
 			wal_roll_swap(w, &j);
@@ -3520,17 +3562,32 @@ wal_rebind_at(wal_t *w, const char *path, off_t off, uint64_t lsn)
 	return XTC_OK;
 }
 
-void
+int
 wal_sync_dir(const char *path)
 {
 	char dir[1100];
 	char *slash;
-	int dfd;
+	int dfd, rc, e;
 	snprintf(dir, sizeof dir, "%s", path);
 	slash = strrchr(dir, '/');
 	if (slash != NULL) *slash = '\0'; else { dir[0] = '.'; dir[1] = '\0'; }
 	dfd = open(dir, O_RDONLY);
-	if (dfd >= 0) { (void)fsync(dfd); (void)close(dfd); }
+	if (dfd < 0) {
+		rc = -1;
+	} else {
+		rc = fsync(dfd);
+		e = errno;
+		(void)close(dfd);
+		errno = e;
+	}
+	if (rc != 0) {
+		e = errno;
+		XTC_LOG_WARN_F("sqlxtc wal: the fsync of directory %s failed "
+		    "(%s): a name made or removed in it may not be durable",
+		    dir, xtc_strerror(xtc_err_from_errno(e)));
+		errno = e;
+	}
+	return rc;
 }
 
 /* Emit context for wal_checkpoint: appends framed records to the temp
@@ -3690,8 +3747,15 @@ wal_checkpoint(wal_t *w, const char *path,
 		(void)unlink(tmp);
 		return XTC_E_INTERNAL;
 	}
-	/* Make the rename durable so a crash cannot resurrect the old log. */
-	wal_sync_dir(path);
+	/* Make the rename durable so a crash cannot resurrect the old log.
+	 * Past the rename the old name is gone: if its fsync failed, a
+	 * commit appended to the new file could be lost with the rename,
+	 * so the log fail-stops (as a manifest's rename does). */
+	if (wal_sync_dir(path) != 0) {
+		wal_fail_now(w, "the directory fsync after compacting",
+		    xtc_err_from_errno(errno));
+		return XTC_E_IO;
+	}
 	if (wal_rebind_at(w, path, c.off, c.lsn) != XTC_OK)
 		return XTC_E_INTERNAL;
 	w->last_pos = (uint64_t)c.last;

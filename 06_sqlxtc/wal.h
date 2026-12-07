@@ -373,9 +373,11 @@ int  wal_scan_segs_end(const char *dir, uint64_t from_wa, wal_replay_wa_cb cb,
 void wal_seg_list_dir(const char *dir, uint32_t *lo, uint32_t *hi);
 
 /* fsync the directory holding `path` (its parent), so a rename into it,
- * or a file or directory created in it, is durable.  Best effort: an
- * error is ignored. */
-void wal_sync_dir(const char *path);
+ * or a file or directory created in it, is durable.  0, or -1 with errno
+ * set when the directory cannot be opened or its fsync fails (logged at
+ * WARN with the directory).  On -1 the name may be lost to a crash: a
+ * caller that is about to log into it, or to depend on it, must fail. */
+int  wal_sync_dir(const char *path);
 
 /* Ask the writer to flush any pending batch and exit.  Call once all
  * committers are done so the loop can drain. */
