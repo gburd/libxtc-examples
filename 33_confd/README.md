@@ -72,3 +72,24 @@ valid only until the next set of that setting.  `SHOW` reads them with
 `xtc_cfg_get_string_copy` instead, since another client's `SET` or a
 reload could free the lent one; the startup banner, with nothing else
 running, uses the lent form.
+
+## SET GLOBAL and reload on SIGHUP
+
+After the clients leave, the admin port changes settings for the whole
+server with the global setters (`xtc_cfg_set_int`, `_int64`,
+`_double`, `_bool`, `_string`); every session without its own value
+sees the new value at once.  An out-of-range value is `XTC_E_RANGE`
+here too.
+
+Then the operator edits the file and sends SIGHUP.  The handler only
+sets a flag: `xtc_cfg_reload` uses stdio and the registry lock, so it is
+not async-signal-safe, and the program calls it from its own code when
+it sees the flag (a server calls it from its loop).  The reload applies
+every line of the file again, so for a setting the file names the file
+wins over the admin port.
+
+A setting's `on_change` callback runs once for every value applied,
+changed or not, and a string's callback gets no old value, so the
+program uses it only to count.  To say which parameters changed, as
+PostgreSQL logs on SIGHUP, it compares each setting's text before and
+after the reload.

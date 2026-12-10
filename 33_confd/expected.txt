@@ -42,3 +42,14 @@ client reporter:
 after the sessions, globally:
 SHOW work_mem: 8388608
 SHOW application_name: 'confd demo'
+admin: SET GLOBAL
+  max_connections = 20000: numeric out of range
+  5 values applied
+SHOW work_mem: 33554432
+SIGHUP: reloading the file
+  6 lines applied, 6 values applied
+  parameter "max_connections" changed to 200
+  parameter "work_mem" changed to 16777216
+  parameter "random_page_cost" changed to 4
+  parameter "application_name" changed to 'confd demo'
+  parameter "fsync" changed to off

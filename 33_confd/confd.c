@@ -34,6 +34,19 @@
  * on the loop (each yields after every command), so the isolation is
  * real: both are bound at once on one thread.
  *
+ * SET GLOBAL AND RELOAD.  After the clients leave, an operator changes
+ * settings for the whole server from its admin port (xtc_cfg_set_*,
+ * which every session without its own value sees at once), then edits
+ * the file and sends the server SIGHUP.  The handler only sets a flag:
+ * xtc_cfg_reload uses stdio and a lock, so it is not async-signal-safe,
+ * and the main loop calls it when it sees the flag.  The reload applies
+ * every line of the file again, so a value the file names wins over the
+ * admin port's.  Each setting's on_change callback runs once for every
+ * value applied, whether or not it differs from the old one (and a
+ * string's callback is not given the old value), so the callback only
+ * counts; the server says which parameters changed, as PostgreSQL's log
+ * does on SIGHUP, by comparing each setting's text before and after.
+ *
  * The query path does not look settings up by name: it reads them
  * through xtc_cfg_ref handles resolved once at startup, which still
  * resolve through the bound session.
@@ -41,6 +54,7 @@
  * Uses only the public xtc_* API (this is a consumer program).
  */
 
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +65,14 @@
 
 static const char *const level_labels[] = { "debug", "info", "warning",
 	"error", NULL };
+
+static void on_change(const char *name, const void *old_val,
+    const void *new_val, void *user);
+
+#define N_SETTINGS 6
+static const char *const setting_names[N_SETTINGS] = { "max_connections",
+	"work_mem", "random_page_cost", "log_min_messages", "application_name",
+	"fsync" };
 
 /* The file the server starts with.  Two lines are wrong on purpose. */
 static const char conf_text[] =
@@ -105,9 +127,11 @@ settings_register(void)
 	s[5].short_desc = "flush writes to disk before acknowledging";
 	s[5].kind = XTC_CFG_BOOL;
 	s[5].dflt.d_bool = 1;
-	for (i = 0; i < 6; i++)
+	for (i = 0; i < 6; i++) {
+		s[i].on_change = on_change;
 		if (xtc_cfg_register(&s[i]) != XTC_OK)
 			return -1;
+	}
 	return 0;
 }
 
@@ -367,6 +391,94 @@ sessions_run(void)
 	return rc;
 }
 
+/* ---- set global and reload --------------------------------------- */
+
+/* The file after the operator's edit: work_mem doubled, the planner
+ * back to its default cost, fsync off for a bulk load. */
+static const char conf_edited[] =
+    "# confd.conf, edited\n"
+    "max_connections = 200\n"
+    "work_mem = 16777216\n"
+    "random_page_cost = 4.0\n"
+    "log_min_messages = warning\n"
+    "application_name = 'confd demo'\n"
+    "fsync = off\n";
+
+static volatile sig_atomic_t reload_requested;
+static int changes;
+
+static void
+on_sighup(int sig)
+{
+	(void)sig;
+	reload_requested = 1;
+}
+
+/* Every setting's on_change: count the values applied. */
+static void
+on_change(const char *name, const void *old_val, const void *new_val,
+    void *user)
+{
+	(void)name;
+	(void)old_val;
+	(void)new_val;
+	(void)user;
+	changes++;
+}
+
+/* The admin port: SET GLOBAL for each kind, one of them out of range. */
+static void
+set_global(void)
+{
+	int rc;
+
+	printf("admin: SET GLOBAL\n");
+	changes = 0;
+	(void)xtc_cfg_set_int("max_connections", 300);
+	(void)xtc_cfg_set_int64("work_mem", 32LL << 20);
+	(void)xtc_cfg_set_double("random_page_cost", 1.25);
+	(void)xtc_cfg_set_bool("fsync", 1);
+	(void)xtc_cfg_set_string("application_name", "confd (maintenance)");
+	rc = xtc_cfg_set_int("max_connections", 20000);
+	printf("  max_connections = 20000: %s\n", xtc_strerror(rc));
+	printf("  %d values applied\n", changes);
+}
+
+/* Rewrite the file at path, raise SIGHUP, and reload when the main loop
+ * sees the flag.  Returns the reload's applied count, or -1. */
+static int
+edit_and_reload(const char *path)
+{
+	char before[N_SETTINGS][128], after[128];
+	size_t done;
+	int fd, i, rc;
+
+	for (i = 0; i < N_SETTINGS; i++)
+		(void)value_text(setting_names[i], before[i], sizeof before[i]);
+	if (xtc_fs_open(path, XTC_FS_WRITE | XTC_FS_TRUNC, &fd) != XTC_OK)
+		return -1;
+	rc = xtc_fs_pwrite(fd, conf_edited, strlen(conf_edited), 0, &done);
+	if (xtc_fs_close(fd) != XTC_OK || rc != XTC_OK ||
+	    done != strlen(conf_edited))
+		return -1;
+	if (signal(SIGHUP, on_sighup) == SIG_ERR || raise(SIGHUP) != 0)
+		return -1;
+	if (!reload_requested)
+		return -1;
+	reload_requested = 0;
+	printf("SIGHUP: reloading the file\n");
+	changes = 0;
+	rc = xtc_cfg_reload();
+	printf("  %d lines applied, %d values applied\n", rc, changes);
+	for (i = 0; i < N_SETTINGS; i++) {
+		(void)value_text(setting_names[i], after, sizeof after);
+		if (strcmp(before[i], after) != 0)
+			printf("  parameter \"%s\" changed to %s\n",
+			    setting_names[i], after);
+	}
+	return rc;
+}
+
 /* Write conf_text to a new file in the temporary directory; path gets
  * its name.  Returns 0, or -1. */
 static int
@@ -391,13 +503,9 @@ conf_write(char *path, size_t cap)
 int
 main(int argc, char **argv)
 {
-	static const char *const names[] = { "max_connections", "work_mem",
-		"random_page_cost", "log_min_messages", "application_name",
-		"fsync", "shared_buffers" };
 	const char *banner;
 	char path[512];
-	size_t i;
-	int applied;
+	int applied, i;
 
 	if (argc > 1) {
 		printf("usage: %s\n"
@@ -418,8 +526,9 @@ main(int argc, char **argv)
 	applied = xtc_cfg_load_file(path);
 	printf("loaded the file: %d lines applied, %d skipped\n", applied,
 	    8 - applied);
-	for (i = 0; i < sizeof names / sizeof names[0]; i++)
-		show(names[i]);
+	for (i = 0; i < N_SETTINGS; i++)
+		show(setting_names[i]);
+	show("shared_buffers");
 	if (refs_resolve() != 0 || sessions_run() != 0) {
 		fprintf(stderr, "confd: the sessions failed\n");
 		return 1;
@@ -429,6 +538,12 @@ main(int argc, char **argv)
 	printf("after the sessions, globally:\n");
 	show("work_mem");
 	show("application_name");
+	set_global();
+	show("work_mem");
+	if (edit_and_reload(path) != N_SETTINGS) {
+		fprintf(stderr, "confd: the reload failed\n");
+		failures++;
+	}
 	(void)xtc_fs_unlink(path);
 	return applied == 6 && failures == 0 ? 0 : 1;
 }
