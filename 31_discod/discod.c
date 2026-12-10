@@ -40,6 +40,17 @@
  * reported by xtc_net_apply_tcp_opts_ex, so "keepalive 5 s" in the log
  * is a fact and not a hope.
  *
+ * Part 4: watchers.  A load balancer that routes to "search" wants to
+ * hear when its instances change rather than poll.  It joins the
+ * process group "watch:search" (xtc_pg_subscribe); discod tells the
+ * group of every change with one message to all members (xtc_pg_send),
+ * and the report shows the group's size (xtc_pg_count) and its members
+ * (xtc_pg_members).  A change that has no payload worth copying (the
+ * periodic "re-check your view" after a sweep) is a bare wake to every
+ * member (xtc_pg_wake), which costs no message per member.  The registry
+ * summary at the end counts every entry (xtc_reg_count) and lists the
+ * members of one key (xtc_reg_members).
+ *
  * Output is deterministic; exit 0 iff every check holds.  POSIX only
  * (UNIX-domain credentials).
  *
@@ -102,6 +113,19 @@ struct discod {
 
 static struct discod D;
 
+/* Tell the watchers of in's service that it came (+) or went (-).  One
+ * copy per member; a group with no members costs nothing. */
+static void
+notify(const struct inst *in, char what)
+{
+	char key[32], msg[48];
+	int n;
+
+	(void)snprintf(key, sizeof key, "watch:%s", in->name);
+	n = snprintf(msg, sizeof msg, "%c %s:%d", what, in->name, in->port);
+	(void)xtc_pg_send(D.reg, key, msg, (size_t)n);
+}
+
 /*
  * An instance's proc: register under the service's key, then wait for
  * heartbeats; each one renews the lease.  When the lease runs out the
@@ -120,6 +144,7 @@ inst_proc(void *arg)
 	if (xtc_reg_put(D.reg, in->svc, in->pid, in,
 		XTC_REG_DUP | XTC_REG_MONITOR) != XTC_OK)
 		return;
+	notify(in, '+');
 	while (xtc_recv(&m, &len, LEASE_NS) == XTC_OK) {
 		in->beats++;
 		xtc_free(m);
@@ -128,6 +153,7 @@ inst_proc(void *arg)
 	 * before it can look the instance up again. */
 	in->pid = XTC_PID_NONE;
 	D.expired++;
+	notify(in, '-');
 }
 
 /* The instance record for (name, port), or a new one with a proc. */
@@ -426,6 +452,64 @@ ask(const char *query)
 		xtc_net_close(fd);
 }
 
+/* ---- watchers ----------------------------------------------------- */
+
+/* A load balancer's view of "search": the events it was told of, and
+ * how many times it was asked to re-check. */
+struct watcher {
+	char events[8][40];
+	int n_events;
+	int rechecks;
+	xtc_pid_t pid;
+	int stop;
+	int traffic[2]; /* stands in for its clients' sockets */
+};
+
+static void
+watcher_proc(void *arg)
+{
+	struct watcher *w = arg;
+	uint32_t rev;
+	char *m;
+	size_t len;
+
+	w->pid = xtc_self();
+	if (pipe(w->traffic) != 0 ||
+	    xtc_pg_subscribe(D.reg, "watch:search", w->pid) != XTC_OK)
+		return;
+	while (!w->stop) {
+		/*
+		 * A load balancer parks on its own traffic.  A notification
+		 * ends the park with mail queued (XTC_WAIT_MAILBOX), and a
+		 * wake from xtc_pg_wake ends it with XTC_WAIT_WAKE.  Note that
+		 * a wake does not end an xtc_recv: that absorbs it and keeps
+		 * waiting for mail, which is why the watcher parks here.
+		 */
+		if (xtc_proc_wait_fd(w->traffic[0], XTC_IO_READABLE, -1, &rev) !=
+		    XTC_OK)
+			break;
+		while (xtc_recv((void **)&m, &len, 0) == XTC_OK) {
+			if (w->n_events < 8)
+				(void)snprintf(w->events[w->n_events++],
+				    sizeof w->events[0], "%.*s", (int)len, m);
+			xtc_free(m);
+		}
+		if ((rev & XTC_WAIT_WAKE) != 0 && !w->stop)
+			w->rechecks++;
+	}
+	(void)xtc_pg_unsubscribe(D.reg, "watch:search", w->pid);
+	(void)close(w->traffic[0]);
+	(void)close(w->traffic[1]);
+}
+
+static int
+member_visit(xtc_pid_t pid, void *user)
+{
+	(void)pid;
+	(*(int *)user)++;
+	return 0;
+}
+
 /* ---- health checks ------------------------------------------------ */
 
 /*
@@ -517,9 +601,17 @@ driver_proc(void *arg)
 {
 	static struct svc s[] = { { "search", 7001, 12 },
 		{ "search", 7002, 3 }, { "auth", 7101, 12 } };
+	static struct watcher lb[2];
 	struct run *r = arg;
-	int i;
+	int i, members = 0, regn = 0;
 
+	/* Two load balancers watch "search" from the start. */
+	for (i = 0; i < 2; i++)
+		(void)xtc_proc_spawn(D.loop, watcher_proc, &lb[i], NULL, NULL);
+	(void)xtc_proc_sleep(MS);
+	(void)xtc_pg_members(D.reg, "watch:search", member_visit, &members);
+	printf("watchers of search: %d (members walked: %d)\n",
+	    xtc_pg_count(D.reg, "watch:search"), members);
 	for (i = 0; i < 3; i++)
 		(void)xtc_proc_spawn(D.loop, svc_proc, &s[i], NULL, NULL);
 	/* Timings: a long-lived sender beats until 1.1 s; the short one
@@ -536,15 +628,34 @@ driver_proc(void *arg)
 	    live("auth"));
 	check(live("search") == 1, "the silent instance was forgotten");
 	check(D.expired == 1, "one lease expired");
+	/* The sweep is done: ask every watcher to re-check its view. */
+	printf("sweep: woke %d watcher(s)\n", xtc_pg_wake(D.reg,
+						"watch:search"));
 	ask("drop auth 7101");
 	(void)xtc_proc_sleep(BEAT_NS / 2);
 	ask("who auth");
 	check(live("auth") == 0, "the operator dropped auth");
 	printf("supervisor: %d instance procs running\n",
 	    xtc_sup_n_children(D.sup));
+	(void)xtc_reg_members(D.reg, "svc:search", member_visit, &regn);
+	printf("registry: %d entries, %d under svc:search\n",
+	    xtc_reg_count(D.reg), regn);
 	(void)xtc_proc_sleep(10 * BEAT_NS); /* every lease has run out */
 	check(live("search") == 0 && live("auth") == 0,
 	    "every instance forgotten once the beats stop");
+	for (i = 0; i < 2; i++) {
+		int e;
+
+		lb[i].stop = 1;
+		(void)xtc_proc_wake(lb[i].pid);
+		(void)xtc_proc_sleep(MS);
+		printf("load balancer %d saw:", i);
+		for (e = 0; e < lb[i].n_events; e++)
+			printf(" [%s]", lb[i].events[e]);
+		printf(", %d re-check(s)\n", lb[i].rechecks);
+		check(lb[i].n_events == 4 && lb[i].rechecks == 1,
+		    "each watcher saw two arrivals, two departures, one sweep");
+	}
 	(void)xtc_sup_stop(D.sup);
 	(void)xtc_exit_pid(r->reaper, 0);
 	(void)xtc_proc_wake(r->udp);
