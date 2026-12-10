@@ -1,0 +1,3 @@
+client alpha.test: certificate CN=alpha.test, reply 200 alpha.test
+client beta.test: certificate CN=beta.test, reply 200 beta.test
+OK
