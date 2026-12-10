@@ -1,0 +1,11 @@
+tenants: 3, 24 requests a round, budgets 262144/262144/24576 bytes
+rollup: 3 workers joined the group, one wedged; the rollup disagrees with the log
+rollup: discarded: every member reaped: yes; arena reset; 0 members left
+rollup: rebuilt from the log by a fresh cohort: matches
+tenant acme     served 32, refused 0, budget alerts 0, allocations refused 0, bytes held now 0
+tenant globex   served 32, refused 0, budget alerts 0, allocations refused 0, bytes held now 0
+tenant initech  served 31, refused 1, budget alerts 1, allocations refused 1, bytes held now 0
+sessions: 71 live after expiry
+audit: 0 of 96 request procs were reaped still holding memory (0 bytes)
+audit: the worker killed in its sleep loop holds 0 allocations
+OK
