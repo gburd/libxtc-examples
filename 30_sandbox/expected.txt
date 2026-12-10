@@ -1,0 +1,9 @@
+parser worker started (control socket open)
+converted: REPORT (3 words)
+conversion failed: the parser died
+  worker died on signal SIGSEGV
+converted: MINUTES (3 words)
+conversion failed: timed out
+  worker killed after overrunning its time
+converted: MEMO (1 word)
+OK
