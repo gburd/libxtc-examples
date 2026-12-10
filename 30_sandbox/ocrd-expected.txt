@@ -1,0 +1,9 @@
+client: the engine restarted under a new pid
+supervisor: 2 children, 2 alive, 1 restart(s), engine restarted 1 time(s), supervisor running
+drain: complete; 2 children, 2 drained, 0 forced, 0 survived
+page 0: INVOICE
+page 1: NET 30
+page 2: TOTAL
+page 3: (no answer)
+page 4: THANK YOU
+OK
