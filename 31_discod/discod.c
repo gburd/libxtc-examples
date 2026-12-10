@@ -30,6 +30,16 @@
  * that live apart (xtc_net_send_framev: a header on the stack, each
  * instance's line from its record), without assembling them first.
  *
+ * Part 3: health checks.  Before discod lists an instance as healthy it
+ * opens a TCP connection to it: the address comes from the resolver
+ * (xtc_dns_resolve for a name like "localhost", which on a loop runs on
+ * the blocking pool so the loop keeps serving; and
+ * xtc_dns_resolve_deadline for a name that may hang, bounded by the
+ * check's deadline), and the probe connection asks for keepalive with a
+ * short idle time.  Which of those knobs the platform actually took is
+ * reported by xtc_net_apply_tcp_opts_ex, so "keepalive 5 s" in the log
+ * is a fact and not a hope.
+ *
  * Output is deterministic; exit 0 iff every check holds.  POSIX only
  * (UNIX-domain credentials).
  *
@@ -375,17 +385,36 @@ ctl_proc(void *arg)
 	}
 }
 
-/* A tool's query: connect, send one frame, print the answer. */
+/*
+ * A tool's query: connect, send one frame, print the answer.  A tool
+ * that may change something (drop) sends with xtc_net_unix_send_creds,
+ * the documented pair of the server's xtc_net_unix_recv_creds; a read
+ * only query is a plain frame.  The server reads the peer's credentials
+ * from the connection either way.
+ */
 static void
 ask(const char *query)
 {
+	unsigned char f[64];
+	size_t qlen = strlen(query);
 	void *ans = NULL;
 	size_t n = 0;
-	int fd = -1;
+	int fd = -1, rc;
 
 	if (xtc_net_unix_dial(D.ctl_path, &fd) != XTC_OK ||
-	    xtc_net_setnonblock(fd) != XTC_OK ||
-	    xtc_net_send_frame(fd, query, strlen(query)) != XTC_OK ||
+	    xtc_net_setnonblock(fd) != XTC_OK) {
+		rc = XTC_E_IO;
+	} else if (strncmp(query, "drop ", 5) == 0 && qlen <= sizeof f - 4) {
+		f[0] = (unsigned char)(qlen >> 24);
+		f[1] = (unsigned char)(qlen >> 16);
+		f[2] = (unsigned char)(qlen >> 8);
+		f[3] = (unsigned char)qlen;
+		memcpy(f + 4, query, qlen);
+		rc = xtc_net_unix_send_creds(fd, f, 4 + qlen);
+	} else {
+		rc = xtc_net_send_frame(fd, query, qlen);
+	}
+	if (rc != XTC_OK ||
 	    xtc_net_recv_frame(fd, &ans, &n, 4096, 2000 * MS) != XTC_OK) {
 		printf("> %s: no answer\n", query);
 		failures++;
@@ -395,6 +424,84 @@ ask(const char *query)
 	xtc_free(ans);
 	if (fd >= 0)
 		xtc_net_close(fd);
+}
+
+/* ---- health checks ------------------------------------------------ */
+
+/*
+ * Probe host:port with a TCP connect under a deadline.  `host` is
+ * resolved first, under the same deadline when `bounded`.  Prints the
+ * address and which keepalive knobs took.  XTC_OK when it connected.
+ */
+static int
+probe(const char *what, const char *host, int port, int bounded)
+{
+	xtc_tcp_opts_t o = XTC_TCP_OPTS_INIT;
+	int64_t deadline = xtc_clock_mono() + 500 * MS;
+	char addr[64];
+	uint32_t applied = 0;
+	int fd = -1, rc;
+
+	rc = bounded ? xtc_dns_resolve_deadline(host, port, XTC_NET_INET,
+			   deadline, addr, sizeof addr) :
+		       xtc_dns_resolve(host, port, XTC_NET_INET, addr,
+			   sizeof addr);
+	if (rc != XTC_OK) {
+		printf("health %s (%s): %s\n", what, host,
+		    rc == XTC_E_AGAIN ? "resolver too slow" : "no such host");
+		return rc;
+	}
+	o.keepalive = 1;
+	o.keepidle_s = 5;
+	if ((rc = xtc_net_dial_deadline(XTC_NET_INET, addr, port, &o,
+		 deadline, &fd)) != XTC_OK) {
+		printf("health %s (%s -> %s): down\n", what, host, addr);
+		return rc;
+	}
+	(void)xtc_net_apply_tcp_opts_ex(fd, &o, &applied);
+	printf("health %s (%s -> %s): up, keepalive %s\n", what, host, addr,
+	    (applied & XTC_TCP_APPLIED_KEEPIDLE) != 0 ? "5 s" :
+	    (applied & XTC_TCP_APPLIED_KEEPALIVE) != 0 ? "OS idle time" :
+							   "off");
+	xtc_net_close(fd);
+	return XTC_OK;
+}
+
+/* A service to probe: a listener that accepts and closes. */
+static void
+health_target_proc(void *arg)
+{
+	int lfd = (int)(intptr_t)arg, fd;
+	uint32_t rev;
+
+	if (xtc_proc_wait_fd(lfd, XTC_IO_READABLE, 2000 * MS, &rev) == XTC_OK &&
+	    xtc_net_accept(lfd, &fd) == XTC_OK)
+		xtc_net_close(fd);
+	xtc_net_close(lfd);
+}
+
+static void
+health_checks(void)
+{
+	struct sockaddr_in sa;
+	socklen_t sl = sizeof sa;
+	int lfd, port;
+
+	if (xtc_net_listen(XTC_NET_INET, "127.0.0.1", 0, NULL, &lfd) != XTC_OK ||
+	    getsockname(lfd, (struct sockaddr *)&sa, &sl) != 0) {
+		failures++;
+		return;
+	}
+	port = ntohs(sa.sin_port);
+	(void)xtc_net_setnonblock(lfd);
+	(void)xtc_proc_spawn(D.loop, health_target_proc, (void *)(intptr_t)lfd,
+	    NULL, NULL);
+	check(probe("billing", "localhost", port, 0) == XTC_OK,
+	    "a live instance is up");
+	/* RFC 6761: .invalid never resolves, so the check fails fast with
+	 * "no such host" instead of probing anything. */
+	check(probe("ledger", "upstream.invalid", 7001, 1) != XTC_OK,
+	    "an unresolvable name is not up");
 }
 
 struct run {
@@ -423,6 +530,7 @@ driver_proc(void *arg)
 	check(live("search") == 2 && live("auth") == 1, "all three announced");
 	ask("who search");
 	ask("who auth");
+	health_checks();
 	(void)xtc_proc_sleep(7 * BEAT_NS);
 	printf("after 1.0 s: search %d live, auth %d live\n", live("search"),
 	    live("auth"));

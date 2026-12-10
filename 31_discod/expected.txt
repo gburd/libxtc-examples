@@ -6,6 +6,8 @@ search 127.0.0.1:7001
 > who auth
 1 instance(s) of auth
 auth 127.0.0.1:7101
+health billing (localhost -> 127.0.0.1): up, keepalive 5 s
+health ledger (upstream.invalid): no such host
 after 1.0 s: search 1 live, auth 1 live
 > drop auth 7101
 dropped auth:7101
