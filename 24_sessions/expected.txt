@@ -1,0 +1,19 @@
+sessions: 6 cards, 3 shards, the auditor's mailbox holds 2
+card 0: finished; 60 rows
+card 1: finished; 63 rows
+card 2: finished; 66 rows
+card 3: crashed, contained; its work was released after signal 11
+card 4: finished; denied by the auditor
+card 5: stopped by the listener; no result
+listener: session 5: masked in its index update, kill deferred
+listener: session 5: stopped when its update finished
+check: every session's socket was closed: ok
+check: a session waited for room in the auditor's mailbox: ok
+check: the bell rang for every card: ok
+check: the reader thread has a sender identity: ok
+check: the unread buffer came back to its dtor: ok
+check: no lock outlived its session: ok
+check: the masked session stopped after its update: ok
+check: the linked auditor's clean exit was reported: ok
+check: no EXIT for the unlinked session: ok
+check: parked sessions returned stack: ok
