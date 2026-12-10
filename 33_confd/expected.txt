@@ -1,4 +1,5 @@
 6 settings registered
+starting, application_name ''
 loaded the file: 6 lines applied, 2 skipped
 SHOW max_connections: 200
 SHOW work_mem: 8388608
@@ -7,3 +8,37 @@ SHOW log_min_messages: warning
 SHOW application_name: 'confd demo'
 SHOW fsync: on
 SHOW shared_buffers: unrecognized setting
+client psql:
+  psql> SET work_mem = 67108864
+  psql> SHOW work_mem
+  67108864 (source session)
+  psql> SELECT
+  SELECT [psql]: sort of 32 MiB in memory, index scan, fsync on, 200 connections allowed
+  psql> BEGIN
+  psql> SET random_page_cost = 1.5
+  psql> SET fsync = off
+  psql> ROLLBACK
+  psql> SHOW fsync
+  on (source default)
+  psql> RESET work_mem
+  psql> SHOW work_mem
+  8388608 (source default)
+client reporter:
+  reporter> SHOW work_mem
+  8388608 (source default)
+  reporter> BEGIN
+  reporter> SET log_min_messages = debug
+  reporter> SET max_connections = 50
+  reporter> COMMIT
+  reporter> SHOW log_min_messages
+  debug (source session)
+  reporter> SET max_connections = 0
+  ERROR: numeric out of range
+  reporter> SET application_name = 'nightly report'
+  reporter> SHOW application_name
+  'nightly report' (source session)
+  reporter> SELECT
+  SELECT [nightly report]: sort of 32 MiB on disk, index scan, fsync on, 50 connections allowed
+after the sessions, globally:
+SHOW work_mem: 8388608
+SHOW application_name: 'confd demo'

@@ -34,3 +34,41 @@ the program can say how many it skipped.
 (`xtc_cfg_get_int`, `_int64`, `_double`, `_bool`, `_string`, `_enum`).
 An unknown name is `XTC_E_INVAL` from `xtc_cfg_kind`, which SHOW
 reports as an unrecognized setting.
+
+## Sessions: SET, BEGIN, COMMIT, ROLLBACK, RESET
+
+Two clients connect, each served by an `xtc_proc` on one loop, and each
+binds its own `xtc_cfg_session`.  A `SET` in a session
+(`xtc_cfg_session_set_int`, `_int64`, `_double`, `_bool`, `_string`,
+`_enum`) changes that session only: every getter called while the
+session is bound resolves "this session's value, else the global one",
+so the other client and the global value do not see it.  The two
+clients take turns on the loop's one thread (each yields after every
+command), so the isolation holds with both sessions bound at once:
+the binding belongs to the fiber, not to the thread.
+
+- `BEGIN` is `xtc_cfg_session_push`: a new level.  `COMMIT`
+  (`xtc_cfg_session_commit`) keeps what was set in it; `ROLLBACK`
+  (`xtc_cfg_session_abort`) discards it, so `fsync = off` inside the
+  rolled-back block never took effect.
+- `RESET work_mem` is `xtc_cfg_session_reset`: the session's own value
+  goes, and the global one shows through again.
+- `SET max_connections = 0` fails with `XTC_E_RANGE`: a session value
+  passes the same bounds check as the file and a global set.
+- `SHOW` also prints where the value came from, as `pg_settings.source`
+  does, from `xtc_cfg_session_source`.  The client's startup packet set
+  `application_name` at `XTC_CFG_SRC_CLIENT`; a `SET` is
+  `XTC_CFG_SRC_SESSION`; "default" means the session has no value of its
+  own and the global one applies.
+
+The query path (`SELECT`) does not look settings up by name: it reads
+them through `xtc_cfg_ref` handles, resolved once at startup, with
+`xtc_cfg_ref_get_int64`, `_double`, `_bool`, `_int`, and `_string`.  A
+handle still resolves through the bound session, so the query sees the
+client's `work_mem`.
+
+Strings are lent, not copied, by `xtc_cfg_get_string`: the buffer is
+valid only until the next set of that setting.  `SHOW` reads them with
+`xtc_cfg_get_string_copy` instead, since another client's `SET` or a
+reload could free the lent one; the startup banner, with nothing else
+running, uses the lent form.
