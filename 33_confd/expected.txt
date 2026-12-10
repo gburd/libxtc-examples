@@ -1,6 +1,7 @@
 13 settings registered
 starting, application_name ''
 loaded the file: 12 lines applied, 2 skipped
+no confd.auto.conf: nothing to add
 SHOW max_connections: 200
 SHOW work_mem: 8388608
 SHOW random_page_cost: 1.1
@@ -34,6 +35,8 @@ client reporter:
   reporter> COMMIT
   reporter> SHOW log_min_messages
   debug (source session)
+  reporter> DEBUG DUMP
+  runtime dump written; it lists psql and reporter
   reporter> SET max_connections = 0
   ERROR: numeric out of range
   reporter> SET application_name = 'nightly report'

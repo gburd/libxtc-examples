@@ -143,3 +143,37 @@ logs twelve records with no drain in between; the ring keeps the newest
 eight, drops the four oldest, and `xtc_log_drop_count` says so.  A
 logger that blocked the server until its sink caught up is the
 alternative it does not take.
+
+## Startup checks, the crash handler, and DEBUG DUMP
+
+Before it reads its file the server:
+
+- checks that the libxtc it runs on has the ABI it was built for:
+  `xtc_version_components` against `XTC_VERSION_MAJOR` and
+  `XTC_VERSION_MINOR`, naming `xtc_version_string` in the refusal;
+- installs `xtc_crash_handler_install`, so a fault prints a backtrace
+  and the runtime dump before the core.  `XTC_ASSERT_F` guards the one
+  invariant the program relies on (an enum index the registry keeps in
+  range); a failure panics with the same dump;
+- sizes `work_mem`'s default from the memory free now (`xtc_mem_avail`,
+  divided across `xtc_numa_nnodes`), between 4 MiB and 64 MiB, rather
+  than a fixed number.  Where the platform cannot say, `xtc_mem_avail`
+  returns `XTC_E_NOSYS`, never a guess, and the default stays 4 MiB.
+
+With `-v` it also prints the host (`xtc_numa_current_node` among it)
+and runs the tuning advisor, `xtc_runtime_tuning_check_ex`, which hands
+each finding to a callback instead of a global logger.  Both depend on
+the host, so the checked output leaves them out.
+
+Like `postgresql.auto.conf`, an optional `confd.auto.conf` beside the
+file is loaded if it exists.  `xtc_aio_stat` fails with
+`XTC_E_SYS(errno)`; `xtc_err_errno(rc) == ENOENT` is "not there", and
+any other errno is an error.  NB: `xtc_cfg_reload` re-reads only the
+file loaded last, so a server with both files reloads by loading each
+again in order; this program can call `xtc_cfg_reload` only because the
+run never creates the second file.
+
+`DEBUG DUMP`, a client command, writes `xtc_dump` (the loops and every
+live process, under the names they were spawned with) to a file.  The
+dump holds pids and addresses, so the program checks that it lists
+both connections instead of printing it.

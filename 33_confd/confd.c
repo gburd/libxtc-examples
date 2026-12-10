@@ -71,6 +71,17 @@
  * that session's value, not the floor: the floor follows the global
  * value, so the reporter client's SET to debug logs nothing extra.
  *
+ * STARTUP CHECKS.  Before it reads its file the server checks that the
+ * libxtc it runs on has the ABI it was built for (xtc_version_components
+ * against XTC_VERSION_MAJOR/_MINOR), installs the crash handler so a
+ * fault prints a runtime dump before the core, and sizes work_mem's
+ * compiled-in default from the memory the host has free now
+ * (xtc_mem_avail, split across the NUMA nodes) rather than a fixed
+ * number; where the platform cannot say, it keeps 4 MiB.  With -v it
+ * also runs the host-tuning advisor (xtc_runtime_tuning_check_ex) and
+ * prints each finding; the findings depend on the host, so the checked
+ * output does not include them.
+ *
  * The query path does not look settings up by name: it reads them
  * through xtc_cfg_ref handles resolved once at startup, which still
  * resolve through the bound session.
@@ -78,6 +89,7 @@
  * Uses only the public xtc_* API (this is a consumer program).
  */
 
+#include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -199,6 +211,67 @@ static const char conf_text[] =
     "shared_buffers = 128MB        # not a setting this server has\n"
     "max_connections = 0           # below the minimum: skipped\n";
 
+/* ---- startup checks ---------------------------------------------- */
+
+/* A tuning finding, printed with -v. */
+static int
+print_finding(const xtc_tuning_finding_t *f, void *user)
+{
+	(void)user;
+	printf("  tuning: %s is %s, %s recommended: %s\n", f->probe,
+	    f->current, f->recommended, f->advice);
+	return 0;
+}
+
+/* work_mem's default: 1/4096 of the memory free now on this node's
+ * share of the host, between 4 MiB and 64 MiB.  4 MiB when the platform
+ * cannot say how much is free. */
+static int64_t
+work_mem_default(void)
+{
+	int64_t avail, v;
+
+	if (xtc_mem_avail(&avail) != XTC_OK)
+		return 4LL << 20;
+	v = avail / xtc_numa_nnodes() / 4096;
+	if (v < (4LL << 20))
+		v = 4LL << 20;
+	if (v > (64LL << 20))
+		v = 64LL << 20;
+	return v;
+}
+
+/* Refuse to run on a libxtc without the ABI this program was built for,
+ * install the crash handler, and with -v describe the host.  Returns 0,
+ * or -1. */
+static int
+startup_checks(int verbose)
+{
+	int major, minor, patch, n;
+	int64_t avail;
+
+	if (xtc_version_components(&major, &minor, &patch) != XTC_OK ||
+	    major != XTC_VERSION_MAJOR || minor < XTC_VERSION_MINOR) {
+		fprintf(stderr, "confd: built for libxtc %d.%d, running on %s\n",
+		    XTC_VERSION_MAJOR, XTC_VERSION_MINOR, xtc_version_string());
+		return -1;
+	}
+	if (xtc_crash_handler_install() != XTC_OK)
+		fprintf(stderr, "confd: no crash handler on this platform\n");
+	if (!verbose)
+		return 0;
+	printf("libxtc %s (ABI %d.%d.%d)\n", xtc_version_string(), major,
+	    minor, patch);
+	if (xtc_mem_avail(&avail) == XTC_OK)
+		printf("host: %lld MiB free, %d NUMA node(s), this thread on "
+		       "node %d\n",
+		    (long long)(avail >> 20), xtc_numa_nnodes(),
+		    xtc_numa_current_node());
+	n = xtc_runtime_tuning_check_ex(print_finding, NULL);
+	printf("tuning advisor: %d finding(s)\n", n);
+	return 0;
+}
+
 /* Register the server's settings.  Returns 0, or -1 if one fails. */
 static int
 settings_register(void)
@@ -217,7 +290,7 @@ settings_register(void)
 	s[1].name = "work_mem";
 	s[1].short_desc = "memory for one sort or hash, in bytes";
 	s[1].kind = XTC_CFG_INT64;
-	s[1].dflt.d_int64 = 4LL << 20;
+	s[1].dflt.d_int64 = work_mem_default();
 	s[1].min_int = 64LL << 10;
 	s[1].max_int = 1LL << 40;
 	s[2].name = "random_page_cost";
@@ -300,6 +373,8 @@ value_text(const char *name, char *buf, size_t cap)
 		break;
 	case XTC_CFG_ENUM:
 		(void)xtc_cfg_get_enum(name, &i);
+		/* The registry enforces the label range on every set. */
+		XTC_ASSERT_F(i >= 0 && i < 4, "%s: enum index %d", name, i);
 		(void)snprintf(buf, cap, "%s", level_labels[i]);
 		break;
 	}
@@ -338,7 +413,7 @@ static const char *const script_a[] = { "SET work_mem = 67108864",
 	"SHOW work_mem", NULL };
 static const char *const script_b[] = { "SHOW work_mem", "BEGIN",
 	"SET log_min_messages = debug", "SET max_connections = 50", "COMMIT",
-	"SHOW log_min_messages", "SET max_connections = 0",
+	"SHOW log_min_messages", "DEBUG DUMP", "SET max_connections = 0",
 	"SET application_name = 'nightly report'", "SHOW application_name",
 	"SELECT", NULL };
 
@@ -436,6 +511,34 @@ set(xtc_cfg_session_t *s, const char *name, const char *val)
 static const char *const source_name[] = { "default", "file",
 	"database", "user", "client", "session", "override" };
 
+/* DEBUG DUMP: the runtime dump into a file, checked for both clients'
+ * names.  Returns XTC_OK, or the failing call's code. */
+static int
+debug_dump(struct client *c)
+{
+	char path[512], text[8192];
+	size_t n;
+	int fd, rc;
+
+	if ((rc = xtc_fs_tmpdir(path, sizeof path)) != XTC_OK)
+		return rc;
+	if (xtc_strlcat(path, "/confd-dump.XXXXXX", sizeof path) >= sizeof path)
+		return XTC_E_INVAL;
+	if ((rc = xtc_fs_mkstemp(path, &fd)) != XTC_OK)
+		return rc;
+	xtc_dump(fd);
+	rc = xtc_fs_pread(fd, text, sizeof text - 1, 0, &n);
+	(void)xtc_fs_close(fd);
+	(void)xtc_fs_unlink(path);
+	if (rc != XTC_OK)
+		return rc;
+	text[n] = '\0';
+	say(c, "  runtime dump written; it lists %s and %s\n",
+	    strstr(text, "name=psql") != NULL ? "psql" : "NOT psql",
+	    strstr(text, "name=reporter") != NULL ? "reporter" : "NOT reporter");
+	return XTC_OK;
+}
+
 /* Run one command of a client's script in its bound session. */
 static void
 command(struct client *c, const char *line)
@@ -448,6 +551,8 @@ command(struct client *c, const char *line)
 	say(c, "  %s> %s\n", c->name, line);
 	if (strcmp(line, "SELECT") == 0) {
 		query(c);
+	} else if (strcmp(line, "DEBUG DUMP") == 0) {
+		rc = debug_dump(c);
 	} else if (strcmp(line, "BEGIN") == 0) {
 		rc = xtc_cfg_session_push(c->cfg);
 	} else if (strcmp(line, "COMMIT") == 0) {
@@ -529,7 +634,9 @@ sessions_run(void)
 		if (xtc_cfg_session_create(&c->cfg) != XTC_OK ||
 		    xtc_cfg_session_set_string(c->cfg, "application_name",
 		        c->name, XTC_CFG_SRC_CLIENT) != XTC_OK ||
-		    xtc_proc_spawn(loop, client_proc, c, NULL, &c->pid) != XTC_OK)
+		    xtc_proc_spawn(loop, client_proc, c, &(xtc_proc_opts_t){
+		        .size = sizeof(xtc_proc_opts_t), .name = c->name },
+		        &c->pid) != XTC_OK)
 			rc = -1;
 	}
 	if (rc == 0 && xtc_loop_run(loop) != XTC_OK)
@@ -722,6 +829,30 @@ conf_lines(const char *text)
 	return n;
 }
 
+/* Load confd.auto.conf from the directory of path when it exists.
+ * Returns the lines applied (0 when there is no such file), or -1. */
+static int
+load_auto(const char *path)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+	char auto_path[600];
+	const char *slash = strrchr(path, '/');
+	int rc;
+
+	(void)snprintf(auto_path, sizeof auto_path, "%.*s/confd.auto.conf",
+	    (int)(slash - path), path);
+	rc = xtc_aio_stat(auto_path, 0, &st);
+	if (xtc_err_errno(rc) == ENOENT) {
+		printf("no confd.auto.conf: nothing to add\n");
+		return 0;
+	}
+	if (rc != XTC_OK) {
+		fprintf(stderr, "confd: %s: %s\n", auto_path, xtc_strerror(rc));
+		return -1;
+	}
+	return xtc_cfg_load_file(auto_path);
+}
+
 /* Write conf_text to a new file in the temporary directory; path gets
  * its name.  Returns 0, or -1. */
 static int
@@ -749,15 +880,21 @@ main(int argc, char **argv)
 	const char *banner;
 	xtc_log_t *prev_log;
 	char path[512];
-	int applied, i;
+	int applied, i, verbose = 0;
 
-	if (argc > 1) {
-		printf("usage: %s\n"
+	if (argc > 1 && strcmp(argv[1], "-v") == 0) {
+		verbose = 1;
+	} else if (argc > 1) {
+		printf("usage: %s [-v]\n"
 		       "Registers a server's settings, loads them from a "
-		       "postgresql.conf-style file, and shows them.\n",
+		       "postgresql.conf-style file, serves two client sessions, "
+		       "and reloads.  -v also prints the host and the tuning "
+		       "advisor's findings.\n",
 		    argv[0]);
 		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
 	}
+	if (startup_checks(verbose) != 0)
+		return 1;
 	if (settings_register() != 0 || log_open(&prev_log) != 0 ||
 	    conf_write(path, sizeof path) != 0) {
 		fprintf(stderr, "confd: setup failed\n");
@@ -771,6 +908,8 @@ main(int argc, char **argv)
 	applied = xtc_cfg_load_file(path);
 	printf("loaded the file: %d lines applied, %d skipped\n", applied,
 	    conf_lines(conf_text) - applied);
+	if (load_auto(path) != 0)
+		return 1;
 	for (i = 0; i < N_SETTINGS; i++)
 		show(setting_names[i]);
 	show("shared_buffers");
