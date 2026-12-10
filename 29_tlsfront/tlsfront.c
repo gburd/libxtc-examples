@@ -28,7 +28,15 @@
  *
  * A client that connects and never finishes its handshake (a port scan,
  * a slowloris) costs one parked proc until the handshake deadline, then
- * is dropped; nothing else on the loop waits for it.  Each connection is an xtc_proc; every TLS wait parks
+ * is dropped; nothing else on the loop waits for it.
+ *
+ * Two front-end instances run side by side on separate ports, the way
+ * several server processes sit behind one load-balanced address.  They
+ * share their session-ticket keys, so a client that did a full handshake
+ * with one resumes its session on the other (an abbreviated handshake,
+ * no certificate exchange).  Then the keys rotate: the outgoing key
+ * still decrypts tickets issued under it, until the next rotation drops
+ * it and those clients fall back to a full handshake.  Each connection is an xtc_proc; every TLS wait parks
  * that proc's fiber, so the loop keeps serving the other connections.
  *
  * Certificates: never commit one, not even a test key.  The program makes
@@ -89,6 +97,7 @@ struct tenant {
 
 /* The front end: the default context, the tenants, the listener. */
 struct front {
+	const char *name; /* "A" or "B", for the report */
 	xtc_tls_ctx_t *dflt;
 	struct tenant tenants[N_TENANT];
 	xtc_loop_t *loop; /* the conn procs run here */
@@ -499,6 +508,14 @@ enum { ID_NONE, ID_OPERATOR, ID_INTRUDER, ID_ECHO, N_ID };
 
 static xtc_tls_ctx_t *cli_ctx[N_ID];
 
+/* A client's saved TLS session: offered on the next connection, and
+ * replaced by the one that connection ends with. */
+struct sess {
+	unsigned char buf[4096];
+	size_t len;
+	int reused; /* the last handshake resumed */
+};
+
 /*
  * Connect, ask for `host` by SNI, verify the certificate names it, send
  * one request, and print what came back.  An operator sends its channel
@@ -506,7 +523,7 @@ static xtc_tls_ctx_t *cli_ctx[N_ID];
  * context's list.  Returns XTC_OK when a reply came back.
  */
 static int
-client(struct front *f, const char *host, int id)
+client_s(struct front *f, const char *host, int id, struct sess *ss)
 {
 	xtc_tls_t *tls = NULL;
 	char cn[128] = "", line[256] = "", proto[16], bind[160];
@@ -519,6 +536,9 @@ client(struct front *f, const char *host, int id)
 		goto out;
 	if ((rc = xtc_tls_create(cli_ctx[id], fd, &tls)) != XTC_OK ||
 	    (rc = xtc_tls_set_hostname(tls, host)) != XTC_OK)
+		goto out;
+	if (ss != NULL && ss->len > 0 &&
+	    (rc = xtc_tls_session_set(tls, ss->buf, ss->len)) != XTC_OK)
 		goto out;
 	rc = xtc_tls_handshake_deadline(tls, xtc_clock_mono() + HANDSHAKE_NS);
 	if (rc != XTC_OK)
@@ -538,6 +558,20 @@ client(struct front *f, const char *host, int id)
 	if ((rc = tls_write_all(tls, fd, "GET /\n")) != XTC_OK ||
 	    (rc = tls_read_line(tls, fd, line, sizeof line)) != XTC_OK)
 		goto refused;
+	if (ss != NULL) {
+		/*
+		 * After the first read, so a TLS 1.3 ticket that the server
+		 * sent just after the handshake has arrived.  A resumed
+		 * session has no certificate exchange, so there is no peer
+		 * name to print.
+		 */
+		ss->reused = xtc_tls_session_reused(tls);
+		rc = xtc_tls_session_get(tls, ss->buf, sizeof ss->buf, &ss->len);
+		check(rc == XTC_OK, "the client saved its session");
+		printf("client %s via front %s: %s, reply %s", host, f->name,
+		    ss->reused ? "resumed" : "full handshake", line);
+		goto out;
+	}
 	printf("client %s: certificate CN=%s, %s, reply %s", host, cn, proto,
 	    line);
 	check(strcmp(cn, host) == 0, "certificate names the host asked for");
@@ -557,11 +591,18 @@ out:
 	return rc;
 }
 
+static int
+client(struct front *f, const char *host, int id)
+{
+	return client_s(f, host, id, NULL);
+}
+
 /* ---- the driver --------------------------------------------------- */
 
 struct run {
-	struct front *f;
-	xtc_pid_t listener;
+	struct front *f, *g; /* the two front-end instances */
+	xtc_pid_t listener[2];
+	unsigned char keys[3][XTC_TLS_TICKET_KEY_LEN]; /* generations */
 };
 
 /*
@@ -584,7 +625,78 @@ stalled_client(struct front *f)
 	xtc_net_close(fd);
 }
 
-/* Run the scenarios one at a time, then stop the listener. */
+/* Give every server context of `f` the ticket keys `keys` (one or two
+ * XTC_TLS_TICKET_KEY_LEN-byte keys, the current one first).  Every one,
+ * because the SNI swap moves a handshake to a tenant's context. */
+static int
+front_keys(struct front *f, const void *keys, size_t len)
+{
+	int rc, i;
+
+	if ((rc = xtc_tls_ctx_set_ticket_keys(f->dflt, keys, len)) != XTC_OK)
+		return rc;
+	for (i = 0; i < N_TENANT; i++)
+		if ((rc = xtc_tls_ctx_set_ticket_keys(f->tenants[i].ctx, keys,
+			 len)) != XTC_OK)
+			return rc;
+	return XTC_OK;
+}
+
+/*
+ * Resumption across the two instances, then a two-step key rotation on
+ * both.  Each step prints whether the handshake resumed.
+ */
+static void
+resumption(struct run *r)
+{
+	static struct sess ss;
+	unsigned char pair[2 * XTC_TLS_TICKET_KEY_LEN];
+	int rc;
+
+	/* Both instances start with key generation 0. */
+	if ((rc = front_keys(r->f, r->keys[0], XTC_TLS_TICKET_KEY_LEN)) !=
+		XTC_OK ||
+	    (rc = front_keys(r->g, r->keys[0], XTC_TLS_TICKET_KEY_LEN)) !=
+		XTC_OK) {
+		/* Only OpenSSL loads explicit keys; elsewhere say so. */
+		printf("resumption: skipped (%s)\n", xtc_strerror(rc));
+		return;
+	}
+	check(client_s(r->f, "beta.test", ID_NONE, &ss) == XTC_OK &&
+		!ss.reused, "first contact is a full handshake");
+	check(client_s(r->g, "beta.test", ID_NONE, &ss) == XTC_OK &&
+		ss.reused, "the other instance resumes it");
+
+	/* Rotate: generation 1 is current, 0 still decrypts.  The client
+	 * holds a ticket under generation 0, and the server reissues it
+	 * under 1. */
+	memcpy(pair, r->keys[1], XTC_TLS_TICKET_KEY_LEN);
+	memcpy(pair + XTC_TLS_TICKET_KEY_LEN, r->keys[0],
+	    XTC_TLS_TICKET_KEY_LEN);
+	check(front_keys(r->f, pair, sizeof pair) == XTC_OK &&
+		front_keys(r->g, pair, sizeof pair) == XTC_OK, "rotate to 1");
+	check(client_s(r->f, "beta.test", ID_NONE, &ss) == XTC_OK &&
+		ss.reused, "a ticket under the outgoing key still resumes");
+
+	/* Rotate again: generation 2 current, 1 decrypts, 0 is gone.  The
+	 * ticket from the last step is under 1, so it resumes; a ticket
+	 * under 0 would not. */
+	memcpy(pair, r->keys[2], XTC_TLS_TICKET_KEY_LEN);
+	memcpy(pair + XTC_TLS_TICKET_KEY_LEN, r->keys[1],
+	    XTC_TLS_TICKET_KEY_LEN);
+	check(front_keys(r->f, pair, sizeof pair) == XTC_OK &&
+		front_keys(r->g, pair, sizeof pair) == XTC_OK, "rotate to 2");
+	check(client_s(r->g, "beta.test", ID_NONE, &ss) == XTC_OK &&
+		ss.reused, "the reissued ticket resumes after the rotation");
+
+	/* Drop every key the client's ticket could be under. */
+	check(front_keys(r->g, r->keys[0], XTC_TLS_TICKET_KEY_LEN) == XTC_OK,
+	    "keys replaced");
+	check(client_s(r->g, "beta.test", ID_NONE, &ss) == XTC_OK &&
+		!ss.reused, "a ticket under a dropped key falls back to full");
+}
+
+/* Run the scenarios one at a time, then stop the listeners. */
 static void
 driver_proc(void *arg)
 {
@@ -608,7 +720,9 @@ driver_proc(void *arg)
 	check(f->tenants[1].conns == 2, "beta served line/1 and echo/1");
 	stalled_client(f);
 	check(f->dropped == 1, "the stalled handshake was dropped");
-	(void)xtc_proc_wake(r->listener);
+	resumption(r);
+	(void)xtc_proc_wake(r->listener[0]);
+	(void)xtc_proc_wake(r->listener[1]);
 }
 
 /* ---- set-up ------------------------------------------------------- */
@@ -625,6 +739,7 @@ server_ctx(const char *cn, int mtls, xtc_tls_ctx_t **out)
 	o.key_file = path(key, cn, ".key");
 	o.min_version = XTC_TLS_VER_12;
 	o.alpn_protos = ALPN_PROTOS;
+	o.session_tickets = 300; /* a ticket is good for five minutes */
 	if (mtls) {
 		o.ca_file = path(ca, "ca", ".pem");
 		o.verify_peer_mode = XTC_TLS_VERIFY_REQUEST;
@@ -670,13 +785,6 @@ front_open(struct front *f)
 			return rc;
 	if ((rc = xtc_tls_ctx_set_sni_cb(f->dflt, pick_tenant, f)) != XTC_OK)
 		return rc;
-	if ((rc = client_ctx(NULL, ALPN_PROTOS, &cli_ctx[ID_NONE])) != XTC_OK ||
-	    (rc = client_ctx(cert_cn[CERT_OPERATOR], ALPN_PROTOS,
-		 &cli_ctx[ID_OPERATOR])) != XTC_OK ||
-	    (rc = client_ctx("intruder.ops", ALPN_PROTOS,
-		 &cli_ctx[ID_INTRUDER])) != XTC_OK ||
-	    (rc = client_ctx(NULL, "\x06" "echo/1", &cli_ctx[ID_ECHO])) != XTC_OK)
-		return rc;
 	if ((rc = xtc_net_listen_backlog(XTC_NET_INET, "127.0.0.1", 0, NULL,
 		 16, &f->listen_fd)) != XTC_OK)
 		return rc;
@@ -686,6 +794,40 @@ front_open(struct front *f)
 	return xtc_net_setnonblock(f->listen_fd);
 }
 
+/* The client contexts, shared by every client. */
+static int
+clients_open(void)
+{
+	int rc;
+
+	if ((rc = client_ctx(NULL, ALPN_PROTOS, &cli_ctx[ID_NONE])) != XTC_OK ||
+	    (rc = client_ctx(cert_cn[CERT_OPERATOR], ALPN_PROTOS,
+		 &cli_ctx[ID_OPERATOR])) != XTC_OK ||
+	    (rc = client_ctx("intruder.ops", ALPN_PROTOS,
+		 &cli_ctx[ID_INTRUDER])) != XTC_OK ||
+	    (rc = client_ctx(NULL, "\x06" "echo/1", &cli_ctx[ID_ECHO])) != XTC_OK)
+		return rc;
+	return XTC_OK;
+}
+
+/*
+ * Ticket keys for the run: three generations from /dev/urandom.  A real
+ * deployment derives or distributes them like a private key, the same
+ * set to every instance behind one address, and never logs them.
+ */
+static int
+make_ticket_keys(struct run *r)
+{
+	FILE *rnd = fopen("/dev/urandom", "rb");
+	size_t n = 0;
+
+	if (rnd != NULL) {
+		n = fread(r->keys, 1, sizeof r->keys, rnd);
+		fclose(rnd);
+	}
+	return n == sizeof r->keys ? XTC_OK : XTC_E_IO;
+}
+
 static void
 front_close(struct front *f)
 {
@@ -693,8 +835,6 @@ front_close(struct front *f)
 
 	if (f->listen_fd >= 0)
 		xtc_net_close(f->listen_fd);
-	for (i = 0; i < N_ID; i++)
-		xtc_tls_ctx_destroy(cli_ctx[i]); /* after every connection */
 	for (i = 0; i < N_TENANT; i++)
 		xtc_tls_ctx_destroy(f->tenants[i].ctx);
 	xtc_tls_ctx_destroy(f->dflt);
@@ -703,10 +843,10 @@ front_close(struct front *f)
 int
 main(int argc, char **argv)
 {
-	struct front f;
+	struct front f, g;
 	struct run r;
 	xtc_loop_t *loop = NULL;
-	int rc, status = 1;
+	int rc, i, status = 1;
 
 	if (argc > 1) {
 		printf("usage: %s\n"
@@ -718,7 +858,11 @@ main(int argc, char **argv)
 	}
 	(void)signal(SIGPIPE, SIG_IGN);
 	memset(&f, 0, sizeof f);
-	f.listen_fd = -1;
+	memset(&g, 0, sizeof g);
+	memset(&r, 0, sizeof r);
+	f.listen_fd = g.listen_fd = -1;
+	f.name = "A";
+	g.name = "B";
 	(void)snprintf(dir, sizeof dir, "tlsfront.XXXXXX");
 	if (mkdtemp(dir) == NULL) {
 		perror("tlsfront: mkdtemp");
@@ -731,6 +875,12 @@ main(int argc, char **argv)
 		goto out;
 	}
 	rc = front_open(&f);
+	if (rc == XTC_OK)
+		rc = front_open(&g);
+	if (rc == XTC_OK)
+		rc = clients_open();
+	if (rc == XTC_OK)
+		rc = make_ticket_keys(&r);
 	if (rc == XTC_E_NOSYS) {
 		printf("skipped: libxtc was built without TLS\n");
 		status = 0;
@@ -740,9 +890,12 @@ main(int argc, char **argv)
 		fprintf(stderr, "tlsfront: set-up: %s\n", xtc_strerror(rc));
 		goto out;
 	}
-	f.loop = loop;
+	f.loop = g.loop = loop;
 	r.f = &f;
-	if (xtc_proc_spawn(loop, listen_proc, &f, NULL, &r.listener) !=
+	r.g = &g;
+	if (xtc_proc_spawn(loop, listen_proc, &f, NULL, &r.listener[0]) !=
+		XTC_OK ||
+	    xtc_proc_spawn(loop, listen_proc, &g, NULL, &r.listener[1]) !=
 		XTC_OK ||
 	    xtc_proc_spawn(loop, driver_proc, &r, NULL, NULL) != XTC_OK)
 		goto out;
@@ -754,6 +907,10 @@ out:
 	if (loop != NULL)
 		xtc_loop_destroy(loop);
 	front_close(&f);
+	front_close(&g);
+	for (i = 0; i < N_ID; i++)
+		xtc_tls_ctx_destroy(cli_ctx[i]); /* after every connection */
+	memset(r.keys, 0, sizeof r.keys);
 	remove_certs();
 	printf("%s\n", status == 0 ? "OK" : "FAIL");
 	return status;
