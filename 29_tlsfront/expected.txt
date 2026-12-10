@@ -1,3 +1,8 @@
-client alpha.test: certificate CN=alpha.test, reply 200 alpha.test
-client beta.test: certificate CN=beta.test, reply 200 beta.test
+client alpha.test: certificate CN=alpha.test, reply 200 alpha.test caller=-
+client beta.test: certificate CN=beta.test, reply 200 beta.test caller=-
+client front.test: certificate CN=front.test, reply 200 front.test caller=-
+client admin.test: certificate CN=admin.test, reply 200 admin.test caller=O=tlsfront,CN=operator.ops (issuer CN=tlsfront-test-ca, serial 1005)
+client admin.test: certificate CN=admin.test, reply 200 admin.test caller=anonymous
+server: refused a handshake for admin.test: client certificate did not verify
+client admin.test: refused
 OK

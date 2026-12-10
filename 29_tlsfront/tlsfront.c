@@ -10,7 +10,14 @@
  * the name the client asked for (SNI) from the ClientHello and swaps in
  * that tenant's context (xtc_tls_ctx_set_sni_cb) before the certificate
  * goes out.  A client that names no known tenant gets the front end's
- * own certificate.  Each connection is an xtc_proc; every TLS wait parks
+ * own certificate.
+ *
+ * One tenant, admin.test, is for operators: its context asks for a
+ * client certificate (XTC_TLS_VERIFY_REQUEST).  A client that presents
+ * one signed by the operators' CA is identified by its certificate
+ * (subject, issuer, serial); a client that presents none still connects
+ * and is treated as anonymous; a client whose certificate the CA did not
+ * sign is refused during the handshake.  Each connection is an xtc_proc; every TLS wait parks
  * that proc's fiber, so the loop keeps serving the other connections.
  *
  * Certificates: never commit one, not even a test key.  The program makes
@@ -49,10 +56,11 @@
 
 /* The certificates the program makes, by file stem.  "front" is the
  * front end's own (the default); the tenants each have one. */
-enum { CERT_FRONT, CERT_ALPHA, CERT_BETA, N_CERT };
+enum { CERT_FRONT, CERT_ALPHA, CERT_BETA, CERT_ADMIN, CERT_OPERATOR,
+	N_CERT };
 
 static const char *const cert_cn[N_CERT] = { "front.test", "alpha.test",
-	"beta.test" };
+	"beta.test", "admin.test", "operator.ops" };
 
 /* A tenant: the host name it serves, its context, and its traffic. */
 struct tenant {
@@ -61,7 +69,8 @@ struct tenant {
 	int conns; /* handshakes that selected it */
 };
 
-#define N_TENANT 2
+#define N_TENANT 3
+#define T_ADMIN 2 /* tenants[T_ADMIN] asks for a client certificate */
 
 /* The front end: the default context, the tenants, the listener. */
 struct front {
@@ -119,11 +128,11 @@ path(char *buf, const char *stem, const char *suffix)
 }
 
 /*
- * A certificate for `cn` (also its subjectAltName), signed by the test
- * CA, with a fixed serial so the output does not change between runs.
+ * A certificate for `cn` (also its subjectAltName), signed by the CA
+ * `ca_stem`, with a fixed serial so the output does not change between runs.
  */
 static int
-make_leaf(const char *cn, int serial)
+make_leaf(const char *cn, const char *ca_stem, int serial)
 {
 	char ext[PATH_CAP], key[PATH_CAP], csr[PATH_CAP], pem[PATH_CAP];
 	char ca[PATH_CAP], cakey[PATH_CAP];
@@ -139,7 +148,8 @@ make_leaf(const char *cn, int serial)
 		  "openssl x509 -req -in %s -CA %s -CAkey %s -set_serial %d "
 		  "-days 1 -extfile %s -out %s >/dev/null 2>&1",
 	    cn, path(key, cn, ".key"), path(csr, cn, ".csr"), csr,
-	    path(ca, "ca", ".pem"), path(cakey, "ca", ".key"), serial, ext,
+	    path(ca, ca_stem, ".pem"), path(cakey, ca_stem, ".key"), serial,
+	    ext,
 	    path(pem, cn, ".pem"));
 }
 
@@ -156,9 +166,15 @@ make_certs(void)
 		path(key, "ca", ".key"), path(pem, "ca", ".pem")) != 0)
 		return -1;
 	for (i = 0; i < N_CERT; i++)
-		if (make_leaf(cert_cn[i], 1001 + i) != 0)
+		if (make_leaf(cert_cn[i], "ca", 1001 + i) != 0)
 			return -1;
-	return 0;
+	/* A second CA nobody trusts, and a client certificate from it. */
+	if (sh("openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "
+	       "/CN=rogue-ca -addext basicConstraints=critical,CA:TRUE "
+	       "-keyout %s -out %s >/dev/null 2>&1",
+		path(key, "rogue", ".key"), path(pem, "rogue", ".pem")) != 0)
+		return -1;
+	return make_leaf("intruder.ops", "rogue", 666);
 }
 
 /* Remove every file make_certs may have made, then the directory. */
@@ -173,6 +189,8 @@ remove_certs(void)
 
 	for (s = 0; s < sizeof sfx / sizeof sfx[0]; s++) {
 		(void)unlink(path(p, "ca", sfx[s]));
+		(void)unlink(path(p, "rogue", sfx[s]));
+		(void)unlink(path(p, "intruder.ops", sfx[s]));
 		for (i = 0; i < N_CERT; i++)
 			(void)unlink(path(p, cert_cn[i], sfx[s]));
 	}
@@ -263,16 +281,43 @@ pick_tenant(xtc_tls_t *tls, const char *host, void *ud)
 	return NULL;
 }
 
+/*
+ * Who is calling: on the admin tenant, the verified client certificate's
+ * subject, issuer and serial, or "anonymous" when the client sent none.
+ * Elsewhere no certificate is asked for, so there is nobody to name.
+ */
+static void
+identify(xtc_tls_t *tls, const struct conn *c, char *buf, size_t cap)
+{
+	char subj[256], iss[256], serial[64];
+
+	if (c->tenant == NULL || c->tenant != &c->f->tenants[T_ADMIN]) {
+		(void)snprintf(buf, cap, "-");
+		return;
+	}
+	if (!xtc_tls_has_peer_cert(tls) ||
+	    xtc_tls_get_peer_subject_dn(tls, subj, sizeof subj) != XTC_OK ||
+	    xtc_tls_get_peer_issuer_dn(tls, iss, sizeof iss) != XTC_OK ||
+	    xtc_tls_get_peer_serial(tls, serial, sizeof serial) != XTC_OK) {
+		(void)snprintf(buf, cap, "anonymous");
+		return;
+	}
+	(void)snprintf(buf, cap, "%s (issuer %s, serial %s)", subj, iss,
+	    serial);
+}
+
 /* One connection: handshake under a deadline, answer one request line
- * with the name of the tenant that served it, close. */
+ * with the name of the tenant that served it and who the caller is,
+ * close. */
 static void
 conn_proc(void *arg)
 {
 	struct conn *c = arg;
 	struct front *f = c->f;
 	xtc_tls_t *tls = NULL;
-	char line[256], reply[320];
+	char line[256], reply[1024], caller[700], why[128];
 	const char *who;
+	long verr = 0;
 	int rc;
 
 	if (xtc_pdict_put("conn", c) != XTC_OK ||
@@ -280,8 +325,19 @@ conn_proc(void *arg)
 		goto out;
 	rc = xtc_tls_handshake_deadline(tls, xtc_clock_mono() + HANDSHAKE_NS);
 	if (rc != XTC_OK) {
-		fprintf(stderr, "tlsfront: handshake failed: %s\n",
-		    xtc_strerror(rc));
+		/*
+		 * The verify result names why a client certificate failed.
+		 * Its text is the backend's own, so it goes to the log, and
+		 * the report says only that this was the reason.
+		 */
+		why[0] = '\0';
+		(void)xtc_tls_get_verify_error(tls, &verr, why, sizeof why);
+		fprintf(stderr, "tlsfront: handshake failed: %s (%s)\n",
+		    xtc_strerror(rc), verr != 0 ? why : "-");
+		printf("server: refused a handshake for %s: %s\n",
+		    c->tenant != NULL ? c->tenant->host : "front.test",
+		    verr != 0 ? "client certificate did not verify" :
+				"handshake failed");
 		goto out;
 	}
 	who = c->tenant != NULL ? c->tenant->host : "front.test";
@@ -294,7 +350,9 @@ conn_proc(void *arg)
 	    xtc_tls_get_cipher(tls) ? xtc_tls_get_cipher(tls) : "?");
 	if (tls_read_line(tls, c->fd, line, sizeof line) != XTC_OK)
 		goto out;
-	(void)snprintf(reply, sizeof reply, "200 %s\n", who);
+	identify(tls, c, caller, sizeof caller);
+	(void)snprintf(reply, sizeof reply, "200 %s caller=%s\n", who,
+	    caller);
 	(void)tls_write_all(tls, c->fd, reply);
 out:
 	if (tls != NULL) {
@@ -343,15 +401,18 @@ listen_proc(void *arg)
 
 /* ---- the client --------------------------------------------------- */
 
-/* A client context that trusts only the test CA. */
-static xtc_tls_ctx_t *cli_ctx;
+/* Client contexts, all trusting only the test CA: no certificate of
+ * their own, the operator's, and the intruder's (signed by the rogue CA). */
+enum { ID_NONE, ID_OPERATOR, ID_INTRUDER, N_ID };
+
+static xtc_tls_ctx_t *cli_ctx[N_ID];
 
 /*
  * Connect, ask for `host` by SNI, verify the certificate names it, send
  * one request, and print what came back.  Returns the handshake's code.
  */
 static int
-client(struct front *f, const char *host)
+client(struct front *f, const char *host, int id)
 {
 	xtc_tls_t *tls = NULL;
 	char cn[128] = "", line[256] = "";
@@ -361,21 +422,27 @@ client(struct front *f, const char *host)
 	    xtc_clock_mono() + IO_NS, &fd);
 	if (rc != XTC_OK)
 		goto out;
-	if ((rc = xtc_tls_create(cli_ctx, fd, &tls)) != XTC_OK ||
+	if ((rc = xtc_tls_create(cli_ctx[id], fd, &tls)) != XTC_OK ||
 	    (rc = xtc_tls_set_hostname(tls, host)) != XTC_OK)
 		goto out;
 	rc = xtc_tls_handshake_deadline(tls, xtc_clock_mono() + HANDSHAKE_NS);
-	if (rc != XTC_OK) {
-		printf("client %s: handshake refused (%s)\n", host,
-		    xtc_strerror(rc));
-		goto out;
-	}
+	if (rc != XTC_OK)
+		goto refused;
 	(void)xtc_tls_get_peer_common_name(tls, cn, sizeof cn);
+	/* TLS 1.3 sends the client's certificate after the client's side of
+	 * the handshake is done, so a server that refuses it says so on the
+	 * first read: the request fails, not the handshake. */
 	if ((rc = tls_write_all(tls, fd, "GET /\n")) != XTC_OK ||
 	    (rc = tls_read_line(tls, fd, line, sizeof line)) != XTC_OK)
-		goto out;
+		goto refused;
 	printf("client %s: certificate CN=%s, reply %s", host, cn, line);
 	check(strcmp(cn, host) == 0, "certificate names the host asked for");
+	goto out;
+refused:
+	/* Which call fails, and with which code, depends on the TLS version
+	 * and backend; the outcome does not. */
+	fprintf(stderr, "tlsfront: client %s: %s\n", host, xtc_strerror(rc));
+	printf("client %s: refused\n", host);
 out:
 	if (tls != NULL) {
 		(void)xtc_tls_shutdown(tls);
@@ -400,52 +467,83 @@ driver_proc(void *arg)
 	struct run *r = arg;
 	struct front *f = r->f;
 
-	check(client(f, "alpha.test") == XTC_OK, "alpha handshake");
-	check(client(f, "beta.test") == XTC_OK, "beta handshake");
+	check(client(f, "alpha.test", ID_NONE) == XTC_OK, "alpha handshake");
+	check(client(f, "beta.test", ID_NONE) == XTC_OK, "beta handshake");
 	check(f->tenants[0].conns == 1 && f->tenants[1].conns == 1,
 	    "each tenant served its own handshake");
+	check(client(f, "front.test", ID_NONE) == XTC_OK, "default handshake");
+	check(f->dflt_conns == 1, "a name no tenant serves keeps the default");
+	check(client(f, "admin.test", ID_OPERATOR) == XTC_OK,
+	    "operator on admin");
+	check(client(f, "admin.test", ID_NONE) == XTC_OK,
+	    "anonymous on admin");
+	check(client(f, "admin.test", ID_INTRUDER) != XTC_OK,
+	    "intruder refused");
+	check(f->tenants[T_ADMIN].conns == 2, "admin served two handshakes");
 	(void)xtc_proc_wake(r->listener);
 }
 
 /* ---- set-up ------------------------------------------------------- */
 
-/* A server context presenting the certificate `cn`. */
+/* A server context presenting the certificate `cn`.  With `mtls` it
+ * asks for a client certificate and verifies it against the test CA. */
 static int
-server_ctx(const char *cn, xtc_tls_ctx_t **out)
+server_ctx(const char *cn, int mtls, xtc_tls_ctx_t **out)
 {
 	xtc_tls_opts_t o = XTC_TLS_OPTS_INIT;
-	char cert[PATH_CAP], key[PATH_CAP];
+	char cert[PATH_CAP], key[PATH_CAP], ca[PATH_CAP];
 
 	o.cert_file = path(cert, cn, ".pem");
 	o.key_file = path(key, cn, ".key");
 	o.min_version = XTC_TLS_VER_12;
+	if (mtls) {
+		o.ca_file = path(ca, "ca", ".pem");
+		o.verify_peer_mode = XTC_TLS_VERIFY_REQUEST;
+	}
 	return xtc_tls_ctx_create(XTC_TLS_SERVER, &o, out);
+}
+
+/* A client context trusting the test CA, presenting `stem`'s
+ * certificate when stem is not NULL. */
+static int
+client_ctx(const char *stem, xtc_tls_ctx_t **out)
+{
+	xtc_tls_opts_t o = XTC_TLS_OPTS_INIT;
+	char cert[PATH_CAP], key[PATH_CAP], ca[PATH_CAP];
+
+	o.ca_file = path(ca, "ca", ".pem");
+	o.min_version = XTC_TLS_VER_12;
+	if (stem != NULL) {
+		o.cert_file = path(cert, stem, ".pem");
+		o.key_file = path(key, stem, ".key");
+	}
+	return xtc_tls_ctx_create(XTC_TLS_CLIENT, &o, out);
 }
 
 /* Build every context and the listener (port 0: the kernel picks). */
 static int
 front_open(struct front *f)
 {
-	xtc_tls_opts_t co = XTC_TLS_OPTS_INIT;
 	struct sockaddr_in sa;
 	socklen_t len = sizeof sa;
-	char ca[PATH_CAP];
 	int rc, i;
 
 	f->listen_fd = -1;
 	f->tenants[0].host = cert_cn[CERT_ALPHA];
 	f->tenants[1].host = cert_cn[CERT_BETA];
-	if ((rc = server_ctx(cert_cn[CERT_FRONT], &f->dflt)) != XTC_OK)
+	f->tenants[T_ADMIN].host = cert_cn[CERT_ADMIN];
+	if ((rc = server_ctx(cert_cn[CERT_FRONT], 0, &f->dflt)) != XTC_OK)
 		return rc;
 	for (i = 0; i < N_TENANT; i++)
-		if ((rc = server_ctx(f->tenants[i].host,
+		if ((rc = server_ctx(f->tenants[i].host, i == T_ADMIN,
 			 &f->tenants[i].ctx)) != XTC_OK)
 			return rc;
 	if ((rc = xtc_tls_ctx_set_sni_cb(f->dflt, pick_tenant, f)) != XTC_OK)
 		return rc;
-	co.ca_file = path(ca, "ca", ".pem");
-	co.min_version = XTC_TLS_VER_12;
-	if ((rc = xtc_tls_ctx_create(XTC_TLS_CLIENT, &co, &cli_ctx)) != XTC_OK)
+	if ((rc = client_ctx(NULL, &cli_ctx[ID_NONE])) != XTC_OK ||
+	    (rc = client_ctx(cert_cn[CERT_OPERATOR], &cli_ctx[ID_OPERATOR])) !=
+		XTC_OK ||
+	    (rc = client_ctx("intruder.ops", &cli_ctx[ID_INTRUDER])) != XTC_OK)
 		return rc;
 	if ((rc = xtc_net_listen_backlog(XTC_NET_INET, "127.0.0.1", 0, NULL,
 		 16, &f->listen_fd)) != XTC_OK)
@@ -463,7 +561,8 @@ front_close(struct front *f)
 
 	if (f->listen_fd >= 0)
 		xtc_net_close(f->listen_fd);
-	xtc_tls_ctx_destroy(cli_ctx); /* after every connection */
+	for (i = 0; i < N_ID; i++)
+		xtc_tls_ctx_destroy(cli_ctx[i]); /* after every connection */
 	for (i = 0; i < N_TENANT; i++)
 		xtc_tls_ctx_destroy(f->tenants[i].ctx);
 	xtc_tls_ctx_destroy(f->dflt);
