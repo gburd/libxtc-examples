@@ -17,7 +17,14 @@
  * one signed by the operators' CA is identified by its certificate
  * (subject, issuer, serial); a client that presents none still connects
  * and is treated as anonymous; a client whose certificate the CA did not
- * sign is refused during the handshake.  Each connection is an xtc_proc; every TLS wait parks
+ * sign is refused during the handshake.
+ *
+ * Every tenant speaks two protocols, chosen by ALPN in the handshake:
+ * "line/1" (a request line, a reply line) and "echo/1".  An operator's
+ * client also checks channel binding: both ends hash the server's
+ * certificate (RFC 5929 tls-server-end-point, the input SCRAM-PLUS
+ * uses) and the server compares the client's value with its own, which
+ * proves no interceptor terminated TLS in between.  Each connection is an xtc_proc; every TLS wait parks
  * that proc's fiber, so the loop keeps serving the other connections.
  *
  * Certificates: never commit one, not even a test key.  The program makes
@@ -61,6 +68,10 @@ enum { CERT_FRONT, CERT_ALPHA, CERT_BETA, CERT_ADMIN, CERT_OPERATOR,
 
 static const char *const cert_cn[N_CERT] = { "front.test", "alpha.test",
 	"beta.test", "admin.test", "operator.ops" };
+
+/* The protocols every context offers, server preference first, in ALPN
+ * wire form (a length byte before each name). */
+#define ALPN_PROTOS "\x06" "line/1" "\x06" "echo/1"
 
 /* A tenant: the host name it serves, its context, and its traffic. */
 struct tenant {
@@ -306,16 +317,52 @@ identify(xtc_tls_t *tls, const struct conn *c, char *buf, size_t cap)
 	    serial);
 }
 
-/* One connection: handshake under a deadline, answer one request line
- * with the name of the tenant that served it and who the caller is,
- * close. */
+/* The ALPN protocol the handshake chose, as a string ("-" for none). */
+static void
+alpn_of(xtc_tls_t *tls, char *buf, size_t cap)
+{
+	const unsigned char *p;
+	unsigned int n;
+
+	if (xtc_tls_get_alpn_selected(tls, &p, &n) != XTC_OK || n >= cap)
+		n = 0;
+	if (n == 0) {
+		(void)snprintf(buf, cap, "-");
+		return;
+	}
+	memcpy(buf, p, n);
+	buf[n] = '\0';
+}
+
+/* The tls-server-end-point binding, as lowercase hex. */
+static int
+binding_of(xtc_tls_t *tls, char *hex, size_t cap)
+{
+	unsigned char h[64];
+	size_t n = 0, i;
+	int rc;
+
+	if ((rc = xtc_tls_get_server_cert_hash(tls, h, sizeof h, &n)) != XTC_OK)
+		return rc;
+	if (2 * n + 1 > cap)
+		return XTC_E_RANGE;
+	for (i = 0; i < n; i++)
+		(void)snprintf(hex + 2 * i, 3, "%02x", h[i]);
+	return XTC_OK;
+}
+
+/* One connection: handshake under a deadline, then serve the protocol
+ * ALPN chose: "line/1" answers one request line with the tenant that
+ * served it and who the caller is, "echo/1" echoes one line.  A line
+ * "BIND <hex>" checks the client's channel binding first. */
 static void
 conn_proc(void *arg)
 {
 	struct conn *c = arg;
 	struct front *f = c->f;
 	xtc_tls_t *tls = NULL;
-	char line[256], reply[1024], caller[700], why[128];
+	char line[256], reply[1024], caller[700], why[128], proto[16];
+	char bind[160];
 	const char *who;
 	long verr = 0;
 	int rc;
@@ -345,11 +392,27 @@ conn_proc(void *arg)
 		c->tenant->conns++;
 	else
 		f->dflt_conns++;
-	fprintf(stderr, "tlsfront: %s %s %s\n", who,
+	fprintf(stderr, "tlsfront: %s %s %s (%d-bit)\n", who,
 	    xtc_tls_get_version(tls) ? xtc_tls_get_version(tls) : "?",
-	    xtc_tls_get_cipher(tls) ? xtc_tls_get_cipher(tls) : "?");
+	    xtc_tls_get_cipher(tls) ? xtc_tls_get_cipher(tls) : "?",
+	    xtc_tls_get_cipher_bits(tls));
+	check(xtc_tls_get_cipher_bits(tls) >= 128, "a 128-bit cipher or better");
+	alpn_of(tls, proto, sizeof proto);
 	if (tls_read_line(tls, c->fd, line, sizeof line) != XTC_OK)
 		goto out;
+	if (strncmp(line, "BIND ", 5) == 0) {
+		rc = binding_of(tls, bind, sizeof bind);
+		line[strcspn(line, "\n")] = '\0';
+		printf("server: channel binding %s\n",
+		    rc == XTC_OK && strcmp(line + 5, bind) == 0 ? "matches" :
+								    "MISMATCH");
+		if (tls_read_line(tls, c->fd, line, sizeof line) != XTC_OK)
+			goto out;
+	}
+	if (strcmp(proto, "echo/1") == 0) {
+		(void)tls_write_all(tls, c->fd, line);
+		goto out;
+	}
 	identify(tls, c, caller, sizeof caller);
 	(void)snprintf(reply, sizeof reply, "200 %s caller=%s\n", who,
 	    caller);
@@ -402,20 +465,24 @@ listen_proc(void *arg)
 /* ---- the client --------------------------------------------------- */
 
 /* Client contexts, all trusting only the test CA: no certificate of
- * their own, the operator's, and the intruder's (signed by the rogue CA). */
-enum { ID_NONE, ID_OPERATOR, ID_INTRUDER, N_ID };
+ * their own, the operator's, and the intruder's (signed by the rogue CA),
+ * then one with no certificate that speaks only echo/1. */
+enum { ID_NONE, ID_OPERATOR, ID_INTRUDER, ID_ECHO, N_ID };
 
 static xtc_tls_ctx_t *cli_ctx[N_ID];
 
 /*
  * Connect, ask for `host` by SNI, verify the certificate names it, send
- * one request, and print what came back.  Returns the handshake's code.
+ * one request, and print what came back.  An operator sends its channel
+ * binding first.  The protocol is whichever ALPN chose from the client
+ * context's list.  Returns XTC_OK when a reply came back.
  */
 static int
 client(struct front *f, const char *host, int id)
 {
 	xtc_tls_t *tls = NULL;
-	char cn[128] = "", line[256] = "";
+	char cn[128] = "", line[256] = "", proto[16], bind[160];
+	char req[200];
 	int fd = -1, rc;
 
 	rc = xtc_net_dial_deadline(XTC_NET_INET, "127.0.0.1", f->port, NULL,
@@ -429,13 +496,22 @@ client(struct front *f, const char *host, int id)
 	if (rc != XTC_OK)
 		goto refused;
 	(void)xtc_tls_get_peer_common_name(tls, cn, sizeof cn);
+	alpn_of(tls, proto, sizeof proto);
+	if (id == ID_OPERATOR) {
+		if ((rc = binding_of(tls, bind, sizeof bind)) != XTC_OK)
+			goto refused;
+		(void)snprintf(req, sizeof req, "BIND %s\n", bind);
+		if ((rc = tls_write_all(tls, fd, req)) != XTC_OK)
+			goto refused;
+	}
 	/* TLS 1.3 sends the client's certificate after the client's side of
 	 * the handshake is done, so a server that refuses it says so on the
 	 * first read: the request fails, not the handshake. */
 	if ((rc = tls_write_all(tls, fd, "GET /\n")) != XTC_OK ||
 	    (rc = tls_read_line(tls, fd, line, sizeof line)) != XTC_OK)
 		goto refused;
-	printf("client %s: certificate CN=%s, reply %s", host, cn, line);
+	printf("client %s: certificate CN=%s, %s, reply %s", host, cn, proto,
+	    line);
 	check(strcmp(cn, host) == 0, "certificate names the host asked for");
 	goto out;
 refused:
@@ -472,6 +548,7 @@ driver_proc(void *arg)
 	check(f->tenants[0].conns == 1 && f->tenants[1].conns == 1,
 	    "each tenant served its own handshake");
 	check(client(f, "front.test", ID_NONE) == XTC_OK, "default handshake");
+	check(client(f, "beta.test", ID_ECHO) == XTC_OK, "echo/1 by ALPN");
 	check(f->dflt_conns == 1, "a name no tenant serves keeps the default");
 	check(client(f, "admin.test", ID_OPERATOR) == XTC_OK,
 	    "operator on admin");
@@ -480,6 +557,7 @@ driver_proc(void *arg)
 	check(client(f, "admin.test", ID_INTRUDER) != XTC_OK,
 	    "intruder refused");
 	check(f->tenants[T_ADMIN].conns == 2, "admin served two handshakes");
+	check(f->tenants[1].conns == 2, "beta served line/1 and echo/1");
 	(void)xtc_proc_wake(r->listener);
 }
 
@@ -496,6 +574,7 @@ server_ctx(const char *cn, int mtls, xtc_tls_ctx_t **out)
 	o.cert_file = path(cert, cn, ".pem");
 	o.key_file = path(key, cn, ".key");
 	o.min_version = XTC_TLS_VER_12;
+	o.alpn_protos = ALPN_PROTOS;
 	if (mtls) {
 		o.ca_file = path(ca, "ca", ".pem");
 		o.verify_peer_mode = XTC_TLS_VERIFY_REQUEST;
@@ -503,16 +582,17 @@ server_ctx(const char *cn, int mtls, xtc_tls_ctx_t **out)
 	return xtc_tls_ctx_create(XTC_TLS_SERVER, &o, out);
 }
 
-/* A client context trusting the test CA, presenting `stem`'s
- * certificate when stem is not NULL. */
+/* A client context trusting the test CA, offering the ALPN list `alpn`,
+ * presenting `stem`'s certificate when stem is not NULL. */
 static int
-client_ctx(const char *stem, xtc_tls_ctx_t **out)
+client_ctx(const char *stem, const char *alpn, xtc_tls_ctx_t **out)
 {
 	xtc_tls_opts_t o = XTC_TLS_OPTS_INIT;
 	char cert[PATH_CAP], key[PATH_CAP], ca[PATH_CAP];
 
 	o.ca_file = path(ca, "ca", ".pem");
 	o.min_version = XTC_TLS_VER_12;
+	o.alpn_protos = alpn;
 	if (stem != NULL) {
 		o.cert_file = path(cert, stem, ".pem");
 		o.key_file = path(key, stem, ".key");
@@ -540,10 +620,12 @@ front_open(struct front *f)
 			return rc;
 	if ((rc = xtc_tls_ctx_set_sni_cb(f->dflt, pick_tenant, f)) != XTC_OK)
 		return rc;
-	if ((rc = client_ctx(NULL, &cli_ctx[ID_NONE])) != XTC_OK ||
-	    (rc = client_ctx(cert_cn[CERT_OPERATOR], &cli_ctx[ID_OPERATOR])) !=
-		XTC_OK ||
-	    (rc = client_ctx("intruder.ops", &cli_ctx[ID_INTRUDER])) != XTC_OK)
+	if ((rc = client_ctx(NULL, ALPN_PROTOS, &cli_ctx[ID_NONE])) != XTC_OK ||
+	    (rc = client_ctx(cert_cn[CERT_OPERATOR], ALPN_PROTOS,
+		 &cli_ctx[ID_OPERATOR])) != XTC_OK ||
+	    (rc = client_ctx("intruder.ops", ALPN_PROTOS,
+		 &cli_ctx[ID_INTRUDER])) != XTC_OK ||
+	    (rc = client_ctx(NULL, "\x06" "echo/1", &cli_ctx[ID_ECHO])) != XTC_OK)
 		return rc;
 	if ((rc = xtc_net_listen_backlog(XTC_NET_INET, "127.0.0.1", 0, NULL,
 		 16, &f->listen_fd)) != XTC_OK)
