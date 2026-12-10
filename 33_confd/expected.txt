@@ -1,0 +1,9 @@
+6 settings registered
+loaded the file: 6 lines applied, 2 skipped
+SHOW max_connections: 200
+SHOW work_mem: 8388608
+SHOW random_page_cost: 1.1
+SHOW log_min_messages: warning
+SHOW application_name: 'confd demo'
+SHOW fsync: on
+SHOW shared_buffers: unrecognized setting
