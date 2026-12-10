@@ -160,7 +160,8 @@ Before it reads its file the server:
   than a fixed number.  Where the platform cannot say, `xtc_mem_avail`
   returns `XTC_E_NOSYS`, never a guess, and the default stays 4 MiB.
 
-With `-v` it also prints the host (`xtc_numa_current_node` among it)
+With `-v` it also prints the host (`xtc_runtime_info` for the CPU counts,
+`xtc_numa_current_node` for where the main thread runs)
 and runs the tuning advisor, `xtc_runtime_tuning_check_ex`, which hands
 each finding to a callback instead of a global logger.  Both depend on
 the host, so the checked output leaves them out.

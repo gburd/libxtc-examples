@@ -247,6 +247,7 @@ work_mem_default(void)
 static int
 startup_checks(int verbose)
 {
+	xtc_runtime_info_t info = XTC_RUNTIME_INFO_INIT;
 	int major, minor, patch, n;
 	int64_t avail;
 
@@ -262,6 +263,9 @@ startup_checks(int verbose)
 		return 0;
 	printf("libxtc %s (ABI %d.%d.%d)\n", xtc_version_string(), major,
 	    minor, patch);
+	if (xtc_runtime_info(&info) == XTC_OK)
+		printf("host: %d CPUs online (%d performance, %d efficiency)\n",
+		    info.n_cpus_online, info.n_cpus_perf, info.n_cpus_effic);
 	if (xtc_mem_avail(&avail) == XTC_OK)
 		printf("host: %lld MiB free, %d NUMA node(s), this thread on "
 		       "node %d\n",
