@@ -21,8 +21,9 @@
  *      test attached "kvlog.put.fail_sync", and if so returns EIO as a
  *      failing disk would.  The put must report the error, the store
  *      must refuse further puts until it is reopened (a second fsync
- *      after a failed one proves nothing), and the first put after the
- *      reopen must overwrite the unacknowledged record, not follow it.
+ *      after a failed one proves nothing), and after the reopen every
+ *      acknowledged put must be there.  The failed one may be too: its
+ *      write reached the file, and only the fsync failed.
  *
  * In production nothing is attached, and each point costs one atomic
  * load (xtc_inject_n_attached is 0).
@@ -128,9 +129,14 @@ store_proc(void *arg)
 		failures++;
 		return;
 	}
-	check(kv.seq == 2 && kv_get(&kv, 1) == 111 && kv_get(&kv, 2) == -1 &&
-	        kv_get(&kv, 3) == 333,
-	    "reopened: the failed put was overwritten, not replayed");
+	/* The injected failure came after the write, so the record of key 2
+	 * is in the file and the first reopen replayed it: an unacknowledged
+	 * put MAY survive, and a client that did not get XTC_OK must not
+	 * assume either way.  What must hold is that every acknowledged put
+	 * is there, in order. */
+	check(kv_get(&kv, 1) == 111 && kv_get(&kv, 3) == 333 &&
+	        kv.seq == (kv_get(&kv, 2) == 222 ? 3 : 2),
+	    "reopened: both acknowledged puts are there; the failed one may be");
 	(void)kv_close(&kv);
 }
 

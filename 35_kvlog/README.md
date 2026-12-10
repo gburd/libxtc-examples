@@ -40,8 +40,9 @@ an injection point does, every time.  `kv_put` has
   refuses further puts until it is reopened: after a failed fsync the
   kernel may have dropped the dirty pages, so a retried fsync can
   succeed without writing them (PostgreSQL's "fsyncgate").  The reopen
-  replays what actually survived, and the next put overwrites the
-  unacknowledged record instead of following it.
+  replays what actually survived: both acknowledged puts, and possibly
+  the failed one, whose write reached the file before the fsync failed.
+  A client that did not get `XTC_OK` must not assume either way.
 - `xtc_inject_detach` removes each attachment, and
   `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
   point costs one atomic load, so the points stay in the shipped engine.

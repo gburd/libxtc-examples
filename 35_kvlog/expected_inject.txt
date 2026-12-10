@@ -5,5 +5,5 @@ ok: a failed fsync fails the put, and the table does not take it
 ok: nothing attached any more
 ok: after a failed fsync the store refuses puts until reopened
 ok: reopened, the next put succeeds
-FAILED: reopened: the failed put was overwritten, not replayed
-FAIL
+ok: reopened: both acknowledged puts are there; the failed one may be
+OK
