@@ -13,4 +13,8 @@ client beta.test via front B: resumed, reply 200 beta.test caller=-
 client beta.test via front A: resumed, reply 200 beta.test caller=-
 client beta.test via front B: resumed, reply 200 beta.test caller=-
 client beta.test via front B: full handshake, reply 200 beta.test caller=-
+server: mixed port served plaintext
+client plaintext on the mixed port: reply 200 plaintext
+server: mixed port served TLS
+client TLS on the mixed port: reply 200 tls
 OK

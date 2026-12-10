@@ -36,7 +36,15 @@
  * with one resumes its session on the other (an abbreviated handshake,
  * no certificate exchange).  Then the keys rotate: the outgoing key
  * still decrypts tickets issued under it, until the next rotation drops
- * it and those clients fall back to a full handshake.  Each connection is an xtc_proc; every TLS wait parks
+ * it and those clients fall back to a full handshake.
+ *
+ * Instance A also has a second port that speaks plaintext OR TLS, the
+ * way a database or mail server's single port does (STARTTLS-style
+ * negotiation without a negotiation round trip).  The server reads the
+ * first bytes itself and, when they are a TLS handshake record, hands
+ * them to the TLS layer through a custom transport
+ * (xtc_tls_create_transport) that replays them before reading the
+ * socket; anything else is served as plaintext.  Each connection is an xtc_proc; every TLS wait parks
  * that proc's fiber, so the loop keeps serving the other connections.
  *
  * Certificates: never commit one, not even a test key.  The program makes
@@ -57,6 +65,7 @@
 #define _POSIX_C_SOURCE 200809L /* mkdtemp */
 #endif
 
+#include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -103,6 +112,8 @@ struct front {
 	xtc_loop_t *loop; /* the conn procs run here */
 	int listen_fd;
 	int port;
+	int mixed_fd;   /* plaintext-or-TLS port, or -1 */
+	int mixed_port;
 	int dflt_conns; /* handshakes that kept the default */
 	int dropped;    /* handshakes past their deadline */
 };
@@ -463,20 +474,154 @@ out:
 	xtc_free(c);
 }
 
+/*
+ * The custom transport of the mixed port: bytes the server read before
+ * it knew the connection was TLS, replayed first, then the socket.
+ * Waiting is the TLS layer's caller's business, so a socket that would
+ * block returns XTC_E_AGAIN and the conn proc parks on the fd.
+ */
+struct pushback {
+	int fd;
+	unsigned char head[16]; /* bytes read off the socket already */
+	size_t len, off;
+};
+
+static int
+pb_read(void *ud, void *buf, size_t len)
+{
+	struct pushback *pb = ud;
+	ssize_t n;
+
+	if (pb->off < pb->len) {
+		if (len > pb->len - pb->off)
+			len = pb->len - pb->off;
+		memcpy(buf, pb->head + pb->off, len);
+		pb->off += len;
+		return (int)len;
+	}
+	n = recv(pb->fd, buf, len > INT32_MAX ? INT32_MAX : len, 0);
+	if (n >= 0)
+		return (int)n;
+	return errno == EAGAIN || errno == EWOULDBLOCK ? XTC_E_AGAIN : XTC_E_IO;
+}
+
+static int
+pb_write(void *ud, const void *buf, size_t len)
+{
+	struct pushback *pb = ud;
+	ssize_t n;
+
+	n = send(pb->fd, buf, len > INT32_MAX ? INT32_MAX : len, MSG_NOSIGNAL);
+	if (n >= 0)
+		return (int)n;
+	return errno == EAGAIN || errno == EWOULDBLOCK ? XTC_E_AGAIN : XTC_E_IO;
+}
+
+/* Drive the handshake of a transport session: no fd of its own, so
+ * xtc_tls_handshake_deadline cannot wait; the proc parks on the socket. */
+static int
+pb_handshake(xtc_tls_t *tls, int fd)
+{
+	uint32_t rev;
+	int rc;
+
+	while ((rc = xtc_tls_handshake(tls)) == XTC_E_AGAIN) {
+		rc = xtc_proc_wait_fd(fd,
+		    xtc_tls_wants_read(tls) ? XTC_IO_READABLE :
+					      XTC_IO_WRITABLE,
+		    HANDSHAKE_NS, &rev);
+		if (rc != XTC_OK)
+			return rc;
+	}
+	return rc;
+}
+
+/* One connection on the mixed port: peek at the first byte, then serve
+ * one line as plaintext or over TLS. */
+static void
+mixed_proc(void *arg)
+{
+	struct conn *c = arg;
+	xtc_tls_transport_t tp = XTC_TLS_TRANSPORT_INIT;
+	struct pushback pb;
+	xtc_tls_t *tls = NULL;
+	char line[256];
+	uint32_t rev;
+	ssize_t n;
+	size_t got;
+	int rc;
+
+	memset(&pb, 0, sizeof pb);
+	pb.fd = c->fd;
+	while ((n = recv(c->fd, pb.head, 1, 0)) < 0 &&
+	    (errno == EAGAIN || errno == EWOULDBLOCK))
+		if (xtc_proc_wait_fd(c->fd, XTC_IO_READABLE, IO_NS, &rev) !=
+		    XTC_OK)
+			goto out;
+	if (n != 1)
+		goto out;
+	pb.len = 1;
+	if (pb.head[0] != 0x16) {
+		/* Plaintext: the rest of the line, then the answer. */
+		line[0] = (char)pb.head[0];
+		got = 1;
+		while (got < sizeof line - 1 && line[got - 1] != '\n') {
+			n = recv(c->fd, line + got, sizeof line - 1 - got, 0);
+			if (n > 0)
+				got += (size_t)n;
+			else if (n == 0 ||
+			    (errno != EAGAIN && errno != EWOULDBLOCK) ||
+			    xtc_proc_wait_fd(c->fd, XTC_IO_READABLE, IO_NS,
+				&rev) != XTC_OK)
+				goto out;
+		}
+		(void)pb_write(&pb, "200 plaintext\n", 14);
+		printf("server: mixed port served plaintext\n");
+		goto out;
+	}
+	/* 0x16 is a TLS handshake record: TLS takes it from here. */
+	tp.read_cb = pb_read;
+	tp.write_cb = pb_write;
+	tp.userdata = &pb;
+	if ((rc = xtc_tls_create_transport(c->f->dflt, &tp, &tls)) != XTC_OK ||
+	    (rc = pb_handshake(tls, c->fd)) != XTC_OK ||
+	    (rc = tls_read_line(tls, c->fd, line, sizeof line)) != XTC_OK) {
+		fprintf(stderr, "tlsfront: mixed TLS: %s\n", xtc_strerror(rc));
+		goto out;
+	}
+	check(xtc_tls_by_fd(c->fd) == NULL, "a transport session has no fd");
+	(void)tls_write_all(tls, c->fd, "200 tls\n");
+	printf("server: mixed port served TLS\n");
+out:
+	if (tls != NULL) {
+		(void)xtc_tls_shutdown(tls);
+		xtc_tls_destroy(tls);
+	}
+	xtc_net_close(c->fd);
+	xtc_free(c);
+}
+
 /* The listener: accept until the driver closes the listening socket,
  * one conn proc per connection. */
+struct listener {
+	struct front *f;
+	int fd;
+	xtc_proc_fn serve; /* conn_proc or mixed_proc */
+};
+
 static void
 listen_proc(void *arg)
 {
-	struct front *f = arg;
+	struct listener *l = arg;
+	struct front *f = l->f;
 	struct conn *c;
 	uint32_t rev;
 	int fd, rc;
 
 	for (;;) {
-		rc = xtc_net_accept(f->listen_fd, &fd);
+		rc = xtc_net_accept(l->fd, &fd);
 		if (rc == XTC_E_AGAIN) {
-			if (xtc_proc_wait_fd(f->listen_fd, XTC_IO_READABLE, -1,
+			if (xtc_proc_wait_fd(l->fd, XTC_IO_READABLE, -1,
 				&rev) != XTC_OK)
 				return;
 			if (rev & XTC_WAIT_WAKE)
@@ -491,8 +636,7 @@ listen_proc(void *arg)
 		}
 		c->f = f;
 		c->fd = fd;
-		if (xtc_proc_spawn(f->loop, conn_proc, c, NULL,
-			NULL) != XTC_OK) {
+		if (xtc_proc_spawn(f->loop, l->serve, c, NULL, NULL) != XTC_OK) {
 			xtc_net_close(fd);
 			xtc_free(c);
 		}
@@ -597,11 +741,41 @@ client(struct front *f, const char *host, int id)
 	return client_s(f, host, id, NULL);
 }
 
+/* A TLS client that sends one line and expects `want` back. */
+static int
+client_tls_line(struct front *f, const char *host, const char *want)
+{
+	xtc_tls_t *tls = NULL;
+	char line[64] = "";
+	int fd = -1, rc;
+
+	if ((rc = xtc_net_dial_deadline(XTC_NET_INET, "127.0.0.1", f->port,
+		 NULL, xtc_clock_mono() + IO_NS, &fd)) != XTC_OK ||
+	    (rc = xtc_tls_create(cli_ctx[ID_NONE], fd, &tls)) != XTC_OK ||
+	    (rc = xtc_tls_set_hostname(tls, host)) != XTC_OK ||
+	    (rc = xtc_tls_handshake_deadline(tls,
+		 xtc_clock_mono() + HANDSHAKE_NS)) != XTC_OK ||
+	    (rc = tls_write_all(tls, fd, "HELLO\n")) != XTC_OK ||
+	    (rc = tls_read_line(tls, fd, line, sizeof line)) != XTC_OK)
+		fprintf(stderr, "tlsfront: TLS line client: %s\n",
+		    xtc_strerror(rc));
+	printf("client TLS on the mixed port: reply %s", line);
+	if (rc == XTC_OK && strcmp(line, want) != 0)
+		rc = XTC_E_INVAL;
+	if (tls != NULL) {
+		(void)xtc_tls_shutdown(tls);
+		xtc_tls_destroy(tls);
+	}
+	if (fd >= 0)
+		xtc_net_close(fd);
+	return rc;
+}
+
 /* ---- the driver --------------------------------------------------- */
 
 struct run {
 	struct front *f, *g; /* the two front-end instances */
-	xtc_pid_t listener[2];
+	xtc_pid_t listener[3]; /* A, B, A's mixed port */
 	unsigned char keys[3][XTC_TLS_TICKET_KEY_LEN]; /* generations */
 };
 
@@ -696,6 +870,44 @@ resumption(struct run *r)
 		!ss.reused, "a ticket under a dropped key falls back to full");
 }
 
+/* A plaintext client, then a TLS client, on the mixed port. */
+static void
+mixed(struct front *f)
+{
+	struct front m = *f;
+	char line[64];
+	uint32_t rev;
+	ssize_t n;
+	size_t got = 0;
+	int fd = -1;
+
+	if (xtc_net_dial_deadline(XTC_NET_INET, "127.0.0.1", f->mixed_port,
+		NULL, xtc_clock_mono() + IO_NS, &fd) == XTC_OK &&
+	    send(fd, "HELLO\n", 6, MSG_NOSIGNAL) == 6) {
+		while (got < sizeof line - 1) {
+			n = recv(fd, line + got, sizeof line - 1 - got, 0);
+			if (n > 0)
+				got += (size_t)n;
+			else if (n == 0 ||
+			    xtc_proc_wait_fd(fd, XTC_IO_READABLE, IO_NS,
+				&rev) != XTC_OK)
+				break;
+			if (got > 0 && line[got - 1] == '\n')
+				break;
+		}
+	}
+	line[got] = '\0';
+	printf("client plaintext on the mixed port: reply %s", line);
+	check(strcmp(line, "200 plaintext\n") == 0, "plaintext on mixed");
+	if (fd >= 0)
+		xtc_net_close(fd);
+
+	/* The TLS client is the ordinary one, dialing the other port. */
+	m.port = f->mixed_port;
+	check(client_tls_line(&m, "front.test", "200 tls\n") == XTC_OK,
+	    "TLS on mixed");
+}
+
 /* Run the scenarios one at a time, then stop the listeners. */
 static void
 driver_proc(void *arg)
@@ -721,8 +933,10 @@ driver_proc(void *arg)
 	stalled_client(f);
 	check(f->dropped == 1, "the stalled handshake was dropped");
 	resumption(r);
+	mixed(f);
 	(void)xtc_proc_wake(r->listener[0]);
 	(void)xtc_proc_wake(r->listener[1]);
+	(void)xtc_proc_wake(r->listener[2]);
 }
 
 /* ---- set-up ------------------------------------------------------- */
@@ -765,15 +979,30 @@ client_ctx(const char *stem, const char *alpn, xtc_tls_ctx_t **out)
 	return xtc_tls_ctx_create(XTC_TLS_CLIENT, &o, out);
 }
 
-/* Build every context and the listener (port 0: the kernel picks). */
+/* A loopback listener on a kernel-picked port; its port in *port. */
 static int
-front_open(struct front *f)
+listen_any(int *fd, int *port)
 {
 	struct sockaddr_in sa;
 	socklen_t len = sizeof sa;
+	int rc;
+
+	if ((rc = xtc_net_listen_backlog(XTC_NET_INET, "127.0.0.1", 0, NULL,
+		 16, fd)) != XTC_OK)
+		return rc;
+	if (getsockname(*fd, (struct sockaddr *)&sa, &len) != 0)
+		return XTC_E_IO;
+	*port = ntohs(sa.sin_port);
+	return xtc_net_setnonblock(*fd);
+}
+
+/* Build every context and the listener, and with `mixed` the
+ * plaintext-or-TLS listener too. */
+static int
+front_open(struct front *f, int mixed)
+{
 	int rc, i;
 
-	f->listen_fd = -1;
 	f->tenants[0].host = cert_cn[CERT_ALPHA];
 	f->tenants[1].host = cert_cn[CERT_BETA];
 	f->tenants[T_ADMIN].host = cert_cn[CERT_ADMIN];
@@ -785,13 +1014,9 @@ front_open(struct front *f)
 			return rc;
 	if ((rc = xtc_tls_ctx_set_sni_cb(f->dflt, pick_tenant, f)) != XTC_OK)
 		return rc;
-	if ((rc = xtc_net_listen_backlog(XTC_NET_INET, "127.0.0.1", 0, NULL,
-		 16, &f->listen_fd)) != XTC_OK)
+	if ((rc = listen_any(&f->listen_fd, &f->port)) != XTC_OK)
 		return rc;
-	if (getsockname(f->listen_fd, (struct sockaddr *)&sa, &len) != 0)
-		return XTC_E_IO;
-	f->port = ntohs(sa.sin_port);
-	return xtc_net_setnonblock(f->listen_fd);
+	return mixed ? listen_any(&f->mixed_fd, &f->mixed_port) : XTC_OK;
 }
 
 /* The client contexts, shared by every client. */
@@ -835,6 +1060,8 @@ front_close(struct front *f)
 
 	if (f->listen_fd >= 0)
 		xtc_net_close(f->listen_fd);
+	if (f->mixed_fd >= 0)
+		xtc_net_close(f->mixed_fd);
 	for (i = 0; i < N_TENANT; i++)
 		xtc_tls_ctx_destroy(f->tenants[i].ctx);
 	xtc_tls_ctx_destroy(f->dflt);
@@ -844,6 +1071,7 @@ int
 main(int argc, char **argv)
 {
 	struct front f, g;
+	struct listener l[3];
 	struct run r;
 	xtc_loop_t *loop = NULL;
 	int rc, i, status = 1;
@@ -860,7 +1088,7 @@ main(int argc, char **argv)
 	memset(&f, 0, sizeof f);
 	memset(&g, 0, sizeof g);
 	memset(&r, 0, sizeof r);
-	f.listen_fd = g.listen_fd = -1;
+	f.listen_fd = g.listen_fd = f.mixed_fd = g.mixed_fd = -1;
 	f.name = "A";
 	g.name = "B";
 	(void)snprintf(dir, sizeof dir, "tlsfront.XXXXXX");
@@ -874,9 +1102,9 @@ main(int argc, char **argv)
 		status = 0;
 		goto out;
 	}
-	rc = front_open(&f);
+	rc = front_open(&f, 1);
 	if (rc == XTC_OK)
-		rc = front_open(&g);
+		rc = front_open(&g, 0);
 	if (rc == XTC_OK)
 		rc = clients_open();
 	if (rc == XTC_OK)
@@ -893,11 +1121,14 @@ main(int argc, char **argv)
 	f.loop = g.loop = loop;
 	r.f = &f;
 	r.g = &g;
-	if (xtc_proc_spawn(loop, listen_proc, &f, NULL, &r.listener[0]) !=
-		XTC_OK ||
-	    xtc_proc_spawn(loop, listen_proc, &g, NULL, &r.listener[1]) !=
-		XTC_OK ||
-	    xtc_proc_spawn(loop, driver_proc, &r, NULL, NULL) != XTC_OK)
+	l[0] = (struct listener){ &f, f.listen_fd, conn_proc };
+	l[1] = (struct listener){ &g, g.listen_fd, conn_proc };
+	l[2] = (struct listener){ &f, f.mixed_fd, mixed_proc };
+	for (i = 0; i < 3; i++)
+		if (xtc_proc_spawn(loop, listen_proc, &l[i], NULL,
+			&r.listener[i]) != XTC_OK)
+			goto out;
+	if (xtc_proc_spawn(loop, driver_proc, &r, NULL, NULL) != XTC_OK)
 		goto out;
 	if ((rc = xtc_loop_run(loop)) != XTC_OK)
 		fprintf(stderr, "tlsfront: loop: %s\n", xtc_strerror(rc));
