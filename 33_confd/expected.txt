@@ -1,6 +1,6 @@
-6 settings registered
+13 settings registered
 starting, application_name ''
-loaded the file: 6 lines applied, 2 skipped
+loaded the file: 12 lines applied, 2 skipped
 SHOW max_connections: 200
 SHOW work_mem: 8388608
 SHOW random_page_cost: 1.1
@@ -8,6 +8,7 @@ SHOW log_min_messages: warning
 SHOW application_name: 'confd demo'
 SHOW fsync: on
 SHOW shared_buffers: unrecognized setting
+restart settings in force: fiber_stack_kb=128 fiber_stack_reclaim_kb=16 blocking_threads=4 io_workers_bound=8 io_workers_unbound=0 preempt_involuntary=0 debug_alloc_audit=1
 client psql:
   psql> SET work_mem = 67108864
   psql> SHOW work_mem
@@ -23,6 +24,7 @@ client psql:
   psql> RESET work_mem
   psql> SHOW work_mem
   8388608 (source default)
+  psql: 0 allocations left, 0 bytes
 client reporter:
   reporter> SHOW work_mem
   8388608 (source default)
@@ -39,6 +41,7 @@ client reporter:
   'nightly report' (source session)
   reporter> SELECT
   SELECT [nightly report]: sort of 32 MiB on disk, index scan, fsync on, 50 connections allowed
+  reporter: 0 allocations left, 0 bytes
 after the sessions, globally:
 SHOW work_mem: 8388608
 SHOW application_name: 'confd demo'
@@ -47,7 +50,8 @@ admin: SET GLOBAL
   5 values applied
 SHOW work_mem: 33554432
 SIGHUP: reloading the file
-  6 lines applied, 6 values applied
+  12 lines applied, 12 values applied
+  parameter "fiber_stack_kb" cannot be changed without restarting the server
   parameter "max_connections" changed to 200
   parameter "work_mem" changed to 16777216
   parameter "random_page_cost" changed to 4

@@ -93,3 +93,29 @@ changed or not, and a string's callback gets no old value, so the
 program uses it only to count.  To say which parameters changed, as
 PostgreSQL logs on SIGHUP, it compares each setting's text before and
 after the reload.
+
+## Restart settings: the runtime knobs
+
+Some settings size things the runtime creates once: the fiber stack,
+the blocking pool, the io_uring worker caps.  Like PostgreSQL's
+postmaster-context parameters, they live in the same file and the same
+registry, but take effect only at startup: `confd` hands them to
+`xtc_runtime_set_stack_size`, `_stack_reclaim`, `_blocking_threads`,
+`_iowq_workers`, `_preempt_involuntary`, and `_alloc_audit` before it
+creates its loop, and prints what is in force with the matching
+`xtc_runtime_get_*`.  Reading back is the point: the runtime rounds a
+stack size up to a page, ignores io_uring caps on another backend, and
+can refuse involuntary preemption on a platform without it.
+
+The edited file asks for a bigger fiber stack.  The reload applies it to
+the registry like any other line, then the server compares each restart
+setting with what the runtime has in force, refuses the change with
+PostgreSQL's message ("cannot be changed without restarting the
+server"), and sets the registry back, so `SHOW` reports the value that
+is actually in force.
+
+`debug_alloc_audit = 1` turns on the allocation auditor before any
+client connects.  After the clients leave, `xtc_alloc_audit_proc_leaks`
+reports what each connection's process still has allocated: a SHOW that
+forgot to free its `xtc_cfg_get_string_copy` would show up here as one
+allocation left, and the program would exit 1.

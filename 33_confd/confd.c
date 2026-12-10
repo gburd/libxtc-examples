@@ -47,6 +47,17 @@
  * counts; the server says which parameters changed, as PostgreSQL's log
  * does on SIGHUP, by comparing each setting's text before and after.
  *
+ * RESTART SETTINGS.  Some settings size things the runtime creates once:
+ * the fiber stack, the blocking pool, io_uring's worker caps.  Like
+ * PostgreSQL's postmaster-context parameters they come from the same
+ * file but take effect only at startup: the server hands them to the
+ * xtc_runtime_set_* knobs before it creates its loop and reads back what
+ * is in force with xtc_runtime_get_*.  A reload that names a different
+ * value is refused with PostgreSQL's message, and the setting is put
+ * back to the value in force so that SHOW does not lie.  With
+ * debug_alloc_audit on, the server checks at the end that each client
+ * connection freed everything it allocated (xtc_alloc_audit).
+ *
  * The query path does not look settings up by name: it reads them
  * through xtc_cfg_ref handles resolved once at startup, which still
  * resolve through the bound session.
@@ -74,9 +85,37 @@ static const char *const setting_names[N_SETTINGS] = { "max_connections",
 	"work_mem", "random_page_cost", "log_min_messages", "application_name",
 	"fsync" };
 
+/* The restart settings: name, minimum, maximum, default. */
+struct restart_setting {
+	const char *name;
+	const char *desc;
+	int min, max, dflt;
+};
+#define N_RESTART 7
+static const struct restart_setting restart[N_RESTART] = {
+	{ "fiber_stack_kb", "fiber stack, in KiB", 16, 8192, 64 },
+	{ "fiber_stack_reclaim_kb", "stack kept when a fiber parks; 0 off", 0,
+	    1024, 0 },
+	{ "blocking_threads", "blocking-pool threads; 0 sizes itself", 0, 64,
+	    0 },
+	{ "io_workers_bound", "io_uring bounded workers per ring", 0, 1024, 4 },
+	{ "io_workers_unbound", "io_uring unbounded workers per ring", 0, 1024,
+	    0 },
+	{ "preempt_involuntary", "signal-context preemption (0 or 1)", 0, 1,
+	    0 },
+	{ "debug_alloc_audit", "track allocations per process (0 or 1)", 0, 1,
+	    0 },
+};
+
 /* The file the server starts with.  Two lines are wrong on purpose. */
 static const char conf_text[] =
     "# confd.conf\n"
+    "fiber_stack_kb = 128\n"
+    "fiber_stack_reclaim_kb = 16\n"
+    "blocking_threads = 4\n"
+    "io_workers_bound = 8\n"
+    "preempt_involuntary = 0\n"
+    "debug_alloc_audit = 1\n"
     "max_connections = 200\n"
     "work_mem = 8388608            # 8 MiB, in bytes\n"
     "random_page_cost = 1.1\n"
@@ -130,6 +169,18 @@ settings_register(void)
 	for (i = 0; i < 6; i++) {
 		s[i].on_change = on_change;
 		if (xtc_cfg_register(&s[i]) != XTC_OK)
+			return -1;
+	}
+	for (i = 0; i < N_RESTART; i++) {
+		xtc_cfg_spec_t r = XTC_CFG_SPEC_INIT;
+		r.name = restart[i].name;
+		r.short_desc = restart[i].desc;
+		r.kind = XTC_CFG_INT;
+		r.dflt.d_int = restart[i].dflt;
+		r.min_int = restart[i].min;
+		r.max_int = restart[i].max;
+		r.on_change = on_change;
+		if (xtc_cfg_register(&r) != XTC_OK)
 			return -1;
 	}
 	return 0;
@@ -202,6 +253,7 @@ struct client {
 	const char *name;         /* the startup packet's application_name */
 	const char *const *script;
 	xtc_cfg_session_t *cfg;
+	xtc_pid_t pid;
 	char out[OUT_CAP];
 	size_t len;
 };
@@ -364,6 +416,23 @@ client_proc(void *arg)
 	(void)xtc_cfg_session_bind(NULL);
 }
 
+/* debug_alloc_audit: every allocation a client connection made (its
+ * session's string values, SHOW's copies) must be freed by now. */
+static void
+leak_check(void)
+{
+	size_t n, bytes;
+	int i;
+
+	for (i = 0; i < N_CLIENTS; i++) {
+		xtc_alloc_audit_proc_leaks(clients[i].pid, &n, &bytes);
+		say(&clients[i], "  %s: %zu allocations left, %zu bytes\n",
+		    clients[i].name, n, bytes);
+		if (n != 0)
+			failures++;
+	}
+}
+
 /* Connect both clients and run them on one loop.  Returns 0, or -1. */
 static int
 sessions_run(void)
@@ -380,7 +449,7 @@ sessions_run(void)
 		if (xtc_cfg_session_create(&c->cfg) != XTC_OK ||
 		    xtc_cfg_session_set_string(c->cfg, "application_name",
 		        c->name, XTC_CFG_SRC_CLIENT) != XTC_OK ||
-		    xtc_proc_spawn(loop, client_proc, c, NULL, NULL) != XTC_OK)
+		    xtc_proc_spawn(loop, client_proc, c, NULL, &c->pid) != XTC_OK)
 			rc = -1;
 	}
 	if (rc == 0 && xtc_loop_run(loop) != XTC_OK)
@@ -388,7 +457,78 @@ sessions_run(void)
 	xtc_loop_destroy(loop);
 	for (i = 0; i < N_CLIENTS; i++)
 		xtc_cfg_session_destroy(clients[i].cfg);
+	if (xtc_runtime_get_alloc_audit())
+		leak_check();
 	return rc;
+}
+
+/* ---- restart settings: the runtime knobs ------------------------- */
+
+/* The value of restart setting i that the runtime has in force, in the
+ * setting's own unit. */
+static int
+in_force(int i)
+{
+	unsigned bound, unbound;
+
+	xtc_runtime_get_iowq_workers(&bound, &unbound);
+	switch (i) {
+	case 0:
+		return (int)(xtc_runtime_get_stack_size() / 1024);
+	case 1:
+		return (int)(xtc_runtime_get_stack_reclaim() / 1024);
+	case 2:
+		return xtc_runtime_get_blocking_threads();
+	case 3:
+		return (int)bound;
+	case 4:
+		return (int)unbound;
+	case 5:
+		return xtc_runtime_get_preempt_involuntary();
+	default:
+		return xtc_runtime_get_alloc_audit();
+	}
+}
+
+/* Hand the restart settings to the runtime, before the loop exists.
+ * Returns 0, or -1 if the runtime refused one. */
+static int
+runtime_apply(void)
+{
+	int v[N_RESTART], i, rc = XTC_OK;
+
+	for (i = 0; i < N_RESTART; i++)
+		(void)xtc_cfg_get_int(restart[i].name, &v[i]);
+	if (xtc_runtime_set_stack_size((size_t)v[0] * 1024) != XTC_OK ||
+	    xtc_runtime_set_stack_reclaim((size_t)v[1] * 1024) != XTC_OK ||
+	    (v[2] > 0 && xtc_runtime_set_blocking_threads(v[2]) != XTC_OK) ||
+	    xtc_runtime_set_preempt_involuntary(v[5]) != XTC_OK ||
+	    xtc_runtime_set_alloc_audit(v[6]) != XTC_OK)
+		rc = XTC_E_INVAL;
+	xtc_runtime_set_iowq_workers((unsigned)v[3], (unsigned)v[4]);
+	printf("restart settings in force:");
+	for (i = 0; i < N_RESTART; i++)
+		printf(" %s=%d", restart[i].name, in_force(i));
+	printf("\n");
+	return rc == XTC_OK ? 0 : -1;
+}
+
+/* After a reload: refuse a restart setting the file changed, and put it
+ * back to the value in force. */
+static void
+runtime_recheck(void)
+{
+	int i, v;
+
+	for (i = 0; i < N_RESTART; i++) {
+		(void)xtc_cfg_get_int(restart[i].name, &v);
+		if (v == in_force(i))
+			continue;
+		printf("  parameter \"%s\" cannot be changed without restarting "
+		       "the server\n",
+		    restart[i].name);
+		(void)xtc_cfg_set_int(restart[i].name, in_force(i));
+	}
 }
 
 /* ---- set global and reload --------------------------------------- */
@@ -397,6 +537,12 @@ sessions_run(void)
  * back to its default cost, fsync off for a bulk load. */
 static const char conf_edited[] =
     "# confd.conf, edited\n"
+    "fiber_stack_kb = 256         # needs a restart\n"
+    "fiber_stack_reclaim_kb = 16\n"
+    "blocking_threads = 4\n"
+    "io_workers_bound = 8\n"
+    "preempt_involuntary = 0\n"
+    "debug_alloc_audit = 1\n"
     "max_connections = 200\n"
     "work_mem = 16777216\n"
     "random_page_cost = 4.0\n"
@@ -470,6 +616,7 @@ edit_and_reload(const char *path)
 	changes = 0;
 	rc = xtc_cfg_reload();
 	printf("  %d lines applied, %d values applied\n", rc, changes);
+	runtime_recheck();
 	for (i = 0; i < N_SETTINGS; i++) {
 		(void)value_text(setting_names[i], after, sizeof after);
 		if (strcmp(before[i], after) != 0)
@@ -477,6 +624,19 @@ edit_and_reload(const char *path)
 			    setting_names[i], after);
 	}
 	return rc;
+}
+
+/* The number of `name = value` lines in a conf file's text. */
+static int
+conf_lines(const char *text)
+{
+	int n = 0;
+
+	for (; *text != '\0'; text = strchr(text, '\n') + 1)
+		if (*text != '#' && strchr(text, '=') != NULL &&
+		    strchr(text, '=') < strchr(text, '\n'))
+			n++;
+	return n;
 }
 
 /* Write conf_text to a new file in the temporary directory; path gets
@@ -525,10 +685,14 @@ main(int argc, char **argv)
 	printf("starting, application_name '%s'\n", banner);
 	applied = xtc_cfg_load_file(path);
 	printf("loaded the file: %d lines applied, %d skipped\n", applied,
-	    8 - applied);
+	    conf_lines(conf_text) - applied);
 	for (i = 0; i < N_SETTINGS; i++)
 		show(setting_names[i]);
 	show("shared_buffers");
+	if (runtime_apply() != 0) {
+		fprintf(stderr, "confd: the runtime refused a restart setting\n");
+		return 1;
+	}
 	if (refs_resolve() != 0 || sessions_run() != 0) {
 		fprintf(stderr, "confd: the sessions failed\n");
 		return 1;
@@ -540,10 +704,10 @@ main(int argc, char **argv)
 	show("application_name");
 	set_global();
 	show("work_mem");
-	if (edit_and_reload(path) != N_SETTINGS) {
+	if (edit_and_reload(path) != N_SETTINGS + N_RESTART - 1) {
 		fprintf(stderr, "confd: the reload failed\n");
 		failures++;
 	}
 	(void)xtc_fs_unlink(path);
-	return applied == 6 && failures == 0 ? 0 : 1;
+	return applied == N_SETTINGS + N_RESTART - 1 && failures == 0 ? 0 : 1;
 }
