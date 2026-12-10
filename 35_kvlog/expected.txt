@@ -1,0 +1,3 @@
+wrote 40 puts over 16 keys, sequence 40
+reopened: sequence 40, key 3 = 1035, key 15 = 1031, 0 torn
+OK
