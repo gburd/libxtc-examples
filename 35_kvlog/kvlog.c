@@ -9,6 +9,7 @@
  */
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <xtc.h>
@@ -20,6 +21,9 @@
 /* A planted bug for dst.c's bug-detection check: put acknowledges
  * without the fsync.  Built in only with -DXTC_DST_INJECT_BUG=1. */
 #define KV_BUG_NOSYNC 1
+/* Planted bug 2: open creates the log without fsyncing its directory,
+ * so a crash can lose the file and every put in it. */
+#define KV_BUG_NODIRSYNC 2
 
 /* FNV-1a over the record's first 24 bytes. */
 static uint64_t
@@ -53,6 +57,28 @@ get64(const unsigned char *p)
 	return v;
 }
 
+/* Make the name of the file at path durable: fsync its directory.
+ * Until then a crash can undo the create, whatever the file holds. */
+static int
+sync_dir(const char *path)
+{
+	char dir[512];
+	const char *slash = strrchr(path, '/');
+	int fd, rc;
+
+	if (slash == NULL)
+		(void)xtc_strlcpy(dir, ".", sizeof dir);
+	else if ((size_t)(slash - path) >= sizeof dir)
+		return XTC_E_INVAL;
+	else
+		(void)snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
+	if ((fd = xtc_aio_open(dir, XTC_FS_READ)) < 0)
+		return fd;
+	rc = xtc_aio_fsync(fd);
+	(void)xtc_fs_close(fd);
+	return rc < 0 ? rc : XTC_OK;
+}
+
 int
 kv_open(struct kv *kv, const char *path)
 {
@@ -64,6 +90,10 @@ kv_open(struct kv *kv, const char *path)
 	if (rc < 0)
 		return rc;
 	kv->fd = rc;
+	if (!XTC_DST_BUG(KV_BUG_NODIRSYNC) && (rc = sync_dir(path)) != XTC_OK) {
+		(void)xtc_fs_close(kv->fd);
+		return rc;
+	}
 	/* Replay: each record in order, until the end or the first one
 	 * that does not check out (a write the crash cut short). */
 	for (;;) {
@@ -91,6 +121,8 @@ kv_put(struct kv *kv, int key, uint64_t val)
 	unsigned char r[KV_REC];
 	int rc;
 
+	if (kv->failed)
+		return XTC_E_STATE;
 	put64(r, (uint64_t)key);
 	put64(r + 8, val);
 	put64(r + 16, kv->seq + 1);
@@ -98,22 +130,35 @@ kv_put(struct kv *kv, int key, uint64_t val)
 	rc = xtc_aio_pwrite(kv->fd, r, KV_REC, kv->end);
 	if (rc >= 0 && rc != KV_REC)
 		rc = XTC_E_IO; /* a short write: the record is not whole */
-	if (rc < 0)
+	if (rc < 0) {
+		kv->failed = 1;
 		return rc;
+	}
 	/* The window between the write and the fsync: a test can stop a
 	 * put here (xtc_inject in main.c), and the simulator can make it
 	 * longer (a buggify point that sleeps). */
 	XTC_INJECTION_POINT("kvlog.put.before_sync");
 	if (XTC_SIM_BUGGIFY("kvlog.put.slow_sync"))
 		(void)xtc_proc_sleep(2 * 1000 * 1000);
+	/* Under the simulator, a fault point here sometimes yields inside
+	 * the window, so a crash can land between the write and the fsync. */
+	if (xtc_sim_fault_point("kvlog.put.window"))
+		xtc_yield();
 	/* A test can make the fsync fail (xtc_inject in inject.c), the
 	 * case a real disk reports with EIO. */
 	if (xtc_inject_check("kvlog.put.fail_sync")) {
 		xtc_inject_trigger("kvlog.put.fail_sync");
+		kv->failed = 1;
 		return XTC_E_SYS(EIO);
 	}
-	if (!XTC_DST_BUG(KV_BUG_NOSYNC) && (rc = xtc_aio_fdatasync(kv->fd)) < 0)
+	if (!XTC_DST_BUG(KV_BUG_NOSYNC) && (rc = xtc_aio_fdatasync(kv->fd)) < 0) {
+		/* After a failed fsync the kernel may have dropped the dirty
+		 * pages, and a second fsync can succeed without writing them
+		 * (PostgreSQL's "fsyncgate").  So do not retry: stop, and let
+		 * the owner reopen, which replays what actually survived. */
+		kv->failed = 1;
 		return rc;
+	}
 	kv->end += KV_REC;
 	kv->seq++;
 	kv->val[key] = val;

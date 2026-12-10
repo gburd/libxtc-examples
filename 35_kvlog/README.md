@@ -36,8 +36,12 @@ an injection point does, every time.  `kv_put` has
   test attached a callback there (`xtc_inject_attach`), triggers it
   (`xtc_inject_trigger`) and fails the put with `XTC_E_SYS(EIO)` as a
   failing disk would.  The test checks the put reports EIO
-  (`xtc_err_errno`), the table does not take the value, and the next put
-  overwrites the unacknowledged record instead of following it.
+  (`xtc_err_errno`), the table does not take the value, and the store
+  refuses further puts until it is reopened: after a failed fsync the
+  kernel may have dropped the dirty pages, so a retried fsync can
+  succeed without writing them (PostgreSQL's "fsyncgate").  The reopen
+  replays what actually survived, and the next put overwrites the
+  unacknowledged record instead of following it.
 - `xtc_inject_detach` removes each attachment, and
   `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
   point costs one atomic load, so the points stay in the shipped engine.

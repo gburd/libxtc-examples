@@ -19,8 +19,10 @@
  *      (xtc_inject_wakeup) and the put completes.
  *   2. The fsync is made to fail: kv_put asks xtc_inject_check whether a
  *      test attached "kvlog.put.fail_sync", and if so returns EIO as a
- *      failing disk would.  The put must report the error, and the next
- *      put must overwrite the unacknowledged record, not follow it.
+ *      failing disk would.  The put must report the error, the store
+ *      must refuse further puts until it is reopened (a second fsync
+ *      after a failed one proves nothing), and the first put after the
+ *      reopen must overwrite the unacknowledged record, not follow it.
  *
  * In production nothing is attached, and each point costs one atomic
  * load (xtc_inject_n_attached is 0).
@@ -112,8 +114,15 @@ store_proc(void *arg)
 	    "a failed fsync fails the put, and the table does not take it");
 	(void)xtc_inject_detach("kvlog.put.fail_sync");
 	check(xtc_inject_n_attached() == 0, "nothing attached any more");
+	check(kv_put(&kv, 3, 333) == XTC_E_STATE,
+	    "after a failed fsync the store refuses puts until reopened");
+	(void)kv_close(&kv);
+	if (kv_open(&kv, path) != XTC_OK) {
+		failures++;
+		return;
+	}
 	rc = kv_put(&kv, 3, 333);
-	check(rc == XTC_OK, "the next put succeeds");
+	check(rc == XTC_OK, "reopened, the next put succeeds");
 	(void)kv_close(&kv);
 	if (kv_open(&kv, path) != XTC_OK) {
 		failures++;

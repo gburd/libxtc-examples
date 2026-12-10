@@ -26,6 +26,7 @@ struct kv {
 	uint64_t val[KV_KEYS];  /* the latest value of each key */
 	int present[KV_KEYS];
 	int torn;               /* records the last open dropped */
+	int failed;             /* a write or fsync failed: reopen */
 };
 
 /* Open (or create) the log at path and replay it.  A record whose
@@ -33,7 +34,9 @@ struct kv {
  * acknowledged.  Returns XTC_OK or the failing call's code. */
 int kv_open(struct kv *kv, const char *path);
 /* Append key = val and make it durable.  Returns XTC_OK, or the failing
- * call's code, in which case the put may or may not survive a crash. */
+ * call's code, in which case the put may or may not survive a crash and
+ * the store refuses every later put (XTC_E_STATE) until it is closed and
+ * opened again. */
 int kv_put(struct kv *kv, int key, uint64_t val);
 /* The latest value of key, or -1 if it has none. */
 int64_t kv_get(const struct kv *kv, int key);

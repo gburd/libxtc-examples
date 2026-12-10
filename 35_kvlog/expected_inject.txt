@@ -3,6 +3,7 @@ ok: released: the put completed
 ok: the failure is attached
 ok: a failed fsync fails the put, and the table does not take it
 ok: nothing attached any more
-ok: the next put succeeds
-ok: reopened: the failed put was overwritten, not replayed
-OK
+ok: after a failed fsync the store refuses puts until reopened
+ok: reopened, the next put succeeds
+FAILED: reopened: the failed put was overwritten, not replayed
+FAIL
