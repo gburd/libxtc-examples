@@ -1,0 +1,21 @@
+drain: 10 requests, 2 database connections, 250 ms grace
+request  1 quick : ok
+request  2 quick : ok
+request  3 report: stopped: the shutdown's grace period ran out
+request  4 quick : ok
+request  5 query : statement timeout (30 ms)
+request  6 quick : ok
+request  7 quick : ok
+request  8 quick : ok
+request  9 quick : refused: shutting down
+request 10 report: refused: shutting down
+shutdown: 1 request still running when the grace period ran out; aborted
+cache warm-up: cancelled at shutdown
+check: every request answered: ok
+check: the requests after the command refused: ok
+check: the report stopped at the grace period: ok
+check: a partial render: ok
+check: nothing left in the gate: ok
+check: both connections returned: ok
+check: the warm-up cancelled: ok
+check: every config read whole: ok
