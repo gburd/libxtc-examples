@@ -2,7 +2,7 @@
  * Copyright (c) 2026, The XTC Project
  * Use of this source code is governed by the ISC License.
  *
- * examples/27_tenants/tenants.c -- a multi-tenant request service that
+ * examples/27_tenants/tenants.c: a multi-tenant request service that
  * keeps every byte accounted for: per-request memory contexts under a
  * per-tenant budget, a session table of compact handles, a shared
  * rollup discarded wholesale when a worker wedges, a secret store that

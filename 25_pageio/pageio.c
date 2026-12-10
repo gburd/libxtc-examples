@@ -2,7 +2,7 @@
  * Copyright (c) 2026, The XTC Project
  * Use of this source code is governed by the ISC License.
  *
- * examples/25_pageio/pageio.c -- the I/O layer under a database buffer
+ * examples/25_pageio/pageio.c: the I/O layer under a database buffer
  * pool: a direct-I/O page file, a write-behind queue for dirty pages, a
  * scan whose read depth tunes itself, a scattered read into separate
  * frames, and a backup image written through the block-device layer.

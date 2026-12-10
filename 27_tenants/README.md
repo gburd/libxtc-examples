@@ -1,4 +1,4 @@
-# 27_tenants -- every byte accounted for, per tenant and per request
+# 27_tenants: every byte accounted for, per tenant and per request
 
 `tenants.c` is a multi-tenant request service that keeps its memory under
 control the way a database or an API gateway must: each request's

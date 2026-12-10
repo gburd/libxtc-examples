@@ -1,4 +1,4 @@
-# 26_spool -- a durable spool in the maildir layout
+# 26_spool: a durable spool in the maildir layout
 
 `spool.c` keeps a spool the way Postfix, qmail and Dovecot keep mail: a
 delivery writes its file in `tmp/`, syncs it, and renames it into

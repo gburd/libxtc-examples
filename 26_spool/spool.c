@@ -2,7 +2,7 @@
  * Copyright (c) 2026, The XTC Project
  * Use of this source code is governed by the ISC License.
  *
- * examples/26_spool/spool.c -- a durable mail spool in the maildir
+ * examples/26_spool/spool.c: a durable mail spool in the maildir
  * layout: deliveries that survive a crash, a consumer that wakes when
  * one arrives, and the checks that keep a hostile entry out.
  *

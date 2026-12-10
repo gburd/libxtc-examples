@@ -1,4 +1,4 @@
-# 28_inventory -- one concurrency control per kind of data
+# 28_inventory: one concurrency control per kind of data
 
 `inventory.c` is the concurrency control of a small warehouse store.  It
 does not use one lock for everything: each kind of data gets the tool

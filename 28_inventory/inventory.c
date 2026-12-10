@@ -2,7 +2,7 @@
  * Copyright (c) 2026, The XTC Project
  * Use of this source code is governed by the ISC License.
  *
- * examples/28_inventory/inventory.c -- the concurrency control of a small
+ * examples/28_inventory/inventory.c: the concurrency control of a small
  * warehouse store, one tool per kind of data: a lock manager for the
  * stock transactions, left-right locks for the read-mostly tables, a
  * lightweight lock for the statistics, and two RCU domains that reclaim

@@ -1,4 +1,4 @@
-# 25_pageio -- the I/O layer under a buffer pool
+# 25_pageio: the I/O layer under a buffer pool
 
 `pageio.c` is the part of a database that moves pages between memory and
 disk, cut out of the rest of the engine so each call is visible.  A
