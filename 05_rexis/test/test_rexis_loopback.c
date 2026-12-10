@@ -886,6 +886,44 @@ test_inline_commands(const MunitParameter p[], void *d)
 
 /* ----- Test suite ----- */
 
+/* PUBSUB NUMSUB counts a channel's subscribers, and a connection that
+ * closes leaves every channel it joined. */
+static MunitResult
+test_pubsub_numsub(const MunitParameter p[], void *d)
+{
+	char cmd[128], resp[256];
+	int a, b, q, n, i;
+	(void)p; (void)d;
+
+	a = connect_server();
+	b = connect_server();
+	q = connect_server();
+	munit_assert_int(a, >=, 0);
+	munit_assert_int(b, >=, 0);
+	munit_assert_int(q, >=, 0);
+	n = build_cmd(cmd, sizeof cmd, 2, "SUBSCRIBE", "news");
+	munit_assert_int(send_cmd(a, cmd, (size_t)n, resp, sizeof resp), >, 0);
+	munit_assert_int(send_cmd(b, cmd, (size_t)n, resp, sizeof resp), >, 0);
+	n = build_cmd(cmd, sizeof cmd, 4, "PUBSUB", "NUMSUB", "news", "none");
+	munit_assert_int(send_cmd(q, cmd, (size_t)n, resp, sizeof resp), >, 0);
+	munit_assert_string_equal(resp,
+	    "*4\r\n$4\r\nnews\r\n:2\r\n$4\r\nnone\r\n:0\r\n");
+
+	/* The close is processed by b's connection proc, asynchronously. */
+	close(b);
+	for (i = 0; i < 100; i++) {
+		munit_assert_int(send_cmd(q, cmd, (size_t)n, resp, sizeof resp),
+		    >, 0);
+		if (strstr(resp, "news\r\n:1\r\n") != NULL)
+			break;
+		usleep(10 * 1000);
+	}
+	munit_assert_not_null(strstr(resp, "news\r\n:1\r\n"));
+	close(a);
+	close(q);
+	return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
 	{ "/ping",             test_ping,             setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/ping_with_message", test_ping_with_message, setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
@@ -906,6 +944,7 @@ static MunitTest tests[] = {
 	{ "/inline_commands",  test_inline_commands,  setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/get_ref_outlives_overwrite", test_get_ref_outlives_overwrite, setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/get_large_value_not_copied", test_get_large_value_not_copied, setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/pubsub_numsub",    test_pubsub_numsub,    setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL }
 };
 

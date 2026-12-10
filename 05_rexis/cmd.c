@@ -980,6 +980,43 @@ cmd_publish(cmd_ctx_t *ctx)
 	return 0;
 }
 
+/*
+ * PUBSUB NUMSUB [ch ...]: the subscriber count of each channel, as a
+ * flat array [ch, count, ch, count, ...] (what Redis returns).  The
+ * count is the channel group's size (xtc_pg_count), with no callback
+ * to run under the registry lock.  The other PUBSUB subcommands (CHANNELS,
+ * NUMPAT) would need every group's name, which the registry does not
+ * list, and are not supported.
+ */
+static int
+cmd_pubsub(cmd_ctx_t *ctx)
+{
+	char keybuf[256];
+	const char *key;
+	int i, n;
+
+	if (strcasecmp_n(ctx->argv[1].u.str.data, ctx->argv[1].u.str.len,
+		"NUMSUB", 6) != 0) {
+		resp_write_error(ctx->out, "only PUBSUB NUMSUB is supported");
+		return 0;
+	}
+	if (ctx->pubsub == NULL) {
+		resp_write_error(ctx->out, "pub/sub unavailable");
+		return 0;
+	}
+	resp_write_array(ctx->out, (size_t)(ctx->argc - 2) * 2);
+	for (i = 2; i < ctx->argc; i++) {
+		const char *ch = ctx->argv[i].u.str.data;
+		size_t clen = ctx->argv[i].u.str.len;
+
+		key = pubsub_key(keybuf, sizeof keybuf, ch, clen);
+		n = key != NULL ? xtc_pg_count(ctx->pubsub, key) : 0;
+		resp_write_bulk(ctx->out, ch, clen);
+		resp_write_int(ctx->out, n > 0 ? n : 0);
+	}
+	return 0;
+}
+
 /* ----- Command table ----- */
 
 static cmd_entry_t g_commands[] = {
@@ -1035,6 +1072,7 @@ static cmd_entry_t g_commands[] = {
 	{ "SUBSCRIBE",   cmd_subscribe,   2, -1, CMD_READONLY },
 	{ "UNSUBSCRIBE", cmd_unsubscribe, 2, -1, CMD_READONLY },
 	{ "PUBLISH",     cmd_publish,     3, 3,  CMD_READONLY | CMD_FAST },
+	{ "PUBSUB",      cmd_pubsub,      2, -1, CMD_READONLY },
 
 	{ NULL,        NULL,          0, 0,  0 }
 };
