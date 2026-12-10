@@ -162,8 +162,10 @@ Before it reads its file the server:
 
 With `-v` it also prints the host (`xtc_runtime_info` for the CPU counts,
 `xtc_numa_current_node` for where the main thread runs)
-and runs the tuning advisor, `xtc_runtime_tuning_check_ex`, which hands
-each finding to a callback instead of a global logger.  Both depend on
+and runs the tuning advisor twice: `xtc_runtime_tuning_check_ex` hands
+each finding to a callback, and once the server log is the default,
+`xtc_runtime_tuning_check` writes the same findings to it as INFO
+records, as an `xtc_app` does at start.  Both depend on
 the host, so the checked output leaves them out.
 
 Like `postgresql.auto.conf`, an optional `confd.auto.conf` beside the

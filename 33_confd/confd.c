@@ -904,6 +904,12 @@ main(int argc, char **argv)
 		fprintf(stderr, "confd: setup failed\n");
 		return 1;
 	}
+	/* With -v, the advisor's findings also go to the server log, as an
+	 * xtc_app does at start: the logging form of the check above. */
+	if (verbose) {
+		xtc_runtime_tuning_check();
+		(void)xtc_log_drain(server_log);
+	}
 	printf("%d settings registered\n", xtc_cfg_count());
 	/* Nothing else runs yet, so the lent string cannot be freed under
 	 * us; a session or a reload later reads with a copy instead. */
