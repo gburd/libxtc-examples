@@ -54,6 +54,15 @@
  * order).  That ordering holds across loops and threads, which a
  * wall-clock timestamp per event cannot promise.
  *
+ * THE LOOP AND THE POOL.  A service that looks idle can be a loop that
+ * stopped polling.  The program asks the runtime about every loop it
+ * has (xtc_inspect_loops: procs homed there, tasks run) while the
+ * service runs, from a process of its own, the way an admin endpoint
+ * would.  The end-of-run report is CPU work (it ranks all requests by
+ * id over several threads, an xtc_par pool of 3), and the pool's own
+ * counters (xtc_par_stats) and per-worker view (xtc_inspect_pars) show
+ * that every worker took part and how many chunks each ran.
+ *
  * Uses only the public xtc_* API (this is a consumer program).
  */
 
@@ -62,6 +71,7 @@
 #include <string.h>
 
 #include <xtc.h>
+#include <xtc_par.h> /* experimental: named, not in <xtc.h> */
 
 #define N_CLIENTS 3
 #define N_WORKERS 2
@@ -429,6 +439,103 @@ chain_report(void)
 	check(xtc_hlc_now() >= c.recv_hlc[2], "the clock is past the last hop");
 }
 
+/* ---- the loop and the pool --------------------------------------- */
+
+struct loop_seen {
+	int loops, procs;
+	uint64_t tasks_run;
+};
+
+static int
+visit_loop(const xtc_loop_info_t *li, void *user)
+{
+	struct loop_seen *s = user;
+
+	s->loops++;
+	s->procs += li->n_procs;
+	s->tasks_run += li->tasks_run;
+	return 0;
+}
+
+static struct loop_seen loop_seen;
+
+/* The admin endpoint: look at the loops once the service is busy. */
+static void
+admin_proc(void *arg)
+{
+	(void)arg;
+	(void)xtc_proc_sleep(2 * SLOW_NS);
+	(void)xtc_inspect_loops(visit_loop, &loop_seen);
+}
+
+#define N_PAR 3
+#define N_ITEMS (N_CLIENTS * N_REQ)
+static int rank_in[N_ITEMS], rank_out[N_ITEMS];
+
+/* Rank items [start, end): the number of items with a smaller value.
+ * Quadratic on purpose: it is the CPU work the pool spreads. */
+static void
+rank_chunk(void *arg, int worker, int start, int end)
+{
+	int i, j, r;
+
+	(void)arg;
+	(void)worker;
+	for (i = start; i < end; i++) {
+		for (r = 0, j = 0; j < N_ITEMS; j++)
+			r += rank_in[j] < rank_in[i];
+		rank_out[i] = r;
+	}
+}
+
+static int
+visit_par(const xtc_par_info_t *pi, void *user)
+{
+	int *with_chunks = user;
+
+	if (pi->chunks > 0)
+		(*with_chunks)++;
+	return 0;
+}
+
+/* The report's CPU work on a pool, and what the pool says about it. */
+static void
+pool_report(void)
+{
+	xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
+	xtc_par_stats_t st = { .size = sizeof st };
+	xtc_par_t *p;
+	int i, with_chunks = 0, shown, sorted = 1;
+
+	printf("loops: %d, %d procs homed, tasks run: %s\n", loop_seen.loops,
+	    loop_seen.procs, loop_seen.tasks_run > 0 ? "some" : "NONE");
+	check(loop_seen.loops == 1 &&
+	        loop_seen.procs == N_WORKERS + 1 + N_CLIENTS + 1,
+	    "the admin view saw the one loop and every proc");
+	for (i = 0; i < N_ITEMS; i++)
+		rank_in[i] = (int)((uint32_t)(i * 2654435761u) >> 8);
+	o.n_workers = N_PAR;
+	o.name = "report";
+	o.chunks_per_worker = 4;
+	if (xtc_par_create(&o, &p) != XTC_OK) {
+		check(0, "the report pool");
+		return;
+	}
+	check(xtc_par_run(p, rank_chunk, NULL, N_ITEMS, 1) == XTC_OK,
+	    "the ranking ran");
+	for (i = 0; i < N_ITEMS; i++)
+		if (rank_out[i] < 0 || rank_out[i] >= N_ITEMS)
+			sorted = 0;
+	(void)xtc_par_stats(p, &st);
+	shown = xtc_inspect_pars(visit_par, &with_chunks);
+	printf("report pool: %d workers, one dispatch of %d chunks: %s\n",
+	    shown, N_ITEMS, sorted ? "ranked" : "NOT RANKED");
+	check(shown == N_PAR && st.dispatches == 1 &&
+	        st.chunks == (uint64_t)N_ITEMS && with_chunks >= 1,
+	    "the pool's counters add up");
+	xtc_par_destroy(p);
+}
+
 static int
 service_run(void)
 {
@@ -448,6 +555,9 @@ service_run(void)
 		if (xtc_proc_spawn(loop, client_proc, (void *)(intptr_t)i, NULL,
 		        &client_pid[i]) != XTC_OK)
 			rc = -1;
+	if (rc == 0 &&
+	    xtc_proc_spawn(loop, admin_proc, NULL, NULL, NULL) != XTC_OK)
+		rc = -1;
 	if (rc == 0 && xtc_loop_run(loop) != XTC_OK)
 		rc = -1;
 	xtc_loop_destroy(loop);
@@ -497,6 +607,7 @@ main(int argc, char **argv)
 	metrics_report();
 	timeline_report();
 	chain_report();
+	pool_report();
 	if (env_mask & XTC_TAIL_MSG)
 		tail_dump_file();
 	xtc_metric_family_destroy(lat_family);

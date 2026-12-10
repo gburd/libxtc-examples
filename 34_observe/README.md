@@ -76,3 +76,20 @@ its send, and each send later than the receive before it.  The HLC
 keeps that order across loops and threads, which per-event wall-clock
 timestamps cannot.  `xtc_hlc_now` reads the clock; `xtc_trace_reset`
 empties the ring before the run.
+
+## The loop and the pool
+
+A service that looks idle can be a loop that stopped polling.  An admin
+process asks the runtime about every loop while the service is busy
+(`xtc_inspect_loops`: the procs homed on each, the tasks it has run),
+the way an admin endpoint would, and the program checks it saw the one
+loop and all seven procs.
+
+The end-of-run report ranks every request by id, CPU work it spreads
+over an `xtc_par` pool of three threads (the calling thread is worker 0).
+`xtc_par_stats` counts one dispatch and one chunk per item, and
+`xtc_inspect_pars` shows each worker of every live pool and how many
+chunks it ran.  A pool blocks the thread that calls `xtc_par_run`, so in
+a server the report runs off the loop: here it runs after the loop has
+stopped.  `xtc_par.h` is an experimental header, so the program names
+it in its own `#include` line.

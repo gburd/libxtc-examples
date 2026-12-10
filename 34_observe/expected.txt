@@ -9,4 +9,6 @@ in flight at the end: 0
 event ring: complete (nothing overwritten)
 request 7 (slow): worker 1 started it and started nothing else for >= 5 ms
 causal chain of request 7: 3 of 3 hops found, each after its cause
+loops: 1, 7 procs homed, tasks run: some
+report pool: 3 workers, one dispatch of 72 chunks: ranked
 OK
