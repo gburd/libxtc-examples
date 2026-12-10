@@ -107,7 +107,10 @@ check(int ok, const char *what)
 /*
  * The untrusted parser: turns "title: body" into "TITLE (n words)".  It
  * has two bugs a crafted document can reach, as real parsers do: a title
- * of "\x7f" dereferences NULL, and a title of "loop" never returns.
+ * of "\x7f" crashes it (abort(), standing in for a wild pointer: a real
+ * SIGSEGV is undefined behaviour, and a sanitizer build would catch it
+ * in the child and exit instead of dying on the signal), and a title of
+ * "loop" never returns.
  */
 static int
 parse(const void *req, size_t len, void **reply, size_t *reply_len,
@@ -118,11 +121,10 @@ parse(const void *req, size_t len, void **reply, size_t *reply_len,
 	size_t tlen = colon != NULL ? (size_t)(colon - doc) : len;
 	size_t i, words = 0, out_cap = tlen + 32;
 	char *out;
-	volatile int *nowhere = NULL;
 
 	(void)arg;
 	if (tlen == 1 && doc[0] == 0x7f)
-		return *nowhere; /* the crash */
+		abort(); /* the crash */
 	if (tlen == 4 && memcmp(doc, "loop", 4) == 0)
 		for (;;)
 			(void)getpid(); /* the hang */
@@ -190,7 +192,7 @@ worker_replace(struct pool *p, int call_rc)
 			printf("  worker killed after overrunning its time\n");
 		else if (WIFSIGNALED(status)) {
 			printf("  worker died on signal %s\n",
-			    WTERMSIG(status) == SIGSEGV ? "SIGSEGV" : "other");
+			    WTERMSIG(status) == SIGABRT ? "SIGABRT" : "other");
 			p->crashed++;
 		} else {
 			printf("  worker exited %d\n", WEXITSTATUS(status));
