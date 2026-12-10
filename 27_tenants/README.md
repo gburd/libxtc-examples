@@ -36,6 +36,11 @@ destroyed on every exit path, a kill included, not only the one the code
 reaches.  Inside the request, `xtc_mctx_strdup`, `_calloc` and `_alloc`
 take memory, and `xtc_mctx_free` returns a scratch buffer early.
 
+A per-round scratch context holds the round's summary lines: many
+small strings, none freed one by one, and `xtc_mctx_reset` empties the
+context for the next round while keeping it (`-v` prints its name,
+`xtc_mctx_name`, and the most it held, `xtc_mctx_total_bytes`).
+
 The tenant's `xtc_res` accountant is attached to its root context
 (`xtc_res_attach_mctx`), and children inherit it, so every chunk of every
 request counts against the tenant's `XTC_RES_MEM_BYTES` cap.  An
@@ -66,7 +71,8 @@ process (`xtc_slab_reaper_spawn`, every 5 ms while the supervisor runs)
 and, on Linux with pressure-stall information, a listener
 (`xtc_slab_pressure_create`) that reaps every cache when the host runs
 short of memory.  Elsewhere the listener reports `XTC_E_NOSYS` and the
-program runs without it.
+program runs without it.  At exit `xtc_slab_reap_all` gives every
+cache's empty chunks back at once.
 
 ## Rollup: shared state discarded wholesale
 
@@ -108,7 +114,9 @@ else runs.  After each round every request process has been reaped, and
 to it.  So must the worker the discard killed in its sleep loop.  The
 library's own caches (the timer heap, the message caches, the task
 structures a loop keeps) are charged to no process, so the check sees
-only what a request allocated and did not free.  The auditor serializes
+only what a request allocated and did not free.  At exit
+`xtc_alloc_audit_stats` shows the live count drop as teardown frees the
+program's memory.  The auditor serializes
 every allocation, so it belongs in a test run, not in production.
 
 ## Why choose this, and what not

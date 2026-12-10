@@ -117,6 +117,8 @@ static int g_pkey = -1;
 static int g_leaked_procs;         /* procs the auditor found holding memory */
 static size_t g_leaked_bytes;
 static xtc_pid_t g_wedged;         /* the worker the discard killed */
+static xtc_mctx_t *g_round_ctx;    /* per-round scratch, reset each round */
+static size_t g_round_peak;        /* largest round's scratch, bytes */
 static xtc_pid_t g_session_mgr;
 static xtc_slab_pressure_t *g_pressure;
 static int g_pressure_fires;
@@ -543,9 +545,35 @@ request_size(int round, int i)
 }
 
 /*
+ * The round's report line for each tenant, built in the round's scratch
+ * context: many small strings, none freed one by one, all gone when the
+ * context is reset for the next round.
+ */
+static void
+round_summary(int round)
+{
+	char *line;
+	int k;
+
+	for (k = 0; k < N_TENANTS; k++) {
+		line = xtc_mctx_alloc(g_round_ctx, 96);
+		if (line == NULL) {
+			failures++;
+			return;
+		}
+		snprintf(line, 96, "round %d %s served %d", round,
+		    tenant_name[k], g_t[k].served);
+		(void)xtc_mctx_strdup(g_round_ctx, line);
+	}
+	if (xtc_mctx_total_bytes(g_round_ctx) > g_round_peak)
+		g_round_peak = xtc_mctx_total_bytes(g_round_ctx);
+	xtc_mctx_reset(g_round_ctx);
+}
+
+/*
  * One round: a proc per request, run to completion; then the leak check
- * on every request proc (each has been reaped by then), and session
- * expiry.
+ * on every request proc (each has been reaped by then), the round's
+ * summary, and session expiry.
  */
 static int
 run_round(xtc_loop_t *loop, int round)
@@ -578,6 +606,7 @@ run_round(xtc_loop_t *loop, int round)
 			g_leaked_bytes += b;
 		}
 	}
+	round_summary(round);
 	return session_expire(round) >= 0 ? XTC_OK : XTC_E_INTERNAL;
 }
 
@@ -618,6 +647,12 @@ report(void)
 		    "behind a protection key" :
 		    "in plain memory (no protection keys on this host)");
 	}
+	if (verbose)
+		printf("  %s context: at most %zu bytes a round, %zu after "
+		    "its last reset\n", xtc_mctx_name(g_round_ctx), g_round_peak,
+		    xtc_mctx_total_bytes(g_round_ctx));
+	check(xtc_mctx_total_bytes(g_round_ctx) == 0 && g_round_peak > 0,
+	    "the round context is empty after its reset");
 	printf("audit: %d of %d request procs were reaped still holding "
 	    "memory (%zu bytes)\n", g_leaked_procs, N_ROUNDS * N_REQUESTS,
 	    g_leaked_bytes);
@@ -646,6 +681,8 @@ setup(void)
 	    (rc = xtc_arena_group_create("rollup", &g_group)) != XTC_OK)
 		return rc;
 	xtc_chash_set_auto_shrink(g_table, 1);
+	if ((rc = xtc_mctx_create(NULL, "round", 0, &g_round_ctx)) != XTC_OK)
+		return rc;
 	/* Reap the caches when the host runs short of memory.  Without
 	 * pressure-stall information (not Linux, or no PSI) there is no
 	 * listener, and the reaper proc alone does the job. */
@@ -669,7 +706,10 @@ teardown(void)
 	xtc_rcu_synchronize();
 	xtc_slab_pressure_destroy(g_pressure);
 	xtc_chash_destroy(g_table);
+	/* Give every cache's empty chunks back before the last check. */
+	(void)xtc_slab_reap_all();
 	xtc_slab_destroy(g_sessions);
+	xtc_mctx_destroy(g_round_ctx);
 	xtc_arena_group_destroy(g_group);
 	for (k = N_TENANTS - 1; k >= 0; k--)
 		xtc_mctx_destroy(g_t[k].ctx);  /* tenant 0's runs the key cleanup */
@@ -680,6 +720,7 @@ int
 main(int argc, char **argv)
 {
 	xtc_loop_t *loop = NULL;
+	size_t live0 = 0, live1 = 0;
 	int round, rc;
 
 	if (argc > 1 && strcmp(argv[1], "-v") == 0) {
@@ -715,7 +756,14 @@ main(int argc, char **argv)
 	}
 	report();
 	xtc_loop_destroy(loop);
+	xtc_alloc_audit_stats(&live0, NULL);
 	teardown();
+	/* Everything the program allocated is gone: the audit's live count
+	 * dropped by what teardown freed and the auditor holds nothing of a
+	 * request.  (The library keeps its own caches until exit, so the
+	 * count need not reach zero.) */
+	xtc_alloc_audit_stats(&live1, NULL);
+	check(live1 < live0, "teardown freed the program's memory");
 	if (failures != 0) {
 		printf("FAIL: %d check(s) failed\n", failures);
 		return 1;
