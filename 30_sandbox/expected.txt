@@ -6,4 +6,5 @@ converted: MINUTES (3 words)
 conversion failed: timed out
   worker killed after overrunning its time
 converted: MEMO (1 word)
+converted by the external tool: PLAIN TEXT EXPORT
 OK

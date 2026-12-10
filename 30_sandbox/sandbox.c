@@ -23,6 +23,13 @@
  * runs into the call's timeout; the service kills the worker
  * (xtc_osproc_signal) and replaces it.
  *
+ * Part 2, an external tool (xtc_osproc_spawn with argv).  Some formats
+ * are converted by a program the service did not write at all.  The
+ * service runs it as an exec'd child with a control socket; the program
+ * finds the socket's number in XTC_CTRL_FD, the service writes the
+ * document to it and reads the result back, and the exit status says
+ * whether the tool succeeded.  Here the "tool" is sh(1) running tr(1).
+ *
  * Output is deterministic and exit 0 iff every check holds.  POSIX only
  * (a forked worker has no Windows equivalent); elsewhere it says
  * "skipped".
@@ -30,11 +37,13 @@
  * Uses only the public xtc_* API (this is a consumer program).
  */
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 
 #include "xtc.h"
@@ -176,6 +185,66 @@ convert(struct pool *p, const char *doc, size_t len)
 	return rc;
 }
 
+/*
+ * Run the external converter on `doc`: spawn it with a control socket,
+ * write the document, half-close, read the result until EOF, and reap.
+ * The tool reads and writes the socket whose number it finds in
+ * XTC_CTRL_FD; it never sees the service's other descriptors (the child
+ * closes every one at or above 3 except that socket before the exec).
+ */
+static int
+convert_external(const char *doc)
+{
+	char *const argv[] = { "/bin/sh", "-c",
+		"tr a-z A-Z <&\"$XTC_CTRL_FD\" >&\"$XTC_CTRL_FD\"", NULL };
+	xtc_osproc_opts_t o = XTC_OSPROC_OPTS_INIT;
+	xtc_osproc_t *tool = NULL;
+	char out[256];
+	size_t got = 0;
+	uint32_t rev;
+	ssize_t n;
+	int fd, rc, status = -1;
+
+	o.name = "tr";
+	o.argv = argv;
+	o.ctrl_socket = 1;
+	if ((rc = xtc_osproc_spawn(&o, &tool)) != XTC_OK)
+		return rc;
+	fd = xtc_osproc_ctrl_fd(tool);
+	if (send(fd, doc, strlen(doc), MSG_NOSIGNAL) != (ssize_t)strlen(doc) ||
+	    shutdown(fd, SHUT_WR) != 0) {
+		rc = XTC_E_IO;
+		goto out;
+	}
+	for (;;) {
+		n = recv(fd, out + got, sizeof out - 1 - got, 0);
+		if (n > 0 && (got += (size_t)n) < sizeof out - 1)
+			continue;
+		if (n == 0 || n > 0)
+			break; /* EOF, or the buffer is full */
+		if (errno != EAGAIN && errno != EWOULDBLOCK) {
+			rc = XTC_E_IO;
+			goto out;
+		}
+		if ((rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE, CALL_NS,
+			 &rev)) != XTC_OK)
+			goto out;
+	}
+	out[got] = '\0';
+	rc = xtc_osproc_wait(tool, &status, CALL_NS);
+	if (rc == XTC_OK && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		printf("converted by the external tool: %s", out);
+	else
+		rc = XTC_E_IO;
+out:
+	if (rc != XTC_OK) {
+		(void)xtc_osproc_signal(tool, SIGKILL);
+		(void)xtc_osproc_wait(tool, &status, CALL_NS);
+	}
+	xtc_osproc_destroy(tool);
+	return rc;
+}
+
 /* The service's request loop: the documents an upload queue would hold. */
 static void
 service_proc(void *arg)
@@ -203,6 +272,8 @@ service_proc(void *arg)
 	    "and the service carries on");
 	check(p->started == 3 && p->crashed == 1 && p->killed == 1,
 	    "two workers replaced: one crashed, one killed");
+	check(convert_external("plain text export\n") == XTC_OK,
+	    "the external tool converts");
 }
 
 int
