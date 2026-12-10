@@ -28,6 +28,27 @@
  *     completes file I/O itself (io_uring, kqueue AIO, IOCP), and with
  *     pwrite where it answers XTC_E_NOSYS (a readiness backend).
  *
+ * Then the relay forwards the spool upstream.  This half is ordinary
+ * libxtc, on a loop with procs:
+ *
+ *   - The collector is an xtc_svr.  Its init returns at once and arms a
+ *     continuation (xtc_svr_continue) that does its slow warm-up before
+ *     the first message, so whoever started it is not held up.
+ *   - The forwarder reads the spool's lines through a pull stream over a
+ *     demand channel (xtc_stream_from_demand, xtc_stream_next): the
+ *     reader produces a line only when the forwarder has asked for one,
+ *     so a slow upstream slows the reader instead of filling memory.
+ *   - Each line is a cast of the forwarder's own buffer
+ *     (xtc_svr_cast_dtor).  At most WINDOW casts are unacknowledged at
+ *     once (xtc_credit_acquire blocks the forwarder at the window;
+ *     xtc_credit_in_flight and xtc_credit_window report it).  The
+ *     collector acknowledges every line.  A cast the collector never sees
+ *     (it was stopped with casts still queued) is handed back to its dtor,
+ *     which counts it as unsent and frees it.
+ *   - The final flush is a call that an operator can cancel
+ *     (xtc_svr_call_abortable with an abort token): a collector stuck on a
+ *     slow disk does not hold the relay's shutdown hostage.
+ *
  * Output is deterministic; exit 0 iff every check holds.  POSIX (pipes).
  *
  * Uses only the public xtc_* API (this is a consumer program).
@@ -265,6 +286,282 @@ control_thread(void *arg)
 	return NULL;
 }
 
+/* ---- forwarding upstream (a loop and procs) ------------------------- */
+
+#define WINDOW 8 /* casts in flight at most */
+
+/* The collector's state. */
+struct collector {
+	int warm;      /* the continuation ran */
+	int got;       /* lines received */
+	int stall;     /* 1: hang on the flush, as a full disk would */
+	xtc_pid_t ack_to;
+};
+
+static int
+col_init(void *st)
+{
+	static int warmup; /* the continuation's argument */
+
+	(void)st;
+	return xtc_svr_continue(&warmup);
+}
+
+/* The warm-up: open the upstream store, replay its index.  Here, a
+ * sleep, before the first message is taken. */
+static int
+col_continue(void *st, void *cont)
+{
+	struct collector *c = st;
+
+	(void)cont;
+	(void)xtc_proc_sleep(20 * MS);
+	c->warm = 1;
+	return XTC_SVR_CONTINUE;
+}
+
+/* A line: count it and acknowledge it to the forwarder. */
+static int
+col_cast(void *st, const void *msg, size_t size)
+{
+	struct collector *c = st;
+
+	(void)msg;
+	(void)size;
+	if (!c->warm)
+		failures++; /* a line before the warm-up finished */
+	c->got++;
+	(void)xtc_send(c->ack_to, "ack", 3);
+	return XTC_SVR_CONTINUE;
+}
+
+/* The flush: reply with the count, or never (stalled). */
+static int
+col_call(void *st, const void *req, size_t size, xtc_svr_call_t *call)
+{
+	struct collector *c = st;
+	char reply[32];
+	int n;
+
+	(void)req;
+	(void)size;
+	if (c->stall)
+		return XTC_SVR_NOREPLY; /* the reply never comes */
+	n = snprintf(reply, sizeof reply, "%d", c->got);
+	(void)xtc_svr_reply(call, reply, (size_t)n);
+	return XTC_SVR_CONTINUE;
+}
+
+/* Spool lines as a pull stream: a reader proc sends one line into the
+ * demand channel per unit of demand. */
+struct reader {
+	int fd;
+	int64_t off, end;
+	xtc_chan_demand_t *ch;
+	xtc_pid_t forwarder;
+};
+
+static void
+reader_proc(void *arg)
+{
+	struct reader *rd = arg;
+	char buf[64], *line, *nl;
+	ssize_t n;
+	size_t len;
+
+	while (rd->off < rd->end) {
+		n = pread(rd->fd, buf, sizeof buf, (off_t)rd->off);
+		if (n <= 0 || (nl = memchr(buf, '\n', (size_t)n)) == NULL)
+			break;
+		len = (size_t)(nl - buf) + 1;
+		if ((line = xtc_malloc(len + 1)) == NULL)
+			break;
+		memcpy(line, buf, len);
+		line[len] = '\0';
+		/* No demand yet: wait to be asked (the forwarder's pull). */
+		while (xtc_chan_demand_send(rd->ch, line) == XTC_E_AGAIN)
+			(void)xtc_proc_sleep(MS);
+		rd->off += (int64_t)len;
+	}
+	(void)xtc_chan_demand_shutdown(rd->ch);
+	(void)xtc_proc_wake(rd->forwarder);
+}
+
+/* A cast's buffer that no callback saw: count it, free it. */
+static void
+unsent(void *msg, void *ud)
+{
+	(*(int *)ud)++;
+	xtc_free(msg);
+}
+
+struct fwd {
+	xtc_loop_t *loop;
+	struct spool *spool;
+	int sent, acked, peak, unsent;
+	int flushed, cancelled, refused;
+};
+
+/* Drain the acks that have arrived, each returning one credit. */
+static void
+take_acks(struct fwd *f, xtc_credit_t *cr, int64_t timeout_ns)
+{
+	void *m;
+	size_t n;
+
+	while (xtc_recv(&m, &n, timeout_ns) == XTC_OK) {
+		xtc_free(m);
+		(void)xtc_credit_release(cr);
+		f->acked++;
+		timeout_ns = 0;
+	}
+}
+
+/* The canceller: an operator gives the flush 100 ms. */
+static void
+cancel_proc(void *arg)
+{
+	(void)xtc_proc_sleep(100 * MS);
+	(void)xtc_abort_source_fire(arg, 1);
+}
+
+static void
+forwarder_proc(void *arg)
+{
+	xtc_svr_callbacks_t cb = XTC_SVR_CALLBACKS_INIT;
+	struct fwd *f = arg;
+	struct collector col = { 0, 0, 0, XTC_PID_NONE };
+	struct reader rd;
+	xtc_svr_t *svr = NULL;
+	xtc_stream_t *lines = NULL;
+	xtc_credit_t *cr = NULL;
+	xtc_abort_source_t *as = NULL;
+	xtc_abort_token_t tok;
+	void *line, *reply = NULL;
+	size_t rlen = 0;
+	int rc;
+
+	cb.init = col_init;
+	cb.handle_continue = col_continue;
+	cb.handle_cast = col_cast;
+	cb.handle_call = col_call;
+	col.ack_to = xtc_self();
+	memset(&rd, 0, sizeof rd);
+	rd.fd = f->spool->fd;
+	rd.end = f->spool->off;
+	rd.forwarder = xtc_self();
+	if (xtc_svr_start(f->loop, &cb, &col, NULL, &svr) != XTC_OK ||
+	    xtc_credit_create(WINDOW, &cr) != XTC_OK ||
+	    xtc_chan_demand_create(NULL, 1, &rd.ch) != XTC_OK ||
+	    xtc_stream_from_demand(rd.ch, &lines) != XTC_OK ||
+	    xtc_proc_spawn(f->loop, reader_proc, &rd, NULL, NULL) != XTC_OK) {
+		failures++;
+		return;
+	}
+	for (;;) {
+		rc = xtc_stream_next(lines, &line);
+		if (rc == XTC_E_NOTFOUND)
+			break; /* the spool is done */
+		if (rc == XTC_E_AGAIN) {
+			/* The reader has not produced it yet: wait for it,
+			 * taking acks meanwhile. */
+			take_acks(f, cr, MS);
+			continue;
+		}
+		if (rc != XTC_OK)
+			break;
+		/* Take a credit, waiting for an ack when the window is full. */
+		while (xtc_credit_acquire(cr, 0) == XTC_E_AGAIN)
+			take_acks(f, cr, 1000 * MS);
+		if (xtc_credit_in_flight(cr) > (unsigned)f->peak)
+			f->peak = (int)xtc_credit_in_flight(cr);
+		if (xtc_svr_cast_dtor(xtc_svr_pid(svr), line, strlen(line),
+			unsent, &f->unsent) != XTC_OK) {
+			xtc_free(line);
+			(void)xtc_credit_release(cr);
+			continue;
+		}
+		f->sent++;
+	}
+	while (f->acked < f->sent)
+		take_acks(f, cr, 1000 * MS);
+
+	/* A flush that answers. */
+	if (xtc_svr_call_abortable(xtc_svr_pid(svr), "flush", 5, &reply, &rlen,
+		1000 * MS, NULL) == XTC_OK) {
+		printf("upstream: flush acknowledged %.*s lines\n", (int)rlen,
+		    (char *)reply);
+		f->flushed = 1;
+		xtc_free(reply);
+	}
+	/* A flush that hangs, cancelled by the operator's token. */
+	col.stall = 1;
+	if (xtc_abort_source_create(&as) == XTC_OK &&
+	    xtc_abort_source_token(as, &tok) == XTC_OK &&
+	    xtc_proc_spawn(f->loop, cancel_proc, as, NULL, NULL) == XTC_OK) {
+		rc = xtc_svr_call_abortable(xtc_svr_pid(svr), "flush", 5,
+		    &reply, &rlen, 5000 * MS, &tok);
+		printf("upstream: stalled flush %s\n",
+		    rc == XTC_E_ABORTED ? "cancelled by the operator" :
+					  xtc_strerror(rc));
+		f->cancelled = rc == XTC_E_ABORTED;
+	}
+
+	/*
+	 * Shutdown with casts still queued: stop the collector, then cast
+	 * three more.  None reaches a callback; each comes back to `unsent`.
+	 * A cast to a server already gone is refused at once instead, and
+	 * the buffer stays the caller's.
+	 */
+	(void)xtc_svr_stop(svr);
+	for (rc = 0; rc < 3; rc++) {
+		char *late = xtc_malloc(8);
+
+		if (late == NULL)
+			break;
+		memcpy(late, "late\n", 6);
+		if (xtc_svr_cast_dtor(xtc_svr_pid(svr), late, 5, unsent,
+			&f->unsent) != XTC_OK) {
+			f->refused++;
+			xtc_free(late);
+		}
+	}
+	(void)xtc_svr_join(svr, 1000 * MS);
+	printf("upstream: credit window %u, peak %d in flight; %d late "
+	       "lines not delivered\n",
+	    xtc_credit_window(cr), f->peak, f->unsent + f->refused);
+	fprintf(stderr, "relay: late casts: %d back through the dtor, %d "
+			"refused\n", f->unsent, f->refused);
+	xtc_abort_source_destroy(as);
+	xtc_stream_destroy(lines);
+	xtc_chan_demand_destroy(rd.ch);
+	xtc_credit_destroy(cr);
+}
+
+/* Forward the spool upstream on a loop of its own. */
+static void
+forward(struct spool *s)
+{
+	struct fwd f;
+	xtc_loop_t *loop = NULL;
+
+	memset(&f, 0, sizeof f);
+	f.spool = s;
+	if (xtc_loop_create(&loop) != XTC_OK) {
+		failures++;
+		return;
+	}
+	f.loop = loop;
+	if (xtc_proc_spawn(loop, forwarder_proc, &f, NULL, NULL) == XTC_OK)
+		(void)xtc_loop_run(loop);
+	xtc_loop_destroy(loop);
+	printf("upstream: %d lines sent, %d acknowledged\n", f.sent, f.acked);
+	check(f.sent == s->writes && f.acked == f.sent, "every line acknowledged");
+	check(f.peak <= WINDOW, "never more than the window in flight");
+	check(f.flushed && f.cancelled, "one flush answered, one cancelled");
+	check(f.unsent + f.refused == 3, "the late lines came back");
+}
+
 /* Read the spool back: each producer's lines must appear in the order
  * it wrote them, whatever the interleaving between producers. */
 static int
@@ -357,6 +654,7 @@ main(int argc, char **argv)
 	    r.frames, paused_frames);
 	check(r.spool.writes == total, "one append per line");
 	check(spool_in_order(&r), "each producer's lines in order in the spool");
+	forward(&r.spool);
 	check(r.wakeups >= 1, "the control thread's wakeup arrived");
 	xtc_io_destroy(r.io);
 	(void)xtc_fs_close(r.spool.fd);

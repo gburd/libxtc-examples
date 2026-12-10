@@ -2,4 +2,8 @@ chatty: 40 of 40 lines relayed
 steady: 12 of 12 lines relayed
 quiet: 3 of 3 lines relayed
 spool: 55 appends, 524 bytes, stop requested by a wakeup
+upstream: flush acknowledged 55 lines
+upstream: stalled flush cancelled by the operator
+upstream: credit window 8, peak 8 in flight; 3 late lines not delivered
+upstream: 55 lines sent, 55 acknowledged
 OK
