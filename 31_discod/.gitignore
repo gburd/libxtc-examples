@@ -1,0 +1,7 @@
+discod
+discod.out
+*.o
+core
+core.*
+*.core
+vgcore.*

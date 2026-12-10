@@ -1,0 +1,4 @@
+after 0.3 s: search 2 live, auth 1 live
+after 1.0 s: search 1 live, auth 1 live
+supervisor: 2 instance procs running
+OK
