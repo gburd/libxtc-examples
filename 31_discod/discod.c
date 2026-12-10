@@ -20,6 +20,16 @@
  * instances: XTC_REG_DUP, with XTC_REG_MONITOR so a dead instance's entry
  * goes with it, which takes the registry's reaper, xtc_reg_reaper).
  *
+ * Part 2: the control socket.  Local tools connect to a UNIX socket in
+ * the current directory (xtc_net_unix_listen / xtc_net_unix_dial) and
+ * send one framed query (xtc_net_send_frame: a 4-byte length, then the
+ * bytes), "who NAME" or "drop NAME PORT".  The first message on a
+ * connection is read with xtc_net_unix_recv_creds, which reports the
+ * peer's uid and gid from the kernel; "drop" is allowed only to the
+ * user discod runs as.  The answer goes back as a frame from pieces
+ * that live apart (xtc_net_send_framev: a header on the stack, each
+ * instance's line from its record), without assembling them first.
+ *
  * Output is deterministic; exit 0 iff every check holds.  POSIX only
  * (UNIX-domain credentials).
  *
@@ -33,7 +43,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 
 #include "xtc.h"
@@ -71,6 +83,8 @@ struct discod {
 	xtc_reg_t *reg;
 	xtc_supervisor_t *sup;
 	int udp_fd, udp_port;
+	int ctl_fd;          /* the control socket's listener */
+	char ctl_path[64];
 	struct inst inst[MAX_INST];
 	int n_inst;
 	int expired; /* instances forgotten for silence */
@@ -138,6 +152,20 @@ inst_for(const char *name, int port)
 		return NULL;
 	in->pid = pid;
 	return in;
+}
+
+/* Forget (name, port) now: end its proc, which drops its entry. */
+static int
+drop_instance(const char *name, int port)
+{
+	int i;
+
+	for (i = 0; i < D.n_inst; i++)
+		if (D.inst[i].port == port &&
+		    strcmp(D.inst[i].name, name) == 0 &&
+		    !xtc_pid_is_none(D.inst[i].pid))
+			return xtc_exit_pid(D.inst[i].pid, 0);
+	return XTC_E_NOTFOUND;
 }
 
 /* ---- the heartbeat listener --------------------------------------- */
@@ -233,8 +261,145 @@ live(const char *name)
 	return n;
 }
 
+/* ---- the control socket ------------------------------------------ */
+
+/* Collect the lines of a service's instances for the answer. */
+struct answer {
+	struct iovec iov[1 + MAX_INST];
+	char line[MAX_INST][40];
+	int n;
+};
+
+static int
+answer_visit(xtc_pid_t pid, void *value, void *user)
+{
+	struct answer *a = user;
+	struct inst *in = value;
+	int len;
+
+	(void)pid;
+	if (a->n == MAX_INST)
+		return 1;
+	len = snprintf(a->line[a->n], sizeof a->line[a->n], "%s 127.0.0.1:%d\n",
+	    in->name, in->port);
+	a->iov[1 + a->n].iov_base = a->line[a->n];
+	a->iov[1 + a->n].iov_len = (size_t)len;
+	a->n++;
+	return 0;
+}
+
+/*
+ * One control connection: read the query and the peer's credentials,
+ * answer, close.  The query is a frame (u32 length, then the text); the
+ * first read takes the credentials and as much of the frame as is there.
+ */
+static void
+ctl_conn_proc(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	struct answer a;
+	char q[64], hdr[48], key[32], name[24];
+	uint32_t uid = 0, gid = 0, len, rev;
+	size_t n = 0, got;
+	int port, rc, hl;
+
+	while ((rc = xtc_net_unix_recv_creds(fd, q, sizeof q - 1, &uid, &gid,
+		    &n)) == XTC_E_AGAIN)
+		if (xtc_proc_wait_fd(fd, XTC_IO_READABLE, 2000 * MS, &rev) !=
+		    XTC_OK)
+			goto out;
+	if (rc != XTC_OK || n < 4)
+		goto out;
+	len = ((uint32_t)(unsigned char)q[0] << 24) |
+	    ((uint32_t)(unsigned char)q[1] << 16) |
+	    ((uint32_t)(unsigned char)q[2] << 8) | (unsigned char)q[3];
+	got = n - 4;
+	if (len != got || len >= sizeof q - 4)
+		goto out; /* one short query in one read; anything else is junk */
+	memmove(q, q + 4, got);
+	q[got] = '\0';
+
+	/*
+	 * Who is asking.  uid 0 is also what a platform without peer
+	 * credentials reports (xtc_net(3)), so it cannot be told from
+	 * root: discod never grants on it.
+	 */
+	memset(&a, 0, sizeof a);
+	if (sscanf(q, "drop %23s %d", name, &port) == 2) {
+		if (uid == 0 || uid != (uint32_t)getuid()) {
+			hl = snprintf(hdr, sizeof hdr, "denied for uid %s\n",
+			    uid == 0 ? "0 (or unknown)" : "other");
+		} else {
+			hl = snprintf(hdr, sizeof hdr, "dropped %s:%d\n", name,
+			    port);
+			(void)drop_instance(name, port);
+		}
+	} else if (sscanf(q, "who %23s", name) == 1) {
+		(void)snprintf(key, sizeof key, "svc:%s", name);
+		(void)xtc_reg_visit(D.reg, key, answer_visit, &a, NULL);
+		hl = snprintf(hdr, sizeof hdr, "%d instance(s) of %s\n", a.n,
+		    name);
+	} else {
+		hl = snprintf(hdr, sizeof hdr, "unknown query\n");
+	}
+	(void)gid;
+	a.iov[0].iov_base = hdr;
+	a.iov[0].iov_len = (size_t)hl;
+	(void)xtc_net_send_framev(fd, a.iov, 1 + a.n);
+out:
+	xtc_net_close(fd);
+}
+
+/* Accept control connections until woken. */
+static void
+ctl_proc(void *arg)
+{
+	uint32_t rev;
+	int fd, rc;
+
+	(void)arg;
+	for (;;) {
+		rc = xtc_net_accept(D.ctl_fd, &fd);
+		if (rc == XTC_E_AGAIN) {
+			if (xtc_proc_wait_fd(D.ctl_fd, XTC_IO_READABLE, -1,
+				&rev) != XTC_OK ||
+			    (rev & XTC_WAIT_WAKE) != 0)
+				return;
+			continue;
+		}
+		if (rc != XTC_OK)
+			return;
+		if (xtc_proc_spawn(D.loop, ctl_conn_proc, (void *)(intptr_t)fd,
+			NULL, NULL) != XTC_OK)
+			xtc_net_close(fd);
+	}
+}
+
+/* A tool's query: connect, send one frame, print the answer. */
+static void
+ask(const char *query)
+{
+	void *ans = NULL;
+	size_t n = 0;
+	int fd = -1;
+
+	if (xtc_net_unix_dial(D.ctl_path, &fd) != XTC_OK ||
+	    xtc_net_setnonblock(fd) != XTC_OK ||
+	    xtc_net_send_frame(fd, query, strlen(query)) != XTC_OK ||
+	    xtc_net_recv_frame(fd, &ans, &n, 4096, 2000 * MS) != XTC_OK) {
+		printf("> %s: no answer\n", query);
+		failures++;
+	} else {
+		printf("> %s\n%.*s", query, (int)n, (const char *)ans);
+	}
+	xtc_free(ans);
+	if (fd >= 0)
+		xtc_net_close(fd);
+}
+
 struct run {
 	xtc_pid_t udp;
+	xtc_pid_t ctl;
 	xtc_pid_t reaper;
 };
 
@@ -256,11 +421,17 @@ driver_proc(void *arg)
 	printf("after 0.3 s: search %d live, auth %d live\n", live("search"),
 	    live("auth"));
 	check(live("search") == 2 && live("auth") == 1, "all three announced");
+	ask("who search");
+	ask("who auth");
 	(void)xtc_proc_sleep(7 * BEAT_NS);
 	printf("after 1.0 s: search %d live, auth %d live\n", live("search"),
 	    live("auth"));
 	check(live("search") == 1, "the silent instance was forgotten");
 	check(D.expired == 1, "one lease expired");
+	ask("drop auth 7101");
+	(void)xtc_proc_sleep(BEAT_NS / 2);
+	ask("who auth");
+	check(live("auth") == 0, "the operator dropped auth");
 	printf("supervisor: %d instance procs running\n",
 	    xtc_sup_n_children(D.sup));
 	(void)xtc_proc_sleep(10 * BEAT_NS); /* every lease has run out */
@@ -269,6 +440,21 @@ driver_proc(void *arg)
 	(void)xtc_sup_stop(D.sup);
 	(void)xtc_exit_pid(r->reaper, 0);
 	(void)xtc_proc_wake(r->udp);
+	(void)xtc_proc_wake(r->ctl);
+}
+
+/* The control socket, discod.<pid>.sock in the current directory. */
+static int
+ctl_open(void)
+{
+	int rc;
+
+	(void)snprintf(D.ctl_path, sizeof D.ctl_path, "discod.%ld.sock",
+	    (long)getpid());
+	(void)unlink(D.ctl_path);
+	if ((rc = xtc_net_unix_listen(D.ctl_path, &D.ctl_fd)) != XTC_OK)
+		return rc;
+	return xtc_net_setnonblock(D.ctl_fd);
 }
 
 int
@@ -289,6 +475,7 @@ main(int argc, char **argv)
 		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
 	}
 	memset(&D, 0, sizeof D);
+	D.ctl_fd = -1;
 	so.max_children = MAX_INST;
 	if ((rc = xtc_loop_create(&D.loop)) != XTC_OK ||
 	    (rc = xtc_reg_create(&D.reg)) != XTC_OK ||
@@ -300,6 +487,9 @@ main(int argc, char **argv)
 		 &r.reaper)) != XTC_OK ||
 	    (rc = xtc_proc_spawn(D.loop, udp_proc, NULL, NULL, &r.udp)) !=
 		XTC_OK ||
+	    (rc = ctl_open()) != XTC_OK ||
+	    (rc = xtc_proc_spawn(D.loop, ctl_proc, NULL, NULL, &r.ctl)) !=
+		XTC_OK ||
 	    (rc = xtc_proc_spawn(D.loop, driver_proc, &r, NULL, NULL)) !=
 		XTC_OK) {
 		fprintf(stderr, "discod: set-up: %s\n", xtc_strerror(rc));
@@ -310,6 +500,8 @@ main(int argc, char **argv)
 	(void)xtc_sup_join(D.sup, 1000 * MS);
 	xtc_loop_destroy(D.loop);
 	xtc_net_close(D.udp_fd);
+	xtc_net_close(D.ctl_fd);
+	(void)unlink(D.ctl_path);
 	xtc_reg_destroy(D.reg);
 	printf("%s\n", failures == 0 ? "OK" : "FAIL");
 	return failures == 0 ? 0 : 1;

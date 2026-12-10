@@ -1,4 +1,15 @@
 after 0.3 s: search 2 live, auth 1 live
+> who search
+2 instance(s) of search
+search 127.0.0.1:7002
+search 127.0.0.1:7001
+> who auth
+1 instance(s) of auth
+auth 127.0.0.1:7101
 after 1.0 s: search 1 live, auth 1 live
-supervisor: 2 instance procs running
+> drop auth 7101
+dropped auth:7101
+> who auth
+0 instance(s) of auth
+supervisor: 1 instance procs running
 OK
