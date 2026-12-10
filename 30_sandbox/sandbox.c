@@ -30,12 +30,30 @@
  * document to it and reads the result back, and the exit status says
  * whether the tool succeeded.  Here the "tool" is sh(1) running tr(1).
  *
- * Output is deterministic and exit 0 iff every check holds.  POSIX only
- * (a forked worker has no Windows equivalent); elsewhere it says
- * "skipped".
+ * Part 3, a thumbnailer with its own runtime (xtc_xproc).  The image
+ * tier runs in a child that is a whole libxtc program: its own loop,
+ * procs and mailboxes.  The service starts it by entry name
+ * (xtc_xproc_spawn_entry, which re-execs this binary, so the child is a
+ * fresh image with no inherited locks), sends it jobs as messages
+ * (xtc_xproc_send) and gets results back as messages
+ * (xtc_xproc_parent_send, delivered where xtc_xproc_recv_from said).  A
+ * job carries the image by descriptor (xtc_xproc_send_fd: the file is
+ * opened once, in the parent, and never named to the child), and the
+ * child returns the thumbnail the same way (xtc_xproc_parent_send_fd).
+ * A monitor (xtc_xproc_monitor) reports the child's end as an ordinary
+ * DOWN, after every message it sent.
+ *
+ * Output is deterministic and exit 0 iff every check holds.  POSIX only:
+ * a forked worker and a descriptor sent over a socketpair have no
+ * Windows equivalent with this code (xtc_osproc's argv path and
+ * xtc_xproc_spawn_entry do run there; this program is not ported).
  *
  * Uses only the public xtc_* API (this is a consumer program).
  */
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L /* pread, pwrite */
+#endif
 
 #include <errno.h>
 #include <signal.h>
@@ -45,6 +63,8 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+
+#include <fcntl.h>
 
 #include "xtc.h"
 
@@ -114,6 +134,7 @@ worker_main(int ctrl_fd, void *arg)
 /* ---- the service (runs in the parent) ----------------------------- */
 
 struct pool {
+	xtc_loop_t *loop;
 	xtc_osproc_t *worker;
 	int started;  /* workers started, including replacements */
 	int crashed;  /* workers that died on a document */
@@ -245,6 +266,8 @@ out:
 	return rc;
 }
 
+static void thumbs(xtc_loop_t *loop);
+
 /* The service's request loop: the documents an upload queue would hold. */
 static void
 service_proc(void *arg)
@@ -274,6 +297,178 @@ service_proc(void *arg)
 	    "two workers replaced: one crashed, one killed");
 	check(convert_external("plain text export\n") == XTC_OK,
 	    "the external tool converts");
+	thumbs(p->loop);
+}
+
+/* ---- the thumbnailer (part 3) ------------------------------------- */
+
+/* A job and its result, as they cross the channel.  Same binary on both
+ * sides, so a struct is a fine wire format here. */
+struct thumb_msg {
+	char op;     /* 'J' job, 'R' result, 'Q' quit */
+	int id;
+	int64_t len; /* bytes in the image (job) or the thumbnail (result) */
+};
+
+/*
+ * The child's root proc.  Every job carries its image as a descriptor;
+ * the "thumbnail" is every 16th byte of it, written to a new unlinked
+ * file whose descriptor goes back with the result.  Owning a received
+ * descriptor takes xtc_recv_match_ex with a full xtc_msg_info_t.
+ */
+static int
+any_msg(const xtc_msg_info_t *m, void *u)
+{
+	(void)m;
+	(void)u;
+	return 1;
+}
+
+static void
+thumb_root(void *arg)
+{
+	struct thumb_msg *m, r;
+	xtc_msg_info_t info = XTC_MSG_INFO_INIT;
+	unsigned char img[4096], th[256];
+	char tmpl[] = "thumb.XXXXXX";
+	size_t len;
+	ssize_t n;
+	int out, i;
+
+	(void)arg;
+	for (;;) {
+		info.fd = -1;
+		if (xtc_recv_match_ex(0, any_msg, NULL, (void **)&m, &len,
+			&info, -1) != XTC_OK)
+			return;
+		if (len != sizeof *m || m->op != 'J' || info.fd < 0) {
+			int quit = len == sizeof *m && m->op == 'Q';
+			if (info.fd >= 0)
+				(void)xtc_fs_close(info.fd);
+			xtc_free(m);
+			if (quit)
+				return;
+			continue;
+		}
+		n = pread(info.fd, img, sizeof img, 0);
+		(void)xtc_fs_close(info.fd);
+		r.op = 'R';
+		r.id = m->id;
+		r.len = 0;
+		xtc_free(m);
+		for (i = 0; n > 0 && i < n && r.len < (int64_t)sizeof th;
+		     i += 16)
+			th[r.len++] = img[i];
+		if (xtc_fs_mkstemp(tmpl, &out) != XTC_OK) {
+			(void)xtc_xproc_parent_send(&r, sizeof r);
+			continue;
+		}
+		(void)xtc_fs_unlink(tmpl);
+		memcpy(tmpl + sizeof tmpl - 7, "XXXXXX", 6);
+		if (pwrite(out, th, (size_t)r.len, 0) != r.len)
+			r.len = 0;
+		(void)xtc_xproc_parent_send_fd(&r, sizeof r, out);
+		(void)xtc_fs_close(out); /* the parent has its own duplicate */
+	}
+}
+
+/* An image to thumbnail: an unlinked temporary file of `len` bytes. */
+static int
+make_image(int64_t len)
+{
+	char tmpl[] = "image.XXXXXX";
+	unsigned char b[4096];
+	int fd, i;
+
+	if (len > (int64_t)sizeof b || xtc_fs_mkstemp(tmpl, &fd) != XTC_OK)
+		return -1;
+	(void)xtc_fs_unlink(tmpl);
+	for (i = 0; i < len; i++)
+		b[i] = (unsigned char)(i * 7);
+	if (pwrite(fd, b, (size_t)len, 0) != len) {
+		(void)xtc_fs_close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* The service side: start the thumbnailer, send three jobs, take three
+ * results, ask it to quit, and see its DOWN after the last result.  Runs
+ * on the service's proc, which is the one the results come to. */
+static void
+thumbs(xtc_loop_t *loop)
+{
+	xtc_xproc_t *child = NULL;
+	xtc_msg_info_t info = XTC_MSG_INFO_INIT;
+	xtc_down_info_t down = XTC_DOWN_INFO_INIT;
+	struct thumb_msg job, *r;
+	static const int64_t sizes[] = { 1600, 4096, 160 };
+	unsigned char th[256];
+	xtc_pid_t from = XTC_PID_NONE;
+	uint64_t ref = 0;
+	size_t len;
+	int i, fd, got = 0, rc;
+
+	rc = xtc_xproc_spawn_entry(loop, "thumbs", "thumb_root", NULL, 0,
+	    &child);
+	if (rc != XTC_OK) {
+		printf("thumbnailer: could not start (%s)\n", xtc_strerror(rc));
+		failures++;
+		return;
+	}
+	/* Results come to this proc; then watch the child.  In that order:
+	 * the relay's target is fixed once the monitor starts it. */
+	if ((rc = xtc_xproc_recv_from(child, XTC_PID_NONE, &from)) != XTC_OK ||
+	    (rc = xtc_xproc_monitor(child, &ref)) != XTC_OK) {
+		printf("thumbnailer: %s\n", xtc_strerror(rc));
+		failures++;
+		xtc_xproc_destroy(child);
+		return;
+	}
+	printf("thumbnailer started (a process of its own: %s)\n",
+	    xtc_xproc_os_pid(child) > 0 &&
+		xtc_xproc_os_pid(child) != (long)getpid() ? "yes" : "no");
+	for (i = 0; i < 3; i++) {
+		job.op = 'J';
+		job.id = i + 1;
+		job.len = sizes[i];
+		if ((fd = make_image(sizes[i])) < 0 ||
+		    xtc_xproc_send_fd(child, &job, sizeof job, fd) != XTC_OK)
+			failures++;
+		if (fd >= 0)
+			(void)xtc_fs_close(fd); /* the child got a duplicate */
+	}
+	job.op = 'Q';
+	(void)xtc_xproc_send(child, &job, sizeof job);
+
+	/* Results, then the DOWN: one sender, so the DOWN comes last. */
+	for (;;) {
+		info.fd = -1;
+		if (xtc_recv_match_ex(0, any_msg, NULL, (void **)&r, &len, &info,
+			5000 * MS) != XTC_OK)
+			break;
+		if ((info.flags & XTC_MSG_SYS) != 0 &&
+		    xtc_down_decode_ex(r, len, &down) == XTC_OK) {
+			xtc_free(r);
+			break;
+		}
+		if (len == sizeof *r && r->op == 'R' && info.fd >= 0 &&
+		    xtc_pid_eq(info.from, from) &&
+		    pread(info.fd, th, sizeof th, 0) == r->len) {
+			printf("thumbnail %d: %lld bytes, first byte %u\n",
+			    r->id, (long long)r->len, th[0]);
+			got++;
+		}
+		if (info.fd >= 0)
+			(void)xtc_fs_close(info.fd);
+		xtc_free(r);
+	}
+	printf("thumbnailer ended: %s\n",
+	    down.kind == XTC_DOWN_KIND_CLEAN ? "clean exit" : "abnormal");
+	check(got == 3, "three thumbnails, each by descriptor");
+	check(down.kind == XTC_DOWN_KIND_CLEAN && down.ref == ref,
+	    "the monitor's DOWN after the last result");
+	xtc_xproc_destroy(child);
 }
 
 int
@@ -283,6 +478,15 @@ main(int argc, char **argv)
 	xtc_loop_t *loop = NULL;
 	int status;
 	int rc;
+
+	/*
+	 * A re-exec'd xproc child lands here too: register the entries it
+	 * may run, then let xtc_xproc_win_child_maybe take over (it never
+	 * returns in a child).  Both before anything else in main.
+	 */
+	if (xtc_xproc_register_entry("thumb_root", thumb_root) != XTC_OK)
+		return 1;
+	(void)xtc_xproc_win_child_maybe(argc, argv);
 
 	if (argc > 1) {
 		printf("usage: %s\n"
@@ -294,6 +498,7 @@ main(int argc, char **argv)
 	}
 	memset(&pool, 0, sizeof pool);
 	if ((rc = xtc_loop_create(&loop)) != XTC_OK ||
+	    (pool.loop = loop) == NULL ||
 	    (rc = xtc_proc_spawn(loop, service_proc, &pool, NULL, NULL)) !=
 		XTC_OK) {
 		fprintf(stderr, "sandbox: %s\n", xtc_strerror(rc));
