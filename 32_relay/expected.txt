@@ -1,0 +1,5 @@
+chatty: 40 of 40 lines relayed
+steady: 12 of 12 lines relayed
+quiet: 3 of 3 lines relayed
+spool: 55 appends, 524 bytes, stop requested by a wakeup
+OK
