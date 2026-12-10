@@ -79,6 +79,29 @@ sync_dir(const char *path)
 	return rc < 0 ? rc : XTC_OK;
 }
 
+/* Read or write all n bytes at off, re-issuing after a short transfer
+ * (the kernel may return fewer bytes than asked without an error, and
+ * the simulator does so on purpose).  Returns the bytes moved, fewer
+ * only at the end of the file, or the failing call's code. */
+static int
+full_io(int fd, void *buf, int n, int64_t off, int write)
+{
+	int done = 0, rc;
+
+	while (done < n) {
+		rc = write ? xtc_aio_pwrite(fd, (char *)buf + done,
+		                 (uint32_t)(n - done), off + done) :
+		             xtc_aio_pread(fd, (char *)buf + done,
+		                 (uint32_t)(n - done), off + done);
+		if (rc < 0)
+			return rc;
+		if (rc == 0)
+			break; /* the end of the file (a write never returns 0) */
+		done += rc;
+	}
+	return done;
+}
+
 int
 kv_open(struct kv *kv, const char *path)
 {
@@ -97,7 +120,7 @@ kv_open(struct kv *kv, const char *path)
 	/* Replay: each record in order, until the end or the first one
 	 * that does not check out (a write the crash cut short). */
 	for (;;) {
-		rc = xtc_aio_pread(kv->fd, r, KV_REC, kv->end);
+		rc = full_io(kv->fd, r, KV_REC, kv->end, 0);
 		if (rc < 0)
 			return rc;
 		if (rc < KV_REC)
@@ -127,9 +150,9 @@ kv_put(struct kv *kv, int key, uint64_t val)
 	put64(r + 8, val);
 	put64(r + 16, kv->seq + 1);
 	put64(r + 24, rec_sum(r));
-	rc = xtc_aio_pwrite(kv->fd, r, KV_REC, kv->end);
+	rc = full_io(kv->fd, r, KV_REC, kv->end, 1);
 	if (rc >= 0 && rc != KV_REC)
-		rc = XTC_E_IO; /* a short write: the record is not whole */
+		rc = XTC_E_IO;
 	if (rc < 0) {
 		kv->failed = 1;
 		return rc;

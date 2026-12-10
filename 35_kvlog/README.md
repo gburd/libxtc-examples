@@ -57,18 +57,36 @@ completion by a seeded latency (`xtc_sim_io_faults_enable`).  A nemesis
 proc stops the run at a seeded virtual time (`xtc_exec_stop`): that is
 the crash.  The seed also picks which fault classes are on, swarm
 style, so some seeds see one alone and others all at once: failing
-fsyncs (EIO), torn writes (`xtc_sim_io_corrupt_enable`), the engine's
-own `XTC_SIM_BUGGIFY` slow path (`xtc_sim_buggify_enable`), the fault
-point `xtc_sim_fault_point("kvlog.put.window")` yielding inside a put's
+fsyncs and opens (EIO), some of them taking effect before they fail
+(`xtc_sim_io_ns_eio_applied_enable`), torn writes
+(`xtc_sim_io_corrupt_enable`), a full disk (`xtc_sim_io_enospc_enable`),
+reads that return an older version of the bytes
+(`xtc_sim_io_stale_enable`), the engine's own `XTC_SIM_BUGGIFY` slow
+path (`xtc_sim_buggify_enable`), the fault point
+`xtc_sim_fault_point("kvlog.put.window")` yielding inside a put's
 write-to-fsync window (`xtc_sim_fault_points_enable`), and reordered
-completions (`xtc_sim_swizzle_enable`).  The writers draw their keys
-with `xtc_sim_rand`, the application's own stream, so adding a draw
-never moves the schedule.
+completions (`xtc_sim_swizzle_enable`).  The mix is drawn from the
+simulator's own streams: `xtc_sim_activate` seeds them without running
+anything, and `xtc_sim_deactivate` ends that.  The writers draw their
+keys with `xtc_sim_rand`, the application's stream, so adding a draw
+never moves the schedule, and now and then (`xtc_sim_fault`, a fresh
+draw per put) close and reopen their log mid-run: that replay must
+return every put so far.
+
+The simulator also rereads short: a read or write may move fewer bytes
+than asked without an error, as the kernel may.  The first version of
+`kv_open` took a short read as the end of the log and dropped every
+record after it; the DST sweep found that at seed 12, and `full_io` now
+re-issues the rest.
 
 After the run, `xtc_sim_io_ns_crash` applies the power cut: with the
 write-back model (`xtc_sim_io_wb_enable`) each file keeps only what its
 last fsync covered, and with the namespace model (`xtc_sim_io_ns_enable`)
-a create is undone unless its directory was fsynced since.  A second
+a create is undone unless its directory was fsynced since.  On some
+seeds the sector model (`xtc_sim_io_sector_crash_enable`) replaces the
+prefix: each 512-byte sector written since the last fsync survives on
+its own coin, as a device that reorders writes leaves it, and
+`xtc_sim_io_sector_reverted` counts what it put back.  A second
 simulated run reopens each log.  The check: the recovered table is
 exactly the table of the first N puts the writer attempted, and N
 covers every put it saw acknowledged.  N can exceed the acknowledged
@@ -78,9 +96,19 @@ the disk lies (it reports a full write and persists a prefix), so those
 seeds check only that nothing wrong comes back: the checksum stops the
 replay at the torn record.
 
-Every seed runs twice, and the two runs must agree on what was
-acknowledged and what was recovered.  A failing seed prints the command
-that replays it.
+Each run must end clean: `xtc_sim_check` holds, and in count mode
+(`xtc_sim_strict(0)`) `xtc_sim_nondeterminism_count` is 0, so nothing
+the run did read the real clock or the environment.  Each writer
+compares the simulator's fsync frontier for its fd
+(`xtc_sim_io_durable_end`) with the bytes it acknowledged.  Every seed
+runs twice, and the two runs must agree on what was acknowledged and
+what was recovered.  A failing seed prints the command that replays
+it.  After the sweep the harness prints what the fault classes did
+(window yields counted by `xtc_sim_fault_point_fires`, the store's one
+point by `xtc_sim_fault_points_seen`, buggify sites on by
+`xtc_sim_buggify_active_count`, sectors reverted, mid-run reopens) and
+fails if one never fired: a sweep that never reached a fault tested
+less than it claims.
 
 Two planted bugs prove the harness finds what it is for, the AGENTS.md
 "bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
