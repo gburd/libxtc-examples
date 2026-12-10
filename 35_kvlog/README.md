@@ -46,3 +46,54 @@ an injection point does, every time.  `kv_put` has
 - `xtc_inject_detach` removes each attachment, and
   `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
   point costs one atomic load, so the points stay in the shipped engine.
+
+## Crashing it on purpose: dst.c
+
+`dst.c` is the template for testing an engine the way libxtc tests
+itself.  Each seed is one run of two writer procs on two loops, under
+`xtc_sim_exec_run`: the simulator runs both loops on one thread in a
+seeded order, against a virtual clock, and delays every file
+completion by a seeded latency (`xtc_sim_io_faults_enable`).  A nemesis
+proc stops the run at a seeded virtual time (`xtc_exec_stop`): that is
+the crash.  The seed also picks which fault classes are on, swarm
+style, so some seeds see one alone and others all at once: failing
+fsyncs (EIO), torn writes (`xtc_sim_io_corrupt_enable`), the engine's
+own `XTC_SIM_BUGGIFY` slow path (`xtc_sim_buggify_enable`), the fault
+point `xtc_sim_fault_point("kvlog.put.window")` yielding inside a put's
+write-to-fsync window (`xtc_sim_fault_points_enable`), and reordered
+completions (`xtc_sim_swizzle_enable`).  The writers draw their keys
+with `xtc_sim_rand`, the application's own stream, so adding a draw
+never moves the schedule.
+
+After the run, `xtc_sim_io_ns_crash` applies the power cut: with the
+write-back model (`xtc_sim_io_wb_enable`) each file keeps only what its
+last fsync covered, and with the namespace model (`xtc_sim_io_ns_enable`)
+a create is undone unless its directory was fsynced since.  A second
+simulated run reopens each log.  The check: the recovered table is
+exactly the table of the first N puts the writer attempted, and N
+covers every put it saw acknowledged.  N can exceed the acknowledged
+count by one, a put whose fsync finished just before the crash and
+whose reply had not yet reached the writer.  On seeds with torn writes
+the disk lies (it reports a full write and persists a prefix), so those
+seeds check only that nothing wrong comes back: the checksum stops the
+replay at the torn record.
+
+Every seed runs twice, and the two runs must agree on what was
+acknowledged and what was recovered.  A failing seed prints the command
+that replays it.
+
+Two planted bugs prove the harness finds what it is for, the AGENTS.md
+"bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
+without its fsync; `XTC_DST_BUG(2)` creates the log without fsyncing its
+directory.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n`
+and requires a failing seed; both fail at seed 2.
+
+```sh
+make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test
+make XTC_SIM_BUILD=../../build_sim check-plant
+make XTC_SIM_BUILD=../../build_sim sweep SEEDS=20000
+```
+
+Each simulated fsync is a real fsync of the temporary directory, about
+0.2 s a seed on a laptop disk, so `make test` runs 40 seeds and the long
+sweep is `make sweep`.
