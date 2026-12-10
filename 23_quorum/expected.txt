@@ -1,0 +1,18 @@
+quorum: 3 replicas on 4 loops, replica 2 answers after 20 ms
+put k0=100 v1, 50 ms: ok
+put k1=200 v1, 50 ms: ok
+get k0: 100
+put k1=201 v2, 5 ms: resource temporarily unavailable, the slow replica did not answer in time
+put k2=300 v1, 50 ms: operation aborted, replica 0 was down
+get k2: 300, read repair wrote 1 replica
+get k1: 201
+compute class: 100 shares, latency bound 0 ns
+check: the late write landed on the slow replica too: ok
+check: the replica that was down was repaired by the read: ok
+check: the three checksums agree: ok
+check: the compute job yielded on its budget: ok
+check: the class ran and accrued virtual time: ok
+check: the yield budget reads back: ok
+check: the executor's policy reads back: ok
+check: no run went over the stall budget: ok
+check: the plain task saw its shard: ok
