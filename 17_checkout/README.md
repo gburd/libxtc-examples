@@ -1,6 +1,6 @@
 # 17_checkout -- a checkout service: saga, connection pool, request context
 
-`checkout.c` runs six orders through a checkout that spans three systems
+`checkout.c` runs seven orders through a checkout that spans three systems
 which cannot share a transaction: inventory, payments and shipping.  Each
 order is an `xtc_proc`; each checkout is an `xtc_saga`; the backend
 connections come from an `xtc_pool`; and the request's id, trace id and
@@ -24,10 +24,27 @@ order 1004 dave: 3 x widget to Antarctica: FAILED at ship (no carrier) after 3 c
   [8191422c] release 3 x widget
 ```
 
+The seventh fails at shipping too, and then its refund fails: the card
+was closed after the charge went through.  The saga keeps unwinding (the
+stock still goes back), returns `XTC_E_INTERNAL` instead of the step's
+code, and the order is reported for reconciliation by hand:
+
+```
+order 1007 grace: 1 x gadget to Antarctica: RECONCILE BY HAND: failed at ship (no carrier, invalid argument) after 3 of 4 steps
+  [5c37af3f] quote: 1 x gadget = $49.99
+  [5c37af3f] reserve 1 x gadget: ok
+  [5c37af3f] charge grace $49.99: ok
+  [5c37af3f] ship to Antarctica: no carrier serves it
+  [5c37af3f] refund grace $49.99: card closed, refund refused
+  [5c37af3f] release 1 x gadget
+```
+
 At the end the program checks the ledger: stock, balances, shipments,
-charges and refunds are what the successful orders alone imply, the pool
-reached its limit of two connections without exceeding it, four orders
-had to queue for a connection, and every connection came back.
+charges and refunds are what the outcomes imply (grace keeps her charge
+and gets her stock released), the pool reached its limit of two
+connections without exceeding it, five orders had to queue for a
+connection, and every connection came back (`xtc_pool_available` equals
+`xtc_pool_capacity`).
 `expected.txt` is the full output; `make check` in the libxtc build tree
 runs the program and diffs its output against it.
 
@@ -47,7 +64,18 @@ do not share a commit protocol.  The saga's steps are ordinary C:
 `xtc_saga_run` runs the steps in order on the order's own fiber.  When one
 fails it runs the compensations of the steps that completed, newest first,
 and returns the failing step's error code.  `xtc_saga_failed_step` names
-the step; the order reports it.  The last step has no compensation, and
+the step and `xtc_saga_n_completed` / `xtc_saga_n_steps` how far the order
+got; the order reports them.
+
+**When an undo fails.**  A compensation is an ordinary call to another
+system, and it can fail too.  `xtc_saga_run` then logs the failure to
+stderr, still runs the compensations further back (one broken undo must
+not leave the stock reserved as well), and returns `XTC_E_INTERNAL`
+whatever the step's code was.  `xtc_saga_compensate_failed` says that this
+happened and `xtc_saga_last_error` still gives the step's own code, so the
+order can say both "the shipment failed" and "the refund did not go
+through".  That order is the one a person has to look at; everything else
+the saga settled by itself.  The last step has no compensation, and
 that is correct: a compensation runs only when a later step fails.
 
 **A pool as a concurrency limit.**  The backend accepts two connections

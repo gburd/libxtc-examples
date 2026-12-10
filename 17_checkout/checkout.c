@@ -11,7 +11,10 @@
  * order is a saga (xtc_saga): quote, reserve stock, charge the card, book
  * the shipment.  When a step fails, the steps that already succeeded are
  * undone in reverse order (refund the card, release the stock) and the
- * order reports which step failed and why.
+ * order reports which step failed and why.  When an undo itself fails (a
+ * refund to a card that was closed meanwhile), the saga still runs the
+ * remaining undos and reports the order as needing reconciliation by
+ * hand, the one outcome a saga cannot settle on its own.
  *
  * Every step makes a round trip to the backend over a connection, and the
  * backend accepts only POOL_CONNS connections, fewer than the orders in
@@ -57,12 +60,16 @@ static const char *const sku_name[N_SKU] = { "widget", "gadget", "gizmo" };
 static const int sku_price[N_SKU] = { 1250, 4999, 89900 }; /* cents */
 static const int sku_stock0[N_SKU] = { 10, 4, 2 };
 
-enum customer { ALICE, BOB, CAROL, DAVE, ERIN, FRANK, N_CUSTOMER };
+enum customer { ALICE, BOB, CAROL, DAVE, ERIN, FRANK, GRACE, N_CUSTOMER };
 
 static const char *const cust_name[N_CUSTOMER] = { "alice", "bob", "carol",
-	"dave", "erin", "frank" };
+	"dave", "erin", "frank", "grace" };
 static const int cust_balance0[N_CUSTOMER] = { 100000, 20000, 50000, 30000,
-	5000, 100000 };
+	5000, 100000, 40000 };
+
+/* The card network refuses refunds to this customer's card: it was
+ * closed after the charge went through. */
+#define CARD_CLOSED GRACE
 
 /* Regions the shipping service has a carrier for. */
 static const char *const ship_regions[] = { "Boston", "Lisbon", "Osaka",
@@ -114,29 +121,36 @@ struct order {
 	int rc; /* xtc_saga_run's result */
 	int failed_step;
 	int completed;
+	int n_steps;     /* steps in the saga */
+	int step_rc;     /* the failing step's own code */
+	int stuck;       /* an undo failed: reconcile by hand */
+	int expect_stuck;
 	int pdict_left; /* entries left after the clear */
 	char log[LOG_CAP];
 	size_t loglen;
 };
 
-#define ORDER(i, c, k, q, to, ok, step)                                        \
+#define ORDER(i, c, k, q, to, ok, step, stuck)                                 \
 	{ .id = (i),                                                           \
 		.cust = (c),                                                   \
 		.sku = (k),                                                    \
 		.qty = (q),                                                    \
 		.ship_to = (to),                                               \
 		.expect_ok = (ok),                                             \
-		.expect_step = (step) }
+		.expect_step = (step),                                         \
+		.expect_stuck = (stuck) }
 
-/* The scenario: three orders go through, three fail at different steps,
- * so each failure unwinds a different prefix. */
+/* The scenario: three orders go through, four fail at different steps,
+ * so each failure unwinds a different prefix, and the last one's refund
+ * fails during the unwind. */
 static struct order orders[] = {
-	ORDER(1001, ALICE, SKU_WIDGET, 2, "Boston", 1, -1),
-	ORDER(1002, BOB, SKU_GADGET, 1, "Lisbon", 1, -1),
-	ORDER(1003, CAROL, SKU_GIZMO, 1, "Osaka", 0, STEP_CHARGE),
-	ORDER(1004, DAVE, SKU_WIDGET, 3, "Antarctica", 0, STEP_SHIP),
-	ORDER(1005, ERIN, SKU_WIDGET, 1, "Nairobi", 1, -1),
-	ORDER(1006, FRANK, SKU_GADGET, 5, "Toronto", 0, STEP_RESERVE),
+	ORDER(1001, ALICE, SKU_WIDGET, 2, "Boston", 1, -1, 0),
+	ORDER(1002, BOB, SKU_GADGET, 1, "Lisbon", 1, -1, 0),
+	ORDER(1003, CAROL, SKU_GIZMO, 1, "Osaka", 0, STEP_CHARGE, 0),
+	ORDER(1004, DAVE, SKU_WIDGET, 3, "Antarctica", 0, STEP_SHIP, 0),
+	ORDER(1005, ERIN, SKU_WIDGET, 1, "Nairobi", 1, -1, 0),
+	ORDER(1006, FRANK, SKU_GADGET, 5, "Toronto", 0, STEP_RESERVE, 0),
+	ORDER(1007, GRACE, SKU_GADGET, 1, "Antarctica", 0, STEP_SHIP, 1),
 };
 #define N_ORDERS ((int)(sizeof orders / sizeof orders[0]))
 
@@ -289,7 +303,8 @@ step_charge(void *arg)
 	return XTC_OK;
 }
 
-/* Compensation for step_charge: refund the charge. */
+/* Compensation for step_charge: refund the charge, or fail if the card
+ * network refuses the refund. */
 static int
 undo_charge(void *arg)
 {
@@ -297,6 +312,11 @@ undo_charge(void *arg)
 	char m[16];
 
 	db_roundtrip();
+	if (o->cust == CARD_CLOSED) {
+		trace("refund %s %s: card closed, refund refused",
+		    cust_name[o->cust], money(m, sizeof m, o->amount));
+		return XTC_E_IO;
+	}
 	be.balance[o->cust] += o->amount;
 	be.refunds++;
 	trace("refund %s %s", cust_name[o->cust],
@@ -397,9 +417,16 @@ order_proc(void *arg)
 	    (rc = build_saga(o, &saga)) != XTC_OK)
 		goto out;
 
+	/*
+	 * XTC_E_INTERNAL from the run means an undo failed as well; the
+	 * failing step's own code is then only in xtc_saga_last_error.
+	 */
 	rc = xtc_saga_run(saga);
 	o->failed_step = xtc_saga_failed_step(saga);
 	o->completed = xtc_saga_n_completed(saga);
+	o->n_steps = xtc_saga_n_steps(saga);
+	o->step_rc = xtc_saga_last_error(saga);
+	o->stuck = xtc_saga_compensate_failed(saga);
 
 out:
 	o->rc = rc;
@@ -436,15 +463,18 @@ report_order(const struct order *o)
 	if (o->rc == XTC_OK)
 		printf("OK\n");
 	else if (o->failed_step >= 0)
-		printf("FAILED at %s (%s) after %d completed step%s\n",
-		    step_name[o->failed_step], o->why, o->completed,
-		    o->completed == 1 ? "" : "s");
+		printf("%s at %s (%s, %s) after %d of %d steps\n",
+		    o->stuck ? "RECONCILE BY HAND: failed" : "FAILED",
+		    step_name[o->failed_step], o->why,
+		    xtc_strerror(o->step_rc), o->completed, o->n_steps);
 	else
 		printf("FAILED (%s)\n", xtc_strerror(o->rc));
 	fputs(o->log, stdout);
 
 	check((o->rc == XTC_OK) == o->expect_ok, "order outcome");
 	check(o->failed_step == o->expect_step, "failing step");
+	check(o->stuck == o->expect_stuck, "undo failure reported");
+	check(o->stuck == (o->rc == XTC_E_INTERNAL), "INTERNAL iff stuck");
 	check(o->pdict_left == 0, "request context cleared");
 }
 
@@ -455,7 +485,7 @@ static void
 check_ledger(void)
 {
 	int stock[N_SKU], balance[N_CUSTOMER];
-	int i, ok_orders = 0, refunds = 0, calls = 0;
+	int i, ok_orders = 0, refunds = 0, stuck = 0, calls = 0;
 
 	memcpy(stock, sku_stock0, sizeof stock);
 	memcpy(balance, cust_balance0, sizeof balance);
@@ -464,6 +494,10 @@ check_ledger(void)
 		if (o->expect_ok) {
 			ok_orders++;
 			stock[o->sku] -= o->qty;
+			balance[o->cust] -= sku_price[o->sku] * o->qty;
+		} else if (o->expect_stuck) {
+			/* Charged, never refunded; the stock went back. */
+			stuck++;
 			balance[o->cust] -= sku_price[o->sku] * o->qty;
 		} else if (o->expect_step > STEP_CHARGE) {
 			refunds++;
@@ -484,11 +518,13 @@ check_ledger(void)
 	check(memcmp(stock, be.stock, sizeof stock) == 0, "stock");
 	check(memcmp(balance, be.balance, sizeof balance) == 0, "balances");
 	check(be.shipments == ok_orders, "shipments");
-	check(be.charges == ok_orders + refunds, "charges");
+	check(be.charges == ok_orders + refunds + stuck, "charges");
 	check(be.refunds == refunds, "refunds");
 	check(peak_in_use == POOL_CONNS, "pool limit reached, not exceeded");
 	check(queued > 0, "some orders queued for a connection");
-	check(xtc_pool_available(pool) == POOL_CONNS, "every connection back");
+	check(xtc_pool_capacity(pool) == POOL_CONNS, "pool size");
+	check(xtc_pool_available(pool) == xtc_pool_capacity(pool),
+	    "every connection back");
 }
 
 int
@@ -501,8 +537,9 @@ main(int argc, char **argv)
 	if (argc > 1) {
 		printf("usage: %s\n"
 		       "Runs %d checkouts as sagas over %d pooled backend "
-		       "connections, two of them failing part way; prints each "
-		       "order's trace and exits 0 iff the ledger balances.\n",
+		       "connections, four of them failing part way (one with a "
+		       "refund that fails too); prints each order's trace and "
+		       "exits 0 iff the ledger balances.\n",
 		    argv[0], N_ORDERS, POOL_CONNS);
 		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
 	}
