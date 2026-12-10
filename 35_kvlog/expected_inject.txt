@@ -1,0 +1,8 @@
+ok: held at the point: the record is in the file, the put has not returned
+ok: released: the put completed
+ok: the failure is attached
+ok: a failed fsync fails the put, and the table does not take it
+ok: nothing attached any more
+ok: the next put succeeds
+ok: reopened: the failed put was overwritten, not replayed
+OK

@@ -21,17 +21,24 @@ LIBXTC_SIM = $(XTC_SIM_BUILD)/libxtc.a -pthread \
              $(call build_libs,$(XTC_SIM_BUILD))
 
 .PHONY: all test clean
-all: kvlog
+all: kvlog kvlog_inject
 
 kvlog: main.c kvlog.c kvlog.h $(XTC_BUILD)/libxtc.a
 	$(CC) $(CFLAGS) -I$(XTC_INC) -I$(XTC_BUILD) -o $@ main.c kvlog.c \
 	    $(LIBXTC)
 
-test: kvlog
+kvlog_inject: inject.c kvlog.c kvlog.h $(XTC_BUILD)/libxtc.a
+	$(CC) $(CFLAGS) -I$(XTC_INC) -I$(XTC_BUILD) -o $@ inject.c kvlog.c \
+	    $(LIBXTC)
+
+test: kvlog kvlog_inject
 	./kvlog > kvlog.out
 	diff -u expected.txt kvlog.out
+	./kvlog_inject > kvlog_inject.out
+	diff -u expected_inject.txt kvlog_inject.out
 	./kvlog --help >/dev/null
-	@rm -f kvlog.out
+	./kvlog_inject --help >/dev/null
+	@rm -f kvlog.out kvlog_inject.out
 
 clean:
-	rm -f kvlog kvlog.out
+	rm -f kvlog kvlog_inject kvlog_dst *.out

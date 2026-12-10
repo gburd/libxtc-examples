@@ -18,3 +18,26 @@ make XTC_BUILD=../../build_unix test       # from this directory
 
 `main.c` is the plain use: forty puts over sixteen keys, close, reopen,
 and the table must come back from the file alone.
+
+## Stopping it where it matters: inject.c
+
+The dangerous moment in `kv_put` is the window between writing the
+record and fsyncing it.  A random test almost never stops there;
+an injection point does, every time.  `kv_put` has
+`XTC_INJECTION_POINT("kvlog.put.before_sync")` in that window.
+
+- `xtc_inject_attach_wait` makes the point block until
+  `xtc_inject_wakeup`.  A controller thread waits for the record to
+  appear in the file, checks that the put has not returned, and
+  releases it.  So the file can hold a put nobody acknowledged, which is
+  why a client must retry a put that did not return and why the replay
+  owes nothing to a record past the last acknowledged one.
+- `kv_put` asks `xtc_inject_check("kvlog.put.fail_sync")` and, when a
+  test attached a callback there (`xtc_inject_attach`), triggers it
+  (`xtc_inject_trigger`) and fails the put with `XTC_E_SYS(EIO)` as a
+  failing disk would.  The test checks the put reports EIO
+  (`xtc_err_errno`), the table does not take the value, and the next put
+  overwrites the unacknowledged record instead of following it.
+- `xtc_inject_detach` removes each attachment, and
+  `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
+  point costs one atomic load, so the points stay in the shipped engine.
