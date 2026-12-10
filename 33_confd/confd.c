@@ -58,6 +58,19 @@
  * debug_alloc_audit on, the server checks at the end that each client
  * connection freed everything it allocated (xtc_alloc_audit).
  *
+ * THE LOG.  The server logs through an xtc_log ring it installs as the
+ * process default (xtc_log_swap_default, which hands back the logger it
+ * replaced so shutdown can put it back), so libxtc's own diagnostics go
+ * to the same place.  log_min_messages is the ring's floor: its
+ * on_change callback calls xtc_log_set_floor whenever the global value
+ * changes (the file, SET GLOBAL, a reload).  Records below the floor are
+ * dropped before they are formatted.  The ring is drained to stdout at
+ * quiet points; a burst bigger than the ring between two drains drops
+ * the oldest records and counts them (xtc_log_drop_count) instead of
+ * blocking the server.  A session's SET log_min_messages changes only
+ * that session's value, not the floor: the floor follows the global
+ * value, so the reporter client's SET to debug logs nothing extra.
+ *
  * The query path does not look settings up by name: it reads them
  * through xtc_cfg_ref handles resolved once at startup, which still
  * resolve through the bound session.
@@ -107,6 +120,67 @@ static const struct restart_setting restart[N_RESTART] = {
 	    0 },
 };
 
+/* The server's log ring and how many records it holds. */
+#define LOG_RING 8
+static xtc_log_t *server_log;
+
+/* The ring's sink: a drained record without its timestamp, which would
+ * make the output differ run to run. */
+static int
+log_sink(void *user, xtc_log_level_t lvl, const char *line, size_t len)
+{
+	const char *text = memchr(line, ']', len);
+
+	(void)user;
+	(void)lvl;
+	text = text != NULL ? text + 2 : line;
+	printf("log: %.*s", (int)(len - (size_t)(text - line)), text);
+	return 0;
+}
+
+/* log_min_messages: the global value is the server log's floor. */
+static void
+on_log_level(const char *name, const void *old_val, const void *new_val,
+    void *user)
+{
+	on_change(name, old_val, new_val, user);
+	(void)xtc_log_set_floor(server_log,
+	    (xtc_log_level_t)(XTC_LOG_DEBUG + *(const int *)new_val));
+}
+
+/* Create the log ring and make it the process default.  *prev gets the
+ * default it replaced.  Returns 0, or -1. */
+static int
+log_open(xtc_log_t **prev)
+{
+	xtc_log_opts_t o = XTC_LOG_OPTS_INIT;
+
+	o.ring_size = LOG_RING;
+	o.floor = XTC_LOG_INFO;
+	o.sink = log_sink;
+	if (xtc_log_create(&o, &server_log) != XTC_OK)
+		return -1;
+	return xtc_log_swap_default(server_log, prev) == XTC_OK ? 0 : -1;
+}
+
+/* Shutdown: a burst of records with the drain behind, then the last
+ * drain, then the old default back. */
+static void
+log_close(xtc_log_t *prev)
+{
+	xtc_log_t *mine;
+	int i;
+
+	for (i = 1; i <= LOG_RING + 4; i++)
+		xtc_logf(XTC_LOG_WARN, "terminating connection {} for shutdown",
+		    i);
+	(void)xtc_log_drain(server_log);
+	printf("log: %d records dropped (the ring holds %d)\n",
+	    xtc_log_drop_count(server_log), LOG_RING);
+	(void)xtc_log_swap_default(prev, &mine);
+	xtc_log_destroy(mine);
+}
+
 /* The file the server starts with.  Two lines are wrong on purpose. */
 static const char conf_text[] =
     "# confd.conf\n"
@@ -119,7 +193,7 @@ static const char conf_text[] =
     "max_connections = 200\n"
     "work_mem = 8388608            # 8 MiB, in bytes\n"
     "random_page_cost = 1.1\n"
-    "log_min_messages = warning\n"
+    "log_min_messages = info\n"
     "application_name = 'confd demo'\n"
     "fsync = on\n"
     "shared_buffers = 128MB        # not a setting this server has\n"
@@ -167,7 +241,7 @@ settings_register(void)
 	s[5].kind = XTC_CFG_BOOL;
 	s[5].dflt.d_bool = 1;
 	for (i = 0; i < 6; i++) {
-		s[i].on_change = on_change;
+		s[i].on_change = i == 3 ? on_log_level : on_change;
 		if (xtc_cfg_register(&s[i]) != XTC_OK)
 			return -1;
 	}
@@ -394,8 +468,11 @@ command(struct client *c, const char *line)
 		    line + 4);
 		rc = set(c->cfg, name, eq + 3);
 	}
-	if (rc != XTC_OK)
+	if (rc != XTC_OK) {
 		say(c, "  ERROR: %s\n", xtc_strerror(rc));
+		xtc_logf(XTC_LOG_ERROR, "{}: \"{}\": {}", c->name, line,
+		    xtc_strerror(rc));
+	}
 }
 
 /* One client connection: bind its session, run its script one command
@@ -409,10 +486,13 @@ client_proc(void *arg)
 	(void)xtc_cfg_session_bind(c->cfg);
 	if (xtc_cfg_session_current() != c->cfg)
 		failures++;
+	xtc_logf(XTC_LOG_INFO, "connection authorized: application_name={}",
+	    c->name);
 	for (i = 0; c->script[i] != NULL; i++) {
 		command(c, c->script[i]);
 		xtc_yield();
 	}
+	xtc_logf(XTC_LOG_DEBUG, "disconnection: application_name={}", c->name);
 	(void)xtc_cfg_session_bind(NULL);
 }
 
@@ -585,6 +665,8 @@ set_global(void)
 	(void)xtc_cfg_set_double("random_page_cost", 1.25);
 	(void)xtc_cfg_set_bool("fsync", 1);
 	(void)xtc_cfg_set_string("application_name", "confd (maintenance)");
+	(void)xtc_cfg_set_enum("log_min_messages", 0);
+	xtc_logf(XTC_LOG_DEBUG, "SET GLOBAL from the admin port");
 	rc = xtc_cfg_set_int("max_connections", 20000);
 	printf("  max_connections = 20000: %s\n", xtc_strerror(rc));
 	printf("  %d values applied\n", changes);
@@ -613,6 +695,7 @@ edit_and_reload(const char *path)
 		return -1;
 	reload_requested = 0;
 	printf("SIGHUP: reloading the file\n");
+	xtc_logf(XTC_LOG_INFO, "received SIGHUP, reloading configuration files");
 	changes = 0;
 	rc = xtc_cfg_reload();
 	printf("  %d lines applied, %d values applied\n", rc, changes);
@@ -664,6 +747,7 @@ int
 main(int argc, char **argv)
 {
 	const char *banner;
+	xtc_log_t *prev_log;
 	char path[512];
 	int applied, i;
 
@@ -674,7 +758,8 @@ main(int argc, char **argv)
 		    argv[0]);
 		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
 	}
-	if (settings_register() != 0 || conf_write(path, sizeof path) != 0) {
+	if (settings_register() != 0 || log_open(&prev_log) != 0 ||
+	    conf_write(path, sizeof path) != 0) {
 		fprintf(stderr, "confd: setup failed\n");
 		return 1;
 	}
@@ -699,15 +784,19 @@ main(int argc, char **argv)
 	}
 	for (i = 0; i < N_CLIENTS; i++)
 		fputs(clients[i].out, stdout);
+	(void)xtc_log_drain(server_log);
 	printf("after the sessions, globally:\n");
 	show("work_mem");
 	show("application_name");
 	set_global();
 	show("work_mem");
+	(void)xtc_log_drain(server_log);
 	if (edit_and_reload(path) != N_SETTINGS + N_RESTART - 1) {
 		fprintf(stderr, "confd: the reload failed\n");
 		failures++;
 	}
+	(void)xtc_log_drain(server_log);
+	log_close(prev_log);
 	(void)xtc_fs_unlink(path);
 	return applied == N_SETTINGS + N_RESTART - 1 && failures == 0 ? 0 : 1;
 }

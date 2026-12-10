@@ -119,3 +119,27 @@ client connects.  After the clients leave, `xtc_alloc_audit_proc_leaks`
 reports what each connection's process still has allocated: a SHOW that
 forgot to free its `xtc_cfg_get_string_copy` would show up here as one
 allocation left, and the program would exit 1.
+
+## The log, and log_min_messages as its floor
+
+The server logs through an `xtc_log` ring (`xtc_log_create`, eight
+records, a sink that prints each drained record without its
+timestamp).  It installs the ring as the process default with
+`xtc_log_swap_default`, which returns the logger it replaced, so
+libxtc's own diagnostics land in the same place and shutdown can put
+the old default back.  Records are written with `xtc_logf`.
+
+`log_min_messages` is the ring's floor: that setting's `on_change`
+callback calls `xtc_log_set_floor` whenever the global value changes,
+from the file, from SET GLOBAL (which lowers it to debug, so the admin
+port's DEBUG record appears), or from the reload (which raises it to
+warning).  A record below the floor is dropped before it is formatted.
+A session's `SET log_min_messages = debug` changes that session's value
+only: the floor follows the global value, so the reporter's DEBUG
+disconnection record is not logged.
+
+The ring is drained at quiet points with `xtc_log_drain`.  Shutdown
+logs twelve records with no drain in between; the ring keeps the newest
+eight, drops the four oldest, and `xtc_log_drop_count` says so.  A
+logger that blocked the server until its sink caught up is the
+alternative it does not take.
