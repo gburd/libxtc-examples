@@ -24,7 +24,11 @@
  * client also checks channel binding: both ends hash the server's
  * certificate (RFC 5929 tls-server-end-point, the input SCRAM-PLUS
  * uses) and the server compares the client's value with its own, which
- * proves no interceptor terminated TLS in between.  Each connection is an xtc_proc; every TLS wait parks
+ * proves no interceptor terminated TLS in between.
+ *
+ * A client that connects and never finishes its handshake (a port scan,
+ * a slowloris) costs one parked proc until the handshake deadline, then
+ * is dropped; nothing else on the loop waits for it.  Each connection is an xtc_proc; every TLS wait parks
  * that proc's fiber, so the loop keeps serving the other connections.
  *
  * Certificates: never commit one, not even a test key.  The program makes
@@ -91,6 +95,7 @@ struct front {
 	int listen_fd;
 	int port;
 	int dflt_conns; /* handshakes that kept the default */
+	int dropped;    /* handshakes past their deadline */
 };
 
 /* One accepted connection, owned by its conn proc. */
@@ -317,6 +322,26 @@ identify(xtc_tls_t *tls, const struct conn *c, char *buf, size_t cap)
 	    serial);
 }
 
+/*
+ * The access log.  It is handed only the connection's fd, the way a
+ * logging layer in a real server is, and finds the TLS session from it
+ * (xtc_tls_by_fd) rather than from a table of its own.  Version and
+ * cipher differ by backend, so the log goes to stderr.
+ */
+static void
+access_log(int fd, const char *who)
+{
+	xtc_tls_t *tls = xtc_tls_by_fd(fd);
+	const char *v, *c;
+
+	if (tls == NULL)
+		return;
+	v = xtc_tls_get_version(tls);
+	c = xtc_tls_get_cipher(tls);
+	fprintf(stderr, "tlsfront: %s %s %s (%d-bit)\n", who, v ? v : "?",
+	    c ? c : "?", xtc_tls_get_cipher_bits(tls));
+}
+
 /* The ALPN protocol the handshake chose, as a string ("-" for none). */
 static void
 alpn_of(xtc_tls_t *tls, char *buf, size_t cap)
@@ -377,6 +402,12 @@ conn_proc(void *arg)
 		 * Its text is the backend's own, so it goes to the log, and
 		 * the report says only that this was the reason.
 		 */
+		if (rc == XTC_E_AGAIN) {
+			printf("server: dropped a client that did not finish "
+			       "its handshake in time\n");
+			f->dropped++;
+			goto out;
+		}
 		why[0] = '\0';
 		(void)xtc_tls_get_verify_error(tls, &verr, why, sizeof why);
 		fprintf(stderr, "tlsfront: handshake failed: %s (%s)\n",
@@ -392,10 +423,7 @@ conn_proc(void *arg)
 		c->tenant->conns++;
 	else
 		f->dflt_conns++;
-	fprintf(stderr, "tlsfront: %s %s %s (%d-bit)\n", who,
-	    xtc_tls_get_version(tls) ? xtc_tls_get_version(tls) : "?",
-	    xtc_tls_get_cipher(tls) ? xtc_tls_get_cipher(tls) : "?",
-	    xtc_tls_get_cipher_bits(tls));
+	access_log(c->fd, who);
 	check(xtc_tls_get_cipher_bits(tls) >= 128, "a 128-bit cipher or better");
 	alpn_of(tls, proto, sizeof proto);
 	if (tls_read_line(tls, c->fd, line, sizeof line) != XTC_OK)
@@ -536,6 +564,26 @@ struct run {
 	xtc_pid_t listener;
 };
 
+/*
+ * A client that connects and sends nothing.  It holds the connection
+ * until the server gives up on it: the server's close shows as EOF.
+ */
+static void
+stalled_client(struct front *f)
+{
+	char b;
+	uint32_t rev;
+	int fd = -1;
+
+	if (xtc_net_dial_deadline(XTC_NET_INET, "127.0.0.1", f->port, NULL,
+		xtc_clock_mono() + IO_NS, &fd) != XTC_OK)
+		return;
+	(void)xtc_proc_wait_fd(fd, XTC_IO_READABLE | XTC_IO_HUP,
+	    2 * HANDSHAKE_NS, &rev);
+	check(recv(fd, &b, 1, 0) == 0, "the server closed the stalled client");
+	xtc_net_close(fd);
+}
+
 /* Run the scenarios one at a time, then stop the listener. */
 static void
 driver_proc(void *arg)
@@ -558,6 +606,8 @@ driver_proc(void *arg)
 	    "intruder refused");
 	check(f->tenants[T_ADMIN].conns == 2, "admin served two handshakes");
 	check(f->tenants[1].conns == 2, "beta served line/1 and echo/1");
+	stalled_client(f);
+	check(f->dropped == 1, "the stalled handshake was dropped");
 	(void)xtc_proc_wake(r->listener);
 }
 

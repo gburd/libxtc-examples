@@ -7,4 +7,5 @@ client admin.test: certificate CN=admin.test, line/1, reply 200 admin.test calle
 client admin.test: certificate CN=admin.test, line/1, reply 200 admin.test caller=anonymous
 server: refused a handshake for admin.test: client certificate did not verify
 client admin.test: refused
+server: dropped a client that did not finish its handshake in time
 OK
