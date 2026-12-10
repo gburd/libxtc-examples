@@ -1,0 +1,16 @@
+  lock order: tranche 2 was held when tranche 1 was taken, the reverse of an order seen before
+stats lock: held in shared mode: yes; exclusive try while shared: refused; released: yes; order inversions found: 1
+orders: 5 committed; the no-wait order for a row under stocktake took 3 tries and held nothing in between
+stock check: upgrade while a reader shares the row: timed out at the deadline; after it left: granted; downgraded to shared: yes
+deadlock: two transfers in opposite order; the detector aborted 1, the younger, which retried; both committed: yes
+failed client: died holding 1 lock; after failchk the next locker got the row at once: yes
+close of day: receipts reclaimed while the dashboard reader was still in its report: yes (receipts epoch advanced: yes)
+  bolt    on hand  441, shipped  55
+  nut     on hand  684, shipped 120
+  washer  on hand  840, shipped 160
+  gear    on hand   37, shipped   3
+catalog: version 2, gear now 1150 cents
+stats: 5 orders, 338 units, revenue 10579 cents
+lock manager: 29 acquires, 1 deadlock victims, 1 timed-out waits, 0 held now
+reclaim: 12 records retired, 12 freed
+OK
