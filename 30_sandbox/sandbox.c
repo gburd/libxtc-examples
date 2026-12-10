@@ -43,6 +43,16 @@
  * A monitor (xtc_xproc_monitor) reports the child's end as an ordinary
  * DOWN, after every message it sent.
  *
+ * Part 4, a preview renderer that lives as long as its session
+ * (xtc_xproc_spawn + xtc_xproc_link).  An interactive preview keeps a
+ * renderer process for one user's session.  The session proc forks it
+ * (xtc_xproc_spawn: a function pointer, no re-exec, so it starts fast)
+ * and LINKS to it, so a renderer crash reaches the session as an EXIT
+ * message (it traps exits) with the signal decoded.  The session also
+ * registers an at-exit hook (xtc_proc_at_exit) that destroys the
+ * renderer, so however the session ends (it returns, or the service
+ * kills it with xtc_exit_pid), its renderer process ends with it.
+ *
  * Output is deterministic and exit 0 iff every check holds.  POSIX only:
  * a forked worker and a descriptor sent over a socketpair have no
  * Windows equivalent with this code (xtc_osproc's argv path and
@@ -267,6 +277,7 @@ out:
 }
 
 static void thumbs(xtc_loop_t *loop);
+static void previews(xtc_loop_t *loop);
 
 /* The service's request loop: the documents an upload queue would hold. */
 static void
@@ -298,6 +309,7 @@ service_proc(void *arg)
 	check(convert_external("plain text export\n") == XTC_OK,
 	    "the external tool converts");
 	thumbs(p->loop);
+	previews(p->loop);
 }
 
 /* ---- the thumbnailer (part 3) ------------------------------------- */
@@ -390,6 +402,137 @@ make_image(int64_t len)
 		return -1;
 	}
 	return fd;
+}
+
+/* ---- the preview renderer (part 4) -------------------------------- */
+
+/* The renderer's root proc: render each request; a request "crash"
+ * takes the renderer down, as a bad scene file would. */
+static void
+render_root(void *arg)
+{
+	char *m;
+	size_t len;
+
+	(void)arg;
+	while (xtc_recv((void **)&m, &len, -1) == XTC_OK) {
+		if (len == 5 && memcmp(m, "crash", 5) == 0) {
+			xtc_free(m);
+			abort();
+		}
+		(void)xtc_xproc_parent_send(m, len); /* the "rendered" frame */
+		xtc_free(m);
+	}
+}
+
+/* One session.  arg: 1 = the scene crashes the renderer. */
+struct session {
+	xtc_loop_t *loop;
+	int crash;
+	long os_pid;    /* the renderer's pid, for the check after */
+	xtc_pid_t self;
+};
+
+/* The session's at-exit hook: terminate and reap its renderer. */
+static void
+session_end(void *arg)
+{
+	xtc_xproc_destroy(arg);
+}
+
+static void
+session_proc(void *arg)
+{
+	struct session *ss = arg;
+	xtc_xproc_t *r = NULL;
+	xtc_down_info_t down = XTC_DOWN_INFO_INIT;
+	char *m;
+	size_t len;
+
+	ss->self = xtc_self();
+	if (xtc_xproc_spawn(ss->loop, "render", render_root, NULL, 0, &r) !=
+		XTC_OK) {
+		printf("session: no renderer\n");
+		failures++;
+		return;
+	}
+	ss->os_pid = xtc_xproc_os_pid(r);
+	if (xtc_proc_at_exit(session_end, r) != XTC_OK) {
+		xtc_xproc_destroy(r);
+		failures++;
+		return;
+	}
+	(void)xtc_proc_trap_exit(1);
+	if (xtc_xproc_recv_from(r, XTC_PID_NONE, NULL) != XTC_OK ||
+	    xtc_xproc_link(r) != XTC_OK ||
+	    xtc_xproc_send(r, "frame 1", 7) != XTC_OK) {
+		failures++;
+		return;
+	}
+	if (xtc_recv((void **)&m, &len, 2000 * MS) == XTC_OK) {
+		printf("session: rendered %.*s\n", (int)len, m);
+		xtc_free(m);
+	}
+	if (!ss->crash) {
+		/* The user leaves; the session waits to be ended. */
+		(void)xtc_recv((void **)&m, &len, -1);
+		return;
+	}
+	(void)xtc_xproc_send(r, "crash", 5);
+	while (xtc_recv((void **)&m, &len, 2000 * MS) == XTC_OK) {
+		int is_exit = xtc_down_decode_ex(m, len, &down) == XTC_OK;
+		xtc_free(m);
+		if (is_exit)
+			break;
+	}
+	printf("session: renderer died (%s), session reports the error\n",
+	    down.kind == XTC_DOWN_KIND_SIGNAL && down.signal == SIGABRT ?
+		"SIGABRT" : "other");
+	check(down.kind == XTC_DOWN_KIND_SIGNAL, "the link reported the crash");
+}
+
+/* Is process `pid` gone (reaped or never ours)? */
+static int
+gone(long pid)
+{
+	return kill((pid_t)pid, 0) != 0;
+}
+
+/* Two sessions: one whose renderer crashes, one that is ended while
+ * its renderer is alive. */
+static void
+previews(xtc_loop_t *loop)
+{
+	struct session a = { loop, 1, -1, XTC_PID_NONE };
+	struct session b = { loop, 0, -1, XTC_PID_NONE };
+	uint64_t ref;
+	void *m;
+	size_t len;
+	int i;
+
+	if (xtc_proc_spawn_monitor(loop, session_proc, &a, NULL, NULL,
+		&ref) != XTC_OK ||
+	    xtc_recv(&m, &len, 5000 * MS) != XTC_OK)
+		failures++;
+	else
+		xtc_free(m);
+	if (xtc_proc_spawn_monitor(loop, session_proc, &b, NULL, NULL,
+		&ref) != XTC_OK) {
+		failures++;
+		return;
+	}
+	for (i = 0; i < 200 && b.os_pid <= 0; i++)
+		(void)xtc_proc_sleep(10 * MS);
+	(void)xtc_proc_sleep(100 * MS); /* let it render its first frame */
+	/* End the session: its at-exit hook ends the renderer process. */
+	(void)xtc_exit_pid(b.self, 9);
+	if (xtc_recv(&m, &len, 5000 * MS) == XTC_OK)
+		xtc_free(m);
+	for (i = 0; i < 300 && !gone(b.os_pid); i++)
+		(void)xtc_proc_sleep(10 * MS);
+	printf("session ended: its renderer process %s\n",
+	    gone(b.os_pid) ? "is gone" : "is STILL RUNNING");
+	check(gone(b.os_pid), "no renderer outlives its session");
 }
 
 /* The service side: start the thumbnailer, send three jobs, take three

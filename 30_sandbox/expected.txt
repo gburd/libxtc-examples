@@ -12,4 +12,8 @@ thumbnail 1: 100 bytes, first byte 0
 thumbnail 2: 256 bytes, first byte 0
 thumbnail 3: 10 bytes, first byte 0
 thumbnailer ended: clean exit
+session: rendered frame 1
+session: renderer died (SIGABRT), session reports the error
+session: rendered frame 1
+session ended: its renderer process is gone
 OK
