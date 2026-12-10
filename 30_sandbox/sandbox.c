@@ -30,6 +30,15 @@
  * document to it and reads the result back, and the exit status says
  * whether the tool succeeded.  Here the "tool" is sh(1) running tr(1).
  *
+ * Part 2b, a worker that needs a runtime inside (xtc_xproc_child_main).
+ * The archive expander waits on timers and its mailbox, so it needs a
+ * loop.  It runs as an xtc_osproc worker behind framed calls like the
+ * parser, but its body calls xtc_xproc_child_main, which stands a
+ * libxtc runtime up in the child and delivers each frame from the
+ * parent to its root proc's mailbox; the root answers each with
+ * xtc_xproc_parent_send, which the parent's xtc_osproc_call reads as
+ * the reply frame.
+ *
  * Part 3, a thumbnailer with its own runtime (xtc_xproc).  The image
  * tier runs in a child that is a whole libxtc program: its own loop,
  * procs and mailboxes.  The service starts it by entry name
@@ -279,6 +288,89 @@ out:
 static void thumbs(xtc_loop_t *loop);
 static void previews(xtc_loop_t *loop);
 
+/* ---- the archive expander (part 2b) ------------------------------ */
+
+/*
+ * The worker's root proc, inside the child's runtime.  An archive is a
+ * list of member sizes ("3 5 8"); expanding a member takes a moment (a
+ * decompressor), which the root waits out with xtc_proc_sleep, a timer
+ * on the child's own loop.  The answer goes back with
+ * xtc_xproc_parent_send, which the parent's xtc_osproc_call reads as
+ * its reply frame.
+ */
+static void
+expander_root(void *arg)
+{
+	char text[64], *req, *p, *end;
+	size_t len, n;
+	int members, total;
+	long v;
+
+	(void)arg;
+	while (xtc_recv((void **)&req, &len, -1) == XTC_OK) {
+		n = len < sizeof text - 1 ? len : sizeof text - 1;
+		memcpy(text, req, n);
+		text[n] = '\0';
+		xtc_free(req);
+		members = total = 0;
+		for (p = text; (v = strtol(p, &end, 10)), end != p; p = end) {
+			(void)xtc_proc_sleep((v % 7) * MS);
+			members++;
+			total += (int)v;
+		}
+		n = (size_t)snprintf(text, sizeof text, "%d members, %d bytes",
+		    members, total);
+		(void)xtc_xproc_parent_send(text, n);
+	}
+}
+
+/* The worker body: stand a libxtc runtime up in the child and run the
+ * root in it until the service closes the socket. */
+static int
+expander_main(int ctrl_fd, void *arg)
+{
+	return xtc_xproc_child_main(ctrl_fd, expander_root, arg);
+}
+
+/* Expand one archive in the expander worker. */
+static int
+expand(xtc_osproc_t *w, const char *archive)
+{
+	void *reply = NULL;
+	size_t n = 0;
+	int rc;
+
+	rc = xtc_osproc_call(w, archive, strlen(archive), &reply, &n,
+	    REPLY_MAX, 2000 * MS);
+	if (rc == XTC_OK) {
+		printf("expanded \"%s\": %.*s\n", archive, (int)n,
+		    (const char *)reply);
+		xtc_free(reply);
+	}
+	return rc;
+}
+
+/* Two archives through one expander worker, then close it. */
+static void
+expanders(void)
+{
+	xtc_osproc_t *w = NULL;
+	int status = -1;
+
+	if (xtc_osproc_isolated_spawn("expander", expander_main, NULL, &w) !=
+	    XTC_OK) {
+		failures++;
+		return;
+	}
+	check(expand(w, "3 5 8") == XTC_OK, "an archive expands");
+	check(expand(w, "13 21") == XTC_OK, "and another, on the same worker");
+	/* Closing the control socket ends the child's runtime cleanly. */
+	(void)xtc_osproc_signal(w, SIGTERM);
+	check(xtc_osproc_wait(w, &status, 3000 * MS) == XTC_OK,
+	    "the expander ended");
+	xtc_osproc_destroy(w);
+}
+
 /* The service's request loop: the documents an upload queue would hold. */
 static void
 service_proc(void *arg)
@@ -308,6 +400,7 @@ service_proc(void *arg)
 	    "two workers replaced: one crashed, one killed");
 	check(convert_external("plain text export\n") == XTC_OK,
 	    "the external tool converts");
+	expanders();
 	thumbs(p->loop);
 	previews(p->loop);
 }

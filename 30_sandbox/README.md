@@ -22,7 +22,7 @@ file, or loops forever on one, takes the whole service with it.  In a
 child process the same bug kills or wedges only the child.  The service
 notices (the call fails or times out), reaps it, and starts another.
 
-## sandbox.c: four ways to use a child process
+## sandbox.c: five ways to use a child process
 
 **A parser pool (`xtc_osproc`, a forked worker).**
 `xtc_osproc_isolated_spawn` forks a worker that runs `xtc_osproc_serve`, a
@@ -42,6 +42,16 @@ the service writes the document, half-closes, reads the result until EOF,
 and treats a nonzero exit status as a failure.  The child inherits no
 other descriptor of the service (the library closes every one at or above
 3 before the exec).
+
+**A worker with a runtime inside (`xtc_xproc_child_main`).**  The
+archive expander waits on timers and its mailbox, so it needs a loop, but
+it is still a request/reply worker.  Its `xtc_osproc_isolated_spawn` body
+calls `xtc_xproc_child_main`, which stands a libxtc runtime up in the
+child and delivers each frame the parent sends to the root proc's
+mailbox; the root answers with `xtc_xproc_parent_send`, which the
+parent's `xtc_osproc_call` reads as the reply.  Note that the root cannot
+spawn helper procs there: a proc has no public way to learn its own loop,
+and `xtc_xproc_child_main` makes the loop internally.
 
 **A thumbnailer that is a libxtc program (`xtc_xproc`).**  The image tier
 is a whole runtime in a child: its own loop, procs and mailboxes.  The

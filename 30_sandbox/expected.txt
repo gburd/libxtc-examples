@@ -7,6 +7,8 @@ conversion failed: timed out
   worker killed after overrunning its time
 converted: MEMO (1 word)
 converted by the external tool: PLAIN TEXT EXPORT
+expanded "3 5 8": 3 members, 16 bytes
+expanded "13 21": 2 members, 34 bytes
 thumbnailer started (a process of its own: yes)
 thumbnail 1: 100 bytes, first byte 0
 thumbnail 2: 256 bytes, first byte 0
