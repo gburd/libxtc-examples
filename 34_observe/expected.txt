@@ -1,0 +1,9 @@
+72 requests answered
+registry:
+  metric observe_worker_queue (family)
+  metric observe_request_seconds (family)
+  metric observe_in_flight (gauge)
+route get: 48 requests, 6 on the slow path
+route scan: 24 requests, 3 on the slow path
+in flight at the end: 0
+OK
