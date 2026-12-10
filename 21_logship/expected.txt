@@ -1,0 +1,27 @@
+logship: 3 handlers, 40 requests each, 14 record buffers
+page: h1 req 11: upstream 503
+page: h1 req 12: upstream 503
+page: h1 req 13: upstream 503
+page: h1 req 14: upstream 503
+page: h1 req 15: upstream 503
+page: h1 req 16: upstream 503
+page: h1 req 17: upstream 503
+page: h1 req 18: upstream 503
+page: h1 req 19: upstream 503
+page: h1 req 20: upstream 503
+page: h1 req 33: upstream 503
+debug produced 120, dropped at the source  67, at the sink  53
+info  produced  96, dropped at the source   0, at the sink  96
+warn  produced  13, dropped at the source   0, at the sink  13
+error produced  11, dropped at the source   0, at the sink  11
+records: 240 produced, 67 dropped, 173 shipped
+alerts: 11 raised, 11 paged, the dashboard saw 8 and missed 3
+backpressure: queue full 9 times, pool empty 10, the shipper waited for credit 31
+check: every record produced: ok
+check: every record kept is at the sink: ok
+check: debug records shipped after an error: ok
+check: each handler's records in order: ok
+check: every alert paged: ok
+check: the dashboard saw or counted every alert: ok
+check: the queue stayed within its bound: ok
+check: every record buffer returned: ok
