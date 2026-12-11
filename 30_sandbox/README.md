@@ -49,9 +49,10 @@ it is still a request/reply worker.  Its `xtc_osproc_isolated_spawn` body
 calls `xtc_xproc_child_main`, which stands a libxtc runtime up in the
 child and delivers each frame the parent sends to the root proc's
 mailbox; the root answers with `xtc_xproc_parent_send`, which the
-parent's `xtc_osproc_call` reads as the reply.  Note that the root cannot
-spawn helper procs there: a proc has no public way to learn its own loop,
-and `xtc_xproc_child_main` makes the loop internally.
+parent's `xtc_osproc_call` reads as the reply.  `xtc_xproc_child_main`
+makes the child's loop itself, so the root asks for it with
+`xtc_proc_loop` (the loop the calling fiber runs on) and expands an
+archive's members side by side, a helper proc each.
 
 **A thumbnailer that is a libxtc program (`xtc_xproc`).**  The image tier
 is a whole runtime in a child: its own loop, procs and mailboxes.  The
