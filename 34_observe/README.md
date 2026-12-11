@@ -1,0 +1,95 @@
+# 34_observe -- a small service, instrumented
+
+`observe.c` runs a request service on one loop (three clients, a front
+end, two workers, one request in eight on a slow path) and keeps the
+numbers an operator alerts on.
+
+```sh
+make XTC_BUILD=../../build_unix test       # from this directory
+```
+
+## Metrics
+
+- `observe_in_flight`, a gauge: `xtc_gauge_add` +1 when a client sends,
+  -1 when the worker replies.  At the end `xtc_gauge_read` must say 0: a
+  request that never got its reply shows up here.
+- `observe_request_seconds`, a labelled family of histograms with one
+  child per route (`{route="get"}`, `{route="scan"}`), from
+  `xtc_metric_family_hist`.  The bounds are fixed (1 to 64 ms), so a
+  dashboard can key on the `le` labels; the histograms record
+  nanoseconds and expose seconds through `hist_scale`.
+- `observe_worker_queue`, a family of gauges, one per worker
+  (`xtc_metric_family_gauge`): the front end adds one when it routes a
+  request, the worker takes one off when it starts it.
+
+Reading them back the way an exporter does: `xtc_metrics_iterate`
+walks the registry (two families and a gauge), and for each route
+`xtc_hist_iterate` walks the buckets, `xtc_hist_sum` gives the sum (so
+the mean is the sum over the count), and `xtc_hist_quantiles` gives the
+count from one merge of the per-CPU shards.  A fixed-bound histogram
+keeps counts and a sum only, so its quantiles are 0: choose the
+log-linear `xtc_hist_create` when the program itself needs a p99, and
+fixed bounds when a dashboard computes it from the buckets.
+
+The latencies are wall-clock, so the printed output does not show them:
+it shows the request counts and how many took the slow path, and the
+program checks that every slow request landed in a 4 ms or slower
+bucket (a fast one queued behind a slow one may land there too).
+
+## The timeline: xtc_tail
+
+A histogram says a request was slow, not what happened to it.  The
+service records its own events into libxtc's event ring next to the
+scheduler's: `xtc_tail_app(APP_START, id)` when a worker starts a
+request and `xtc_tail_app(APP_DONE, id)` when it finishes, with names
+for the dial9 viewer from `xtc_tail_app_name`.  It turns on the SCHED
+and APP sources with `xtc_tail_enable`, and empties the ring first with
+`xtc_tail_reset`.
+
+After the run it reads the ring with `xtc_tail_read` and checks, for
+the first slow request: the worker that started it started nothing
+else until it finished, and start to finish took at least the slow
+service time.  Before it trusts an absence ("started nothing else") it
+checks `xtc_tail_dropped` and `xtc_tail_count`: if the ring had
+wrapped, a missing event would prove nothing.
+
+`XTC_TAIL_ENABLE=all ./observe` turns on the MSG source as well, through
+`xtc_tail_from_env`, the zero-code switch for a deployed binary, and
+writes the ring to `observe.tail` with `xtc_tail_dump`;
+`tools/xtc-tail.py observe.tail` in libxtc prints it.
+
+Note that `XTC_TAIL_PARK` is not recorded for a park in
+`xtc_proc_sleep` (xtc_tail(3) lists the parks that are: mailbox,
+native aio, and `xtc_proc_wait_fd`), so the program marks the work with
+its own APP events rather than looking for the worker's park.
+
+## The causal chain: xtc_trace
+
+With `xtc_trace_enable(1)`, every send and receive is stamped with a
+hybrid logical clock, and a receive records the stamp of the send that
+caused it.  `xtc_trace_dump` hands the records back in HLC order.  The
+program follows the slow request by those cause links, not by who
+talks to whom: client 0's eighth send to the front end, the front end's
+receive whose cause is that stamp, its next send, the worker's receive
+of it, and the worker's reply.  Each hop's receive must be later than
+its send, and each send later than the receive before it.  The HLC
+keeps that order across loops and threads, which per-event wall-clock
+timestamps cannot.  `xtc_hlc_now` reads the clock; `xtc_trace_reset`
+empties the ring before the run.
+
+## The loop and the pool
+
+A service that looks idle can be a loop that stopped polling.  An admin
+process asks the runtime about every loop while the service is busy
+(`xtc_inspect_loops`: the procs homed on each, the tasks it has run),
+the way an admin endpoint would, and the program checks it saw the one
+loop and all seven procs.
+
+The end-of-run report ranks every request by id, CPU work it spreads
+over an `xtc_par` pool of three threads (the calling thread is worker 0).
+`xtc_par_stats` counts one dispatch and one chunk per item, and
+`xtc_inspect_pars` shows each worker of every live pool and how many
+chunks it ran.  A pool blocks the thread that calls `xtc_par_run`, so in
+a server the report runs off the loop: here it runs after the loop has
+stopped.  `xtc_par.h` is an experimental header, so the program names
+it in its own `#include` line.

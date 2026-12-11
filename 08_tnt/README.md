@@ -244,3 +244,18 @@ The layer itself lives in the library: `src/orc/tnt.c`,
 `src/inc/xtc_tnt.h`, `man/man3/xtc_tnt.3`; its tests live in
 `test/tnt/` (`test_tnt.c`, `test_tnt_xshard.c`, `test_tnt_zcopy.c`,
 `test_tnt_timer_stop.c`, `test_tnt_echo.sh`) and `test/sim/test_sim_tnt.c`.
+
+## The self-test
+
+`tnt_echo --self-test` checks the server with no port: a boot Isolate
+(`spec.boot_type`) makes a socketpair, spawns an `EchoConnection` on one
+end from inside the runtime (`xtc_tnt_spawn`, which runs the child's
+init at once on the same shard), and plays the client on the other.  It
+sends a greeting kept in its own struct (`xtc_tnt_io_send` reads the
+buffer when the turn commits, after the handler returns, so the buffer
+must live in the Isolate), receives the echo, formats its report in the
+shard's per-turn scratch arena (`xtc_tnt_scratch_arena`, reset before
+every handler call), and messages itself (`xtc_tnt_send`) to finish on
+its next turn, naming its shard (`xtc_tnt_shard_id`).  Closing its end
+ends the `EchoConnection`, whose recv sees end of file.  `make check`
+compares the output with `expected_self_test.txt`.

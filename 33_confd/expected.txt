@@ -1,0 +1,77 @@
+13 settings registered
+starting, application_name ''
+loaded the file: 12 lines applied, 2 skipped
+no confd.auto.conf: nothing to add
+SHOW max_connections: 200
+SHOW work_mem: 8388608
+SHOW random_page_cost: 1.1
+SHOW log_min_messages: info
+SHOW application_name: 'confd demo'
+SHOW fsync: on
+SHOW shared_buffers: unrecognized setting
+restart settings in force: fiber_stack_kb=128 fiber_stack_reclaim_kb=16 blocking_threads=4 io_workers_bound=8 io_workers_unbound=0 preempt_involuntary=0 debug_alloc_audit=1
+client psql:
+  psql> SET work_mem = 67108864
+  psql> SHOW work_mem
+  67108864 (source session)
+  psql> SELECT
+  SELECT [psql]: sort of 32 MiB in memory, index scan, fsync on, 200 connections allowed
+  psql> BEGIN
+  psql> SET random_page_cost = 1.5
+  psql> SET fsync = off
+  psql> ROLLBACK
+  psql> SHOW fsync
+  on (source default)
+  psql> RESET work_mem
+  psql> SHOW work_mem
+  8388608 (source default)
+  psql: 0 allocations left, 0 bytes
+client reporter:
+  reporter> SHOW work_mem
+  8388608 (source default)
+  reporter> BEGIN
+  reporter> SET log_min_messages = debug
+  reporter> SET max_connections = 50
+  reporter> COMMIT
+  reporter> SHOW log_min_messages
+  debug (source session)
+  reporter> DEBUG DUMP
+  runtime dump written; it lists psql and reporter
+  reporter> SET max_connections = 0
+  ERROR: numeric out of range
+  reporter> SET application_name = 'nightly report'
+  reporter> SHOW application_name
+  'nightly report' (source session)
+  reporter> SELECT
+  SELECT [nightly report]: sort of 32 MiB on disk, index scan, fsync on, 50 connections allowed
+  reporter: 0 allocations left, 0 bytes
+log: INFO  connection authorized: application_name=psql
+log: INFO  connection authorized: application_name=reporter
+log: ERROR reporter: "SET max_connections = 0": numeric out of range
+after the sessions, globally:
+SHOW work_mem: 8388608
+SHOW application_name: 'confd demo'
+admin: SET GLOBAL
+  max_connections = 20000: numeric out of range
+  6 values applied
+SHOW work_mem: 33554432
+log: DEBUG SET GLOBAL from the admin port
+SIGHUP: reloading the file
+  12 lines applied, 12 values applied
+  parameter "fiber_stack_kb" cannot be changed without restarting the server
+  parameter "max_connections" changed to 200
+  parameter "work_mem" changed to 16777216
+  parameter "random_page_cost" changed to 4
+  parameter "log_min_messages" changed to warning
+  parameter "application_name" changed to 'confd demo'
+  parameter "fsync" changed to off
+log: INFO  received SIGHUP, reloading configuration files
+log: WARN  terminating connection 5 for shutdown
+log: WARN  terminating connection 6 for shutdown
+log: WARN  terminating connection 7 for shutdown
+log: WARN  terminating connection 8 for shutdown
+log: WARN  terminating connection 9 for shutdown
+log: WARN  terminating connection 10 for shutdown
+log: WARN  terminating connection 11 for shutdown
+log: WARN  terminating connection 12 for shutdown
+log: 4 records dropped (the ring holds 8)

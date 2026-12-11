@@ -1,0 +1,127 @@
+# 35_kvlog -- a crash-safe key-value log, and how to test one
+
+`kvlog.c` is a small storage engine: an append-only file of fixed-size
+records (key, value, sequence number, checksum) and an in-memory table
+of each key's latest value.  `kv_put` appends a record and fsyncs it
+before it returns, so a put that returned `XTC_OK` survives a crash.
+`kv_open` replays the file and stops at the first record whose checksum
+or sequence number does not check out: that is where a crash cut a
+write short, and nothing after it was acknowledged.
+
+Every file call is an `xtc_aio_*` call from a proc, so the same engine
+runs on a real loop (`main.c`) and under the deterministic simulator
+(`dst.c`), which decides when each call completes and whether it fails.
+
+```sh
+make XTC_BUILD=../../build_unix test       # from this directory
+```
+
+`main.c` is the plain use: forty puts over sixteen keys, close, reopen,
+and the table must come back from the file alone.
+
+## Stopping it where it matters: inject.c
+
+The dangerous moment in `kv_put` is the window between writing the
+record and fsyncing it.  A random test almost never stops there;
+an injection point does, every time.  `kv_put` has
+`XTC_INJECTION_POINT("kvlog.put.before_sync")` in that window.
+
+- `xtc_inject_attach_wait` makes the point block until
+  `xtc_inject_wakeup`.  A controller thread waits for the record to
+  appear in the file, checks that the put has not returned, and
+  releases it.  So the file can hold a put nobody acknowledged, which is
+  why a client must retry a put that did not return and why the replay
+  owes nothing to a record past the last acknowledged one.
+- `kv_put` asks `xtc_inject_check("kvlog.put.fail_sync")` and, when a
+  test attached a callback there (`xtc_inject_attach`), triggers it
+  (`xtc_inject_trigger`) and fails the put with `XTC_E_SYS(EIO)` as a
+  failing disk would.  The test checks the put reports EIO
+  (`xtc_err_errno`), the table does not take the value, and the store
+  refuses further puts until it is reopened: after a failed fsync the
+  kernel may have dropped the dirty pages, so a retried fsync can
+  succeed without writing them (PostgreSQL's "fsyncgate").  The reopen
+  replays what actually survived: both acknowledged puts, and possibly
+  the failed one, whose write reached the file before the fsync failed.
+  A client that did not get `XTC_OK` must not assume either way.
+- `xtc_inject_detach` removes each attachment, and
+  `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
+  point costs one atomic load, so the points stay in the shipped engine.
+
+## Crashing it on purpose: dst.c
+
+`dst.c` is the template for testing an engine the way libxtc tests
+itself.  Each seed is one run of two writer procs on two loops, under
+`xtc_sim_exec_run`: the simulator runs both loops on one thread in a
+seeded order, against a virtual clock, and delays every file
+completion by a seeded latency (`xtc_sim_io_faults_enable`).  A nemesis
+proc stops the run at a seeded virtual time (`xtc_exec_stop`): that is
+the crash.  The seed also picks which fault classes are on, swarm
+style, so some seeds see one alone and others all at once: failing
+fsyncs and opens (EIO), some of them taking effect before they fail
+(`xtc_sim_io_ns_eio_applied_enable`), torn writes
+(`xtc_sim_io_corrupt_enable`), a full disk (`xtc_sim_io_enospc_enable`),
+reads that return an older version of the bytes
+(`xtc_sim_io_stale_enable`), the engine's own `XTC_SIM_BUGGIFY` slow
+path (`xtc_sim_buggify_enable`), the fault point
+`xtc_sim_fault_point("kvlog.put.window")` yielding inside a put's
+write-to-fsync window (`xtc_sim_fault_points_enable`), and reordered
+completions (`xtc_sim_swizzle_enable`).  The mix is drawn from the
+simulator's own streams: `xtc_sim_activate` seeds them without running
+anything, and `xtc_sim_deactivate` ends that.  The writers draw their
+keys with `xtc_sim_rand`, the application's stream, so adding a draw
+never moves the schedule, and now and then (`xtc_sim_fault`, a fresh
+draw per put) close and reopen their log mid-run: that replay must
+return every put so far.
+
+The simulator also rereads short: a read or write may move fewer bytes
+than asked without an error, as the kernel may.  The first version of
+`kv_open` took a short read as the end of the log and dropped every
+record after it; the DST sweep found that at seed 12, and `full_io` now
+re-issues the rest.
+
+After the run, `xtc_sim_io_ns_crash` applies the power cut: with the
+write-back model (`xtc_sim_io_wb_enable`) each file keeps only what its
+last fsync covered, and with the namespace model (`xtc_sim_io_ns_enable`)
+a create is undone unless its directory was fsynced since.  On some
+seeds the sector model (`xtc_sim_io_sector_crash_enable`) replaces the
+prefix: each 512-byte sector written since the last fsync survives on
+its own coin, as a device that reorders writes leaves it, and
+`xtc_sim_io_sector_reverted` counts what it put back.  A second
+simulated run reopens each log.  The check: the recovered table is
+exactly the table of the first N puts the writer attempted, and N
+covers every put it saw acknowledged.  N can exceed the acknowledged
+count by one, a put whose fsync finished just before the crash and
+whose reply had not yet reached the writer.  On seeds with torn writes
+the disk lies (it reports a full write and persists a prefix), so those
+seeds check only that nothing wrong comes back: the checksum stops the
+replay at the torn record.
+
+Each run must end clean: `xtc_sim_check` holds, and in count mode
+(`xtc_sim_strict(0)`) `xtc_sim_nondeterminism_count` is 0, so nothing
+the run did read the real clock or the environment.  Each writer
+compares the simulator's fsync frontier for its fd
+(`xtc_sim_io_durable_end`) with the bytes it acknowledged.  Every seed
+runs twice, and the two runs must agree on what was acknowledged and
+what was recovered.  A failing seed prints the command that replays
+it.  After the sweep the harness prints what the fault classes did
+(window yields counted by `xtc_sim_fault_point_fires`, the store's one
+point by `xtc_sim_fault_points_seen`, buggify sites on by
+`xtc_sim_buggify_active_count`, sectors reverted, mid-run reopens) and
+fails if one never fired: a sweep that never reached a fault tested
+less than it claims.
+
+Two planted bugs prove the harness finds what it is for, the AGENTS.md
+"bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
+without its fsync; `XTC_DST_BUG(2)` creates the log without fsyncing its
+directory.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n`
+and requires a failing seed; both fail at seed 2.
+
+```sh
+make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test
+make XTC_SIM_BUILD=../../build_sim check-plant
+make XTC_SIM_BUILD=../../build_sim sweep SEEDS=20000
+```
+
+Each simulated fsync is a real fsync of the temporary directory, about
+0.2 s a seed on a laptop disk, so `make test` runs 40 seeds and the long
+sweep is `make sweep`.
