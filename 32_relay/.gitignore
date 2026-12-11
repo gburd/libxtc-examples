@@ -1,0 +1,7 @@
+relay
+relay.out
+*.o
+core
+core.*
+*.core
+vgcore.*

@@ -31,7 +31,7 @@ redis-cli -p 16379 GET hello
 
 ## What's supported
 
-37 commands across the major Redis data types:
+38 commands across the major Redis data types:
 
 | Category | Commands |
 |---|---|
@@ -39,7 +39,7 @@ redis-cli -p 16379 GET hello
 | Keys | EXPIRE, TTL, KEYS, FLUSHDB, DBSIZE |
 | Lists | LPUSH, RPUSH, LPOP, RPOP, LLEN, LRANGE |
 | Hashes | HSET, HGET, HDEL, HKEYS, HVALS, HGETALL, HLEN |
-| Pub/Sub | SUBSCRIBE, UNSUBSCRIBE, PUBLISH |
+| Pub/Sub | SUBSCRIBE, UNSUBSCRIBE, PUBLISH, PUBSUB NUMSUB |
 | Connection | PING, ECHO, QUIT, AUTH, SELECT |
 | Admin | INFO, COMMAND, CLUSTER NODES |
 
@@ -52,7 +52,8 @@ duplicate-key registry `xtc_reg_put`): SUBSCRIBE joins the
 connection's pid to a channel group, PUBLISH fans a RESP push frame out
 to every subscriber's mailbox (which the connection proc appends to its
 socket), and a closing connection calls `xtc_reg_drop_pid` to leave every
-channel it joined.  See the pubsub walkthrough in the docs example page.
+channel it joined.  PUBSUB NUMSUB reports each channel group's size
+(`xtc_pg_count`).  See the pubsub walkthrough in the docs example page.
 
 ## What's NOT supported (deliberately)
 

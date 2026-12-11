@@ -1,0 +1,9 @@
+sandbox
+sandbox.out
+*.o
+core
+core.*
+*.core
+vgcore.*
+ocrd
+ocrd.out
