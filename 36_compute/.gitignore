@@ -1,3 +1,7 @@
 offload
 batch
+compute_dst
+compute_plant1
 *.out
+*.want
+*.got

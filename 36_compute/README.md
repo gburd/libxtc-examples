@@ -113,3 +113,41 @@ It needs a libxtc configured `--enable-sched-policy`; elsewhere the
 batch calls return `XTC_E_NOSYS` and the program says so and exits 0.
 How many preemptions happen depends on the timing, so `-v` prints the
 counters and the checked output does not.
+
+## Testing it under the simulator: dst.c
+
+A simulation runs every loop on one thread against a virtual clock, so
+a real thread doing work (offload.c's compute thread, a GPU runtime's
+callback thread) is outside it.  `dst.c` brings that work in without
+letting the thread's real timing leak into the run:
+
+- `xtc_sim_external_begin`, called on the fiber that hands a job to the
+  thread, fixes when the completion is delivered: now plus a seeded
+  delay.  The thread calls `xtc_sim_external_complete` when it is done;
+  at the due time the simulator waits for that, in real time, and runs
+  the delivery function, which sends the answer to the fiber.  Lane 0
+  keeps deliveries in submission order, as a device queue would.
+  Outside a run, begin stores NULL and complete delivers at once, so the
+  compute thread's code is the production code.
+- `xtc_sim_fd_ready_at` makes a pipe the run owns ready at a seeded
+  virtual time (`xtc_sim_rand`): a simulated device's fence, which the
+  fiber waits on with `xtc_accel_wait_fence`, as on a real sync_file.
+- A nemesis cuts the network from the submitter's loop to the
+  monitor's for a seeded window (`xtc_sim_partition_set`); a forward
+  then fails with `XTC_E_AGAIN`, and the submitter keeps it and resends
+  until it gets through.
+
+Checked per seed: every job answered exactly once, lane 0 in order,
+every forward at the monitor, and the second run of the seed identical.
+The resend loop has a deadline, and before any run the harness checks
+it by moving the virtual clock by hand: `xtc_sim_clock_enable` makes
+`xtc_clock_mono` read it, `xtc_sim_clock_advance` moves it past the
+deadline, `xtc_sim_clock_set` puts it back, and `xtc_sim_clock_disable`
+returns the real clock.  No waiting, and the check is exact.
+
+Planted bug 1 drops the lane; `make check-plant` requires the order
+check to fail, and it does at seed 1.
+
+```sh
+make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test
+```
