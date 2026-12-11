@@ -20,6 +20,7 @@
  *      simple; the work still shares the loop's core.
  *   2. ON A PINNED COMPUTE THREAD.  A plain OS thread placed on its own
  *      CPU (xtc_topology lists the CPUs this process may use;
+ *      xtc_cpu_quota says whether a CPU quota makes pinning pointless;
  *      xtc_thread_set_cpus pins; xtc_thread_set_qos asks the system not
  *      to throttle it where the platform can) waits for work and for a
  *      stop signal in one call (xtc_thrd_wait over an fd and an
@@ -279,16 +280,22 @@ static xtc_notify_t *stop_note;
 static int pinned_cpu = -1;
 
 /* Pin the calling thread to the last usable CPU, and ask for the
- * performance class.  Returns the CPU, or -1 where the platform cannot. */
+ * performance class.  Returns the CPU, or -1 where the platform cannot
+ * or where pinning would be wrong.  Under a CPU quota smaller than the
+ * list (a container given 4 CPUs of time on a 48-CPU host) the kernel
+ * may run the thread on any listed CPU, and a pin only takes that
+ * choice away, so the thread stays unpinned. */
 static int
 pin_self(void)
 {
 	xtc_topo_cpu_t cpus[256];
-	int n, cpu;
+	int n, cpu, quota = 0;
 
 	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
 	n = xtc_topology(cpus, 256);
 	if (n <= 0)
+		return -1;
+	if (xtc_cpu_quota(&quota) == XTC_OK && quota > 0 && quota < n)
 		return -1;
 	if (n > 256)
 		n = 256;

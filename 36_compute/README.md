@@ -51,6 +51,9 @@ this process may use, `xtc_thread_set_cpus` pins to one, and
 `xtc_thread_set_qos(XTC_QOS_PERFORMANCE)` asks the system not to
 throttle it where the platform has a per-thread class (Windows and
 macOS; elsewhere it is `XTC_E_NOSYS` and pinning is the placement).
+Under a CPU quota smaller than that list (`xtc_cpu_quota`: a container
+given 4 CPUs of time on a 48-CPU host) the thread stays unpinned, since
+the kernel may run it on any listed CPU and a pin only removes choices.
 The thread waits for work and for the stop signal in one call,
 `xtc_thrd_wait` over a pipe and an `xtc_notify`, and completes each job
 by writing a second pipe, the shape of a device's completion fence.
