@@ -1,0 +1,3 @@
+self-test: echoed 14 bytes: ok
+self-test: the client ran on shard 0
+self-test: OK

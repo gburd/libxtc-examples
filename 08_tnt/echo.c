@@ -12,6 +12,16 @@
  *	done.  A listener proc accepts and spawns one EchoConnection
  *	Isolate per accepted connection (round-robin across shards).
  *
+ *	--self-test checks the server without a port: a boot Isolate
+ *	(spec.boot_type) makes a socketpair, spawns an EchoConnection on
+ *	one end from inside the runtime (xtc_tnt_spawn), and plays the
+ *	client on the other: it sends a greeting held in its own struct
+ *	(xtc_tnt_io_send, which reads the buffer at commit time, so it must
+ *	live in the Isolate), receives the echo, formats its report in the
+ *	per-turn scratch arena (xtc_tnt_scratch_arena), and messages itself
+ *	(xtc_tnt_send) to finish on its next turn, naming the shard it ran
+ *	on (xtc_tnt_shard_id).
+ *
  *	Compare the Odin original:
  *
  *	    echo_init :: proc(self_raw, args, ctx) -> Effect {
@@ -173,6 +183,92 @@ listener_proc(void *arg)
 	}
 }
 
+
+/* ---- --self-test: a client Isolate against one EchoConnection ----- */
+
+#define CHECK_TYPE 1
+#define TAG_FINISH (XTC_TNT_USER_TAG_BASE + 1)
+
+static const char greeting[] = "hello, isolate";
+
+typedef struct check_conn {
+	int fd;                 /* the client end */
+	int peer_fd;            /* the EchoConnection's end */
+	char out[32];           /* the greeting, read at commit time */
+	int ok;
+} check_conn_t;
+
+static int g_self_test_ok;
+
+static xtc_tnt_transition_t
+check_init(void *self_raw, const void *args, size_t args_size)
+{
+	check_conn_t *self = xtc_tnt_self_as(check_conn_t, self_raw);
+	xtc_tnt_handle_t echo;
+	echo_args_t ea;
+	int sv[2];
+
+	(void)args;
+	(void)args_size;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+		return xtc_tnt_transition_to_crash(XTC_TNT_FAULT_INIT_FAILED);
+	(void)xtc_net_setnonblock(sv[0]);
+	(void)xtc_net_setnonblock(sv[1]);
+	self->fd = sv[0];
+	self->peer_fd = sv[1];
+	ea.client_fd = sv[1];
+	if (xtc_tnt_spawn(ECHO_TYPE, &ea, sizeof ea, &echo) !=
+	    XTC_TNT_SPAWN_OK)
+		return xtc_tnt_transition_to_crash(XTC_TNT_FAULT_SPAWN_FAILED);
+	memcpy(self->out, greeting, sizeof greeting);
+	if (xtc_tnt_io_send(self->fd, self->out, sizeof greeting - 1) !=
+	    XTC_TNT_IO_OK)
+		return xtc_tnt_transition_to_crash(XTC_TNT_FAULT_INIT_FAILED);
+	return XTC_TNT_TRANSITION_WAIT_IO;
+}
+
+static xtc_tnt_transition_t
+check_handler(void *self_raw, xtc_tnt_message_t *msg)
+{
+	check_conn_t *self = xtc_tnt_self_as(check_conn_t, self_raw);
+	char *line;
+	uint8_t shard;
+
+	switch (msg->tag) {
+	case XTC_TNT_IO_TAG_SEND_COMPLETE:
+		(void)xtc_tnt_submit_recv(self->fd);
+		return XTC_TNT_TRANSITION_WAIT_IO;
+	case XTC_TNT_IO_TAG_RECV_COMPLETE:
+		self->ok = msg->body.io.result == (int)sizeof greeting - 1 &&
+		    memcmp(msg->body.io.buffer, greeting,
+		        sizeof greeting - 1) == 0;
+		/* A per-turn temporary: the arena resets after this handler. */
+		line = xtc_tnt_scratch_arena(96);
+		if (line != NULL) {
+			(void)snprintf(line, 96, "self-test: echoed %d bytes: %s",
+			    (int)msg->body.io.result, self->ok ? "ok" : "WRONG");
+			printf("%s\n", line);
+		}
+		/* Finish on the next turn, as a message to this Isolate. */
+		shard = xtc_tnt_shard_id();
+		(void)xtc_tnt_send(xtc_tnt_self(), TAG_FINISH, &shard,
+		    sizeof shard);
+		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
+	case TAG_FINISH:
+		printf("self-test: the client ran on shard %u\n",
+		    (unsigned)*xtc_tnt_payload_as(uint8_t, msg));
+		(void)xtc_tnt_submit_close(self->fd);
+		return XTC_TNT_TRANSITION_WAIT_IO;
+	case XTC_TNT_IO_TAG_CLOSE_COMPLETE:
+		/* Closing our end ends the EchoConnection: its recv sees 0. */
+		g_self_test_ok = self->ok;
+		xtc_tnt_stop();
+		return XTC_TNT_TRANSITION_DONE;
+	default:
+		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
+	}
+}
+
 /* ---- Spec --------------------------------------------------------- */
 
 static const xtc_tnt_type_t echo_types[] = {
@@ -186,6 +282,17 @@ static const xtc_tnt_type_t echo_types[] = {
 		.budget_weight = 256,
 		.init_fn = echo_init,
 		.handler_fn = echo_handler,
+	},
+	{
+		.id = CHECK_TYPE,
+		.name = "SelfTestClient",
+		.slot_count = 1,
+		.stride = sizeof(check_conn_t),
+		.working_memory_size = 0,
+		.mailbox_capacity = 4,
+		.budget_weight = 1,
+		.init_fn = check_init,
+		.handler_fn = check_handler,
 	},
 };
 
@@ -235,6 +342,7 @@ usage(FILE *fp, const char *prog)
 	    "\n"
 	    "  -p, --port=PORT      listen port, 1..65535 (default 7777)\n"
 	    "  -s, --shards=N       shard count, 1..8 (default 1)\n"
+	    "      --self-test      check the echo over a socketpair, no port\n"
 	    "      --help           show this help and exit\n"
 	    "\n"
 	    "PORT and SHARDS may also be given positionally.  Stop with\n"
@@ -260,14 +368,17 @@ parse_range(const char *what, const char *s, long lo, long hi)
 	return v;
 }
 
+static int g_self_test;
+
 /* 0 = run, 1 = --help shown, -1 = bad arguments (usage on stderr). */
 static int
 parse_args(int argc, char **argv, int *port, int *shards)
 {
-	enum { OPT_HELP = 1000 };
+	enum { OPT_HELP = 1000, OPT_SELF_TEST };
 	static const struct option longopts[] = {
 		{ "port",   required_argument, NULL, 'p' },
 		{ "shards", required_argument, NULL, 's' },
+		{ "self-test", no_argument,    NULL, OPT_SELF_TEST },
 		{ "help",   no_argument,       NULL, OPT_HELP },
 		{ NULL, 0, NULL, 0 }
 	};
@@ -289,6 +400,9 @@ parse_args(int argc, char **argv, int *port, int *shards)
 		case OPT_HELP:
 			usage(stdout, argv[0]);
 			return 1;
+		case OPT_SELF_TEST:
+			g_self_test = 1;
+			break;
 		default:
 			usage(stderr, argv[0]);
 			return -1;
@@ -327,6 +441,23 @@ main(int argc, char **argv)
 
 	xtc_atomic_store_i32(&g_next_shard, 0, xtc_mo_relaxed);
 	xtc_atomic_store_i32(&g_shutdown, 0, xtc_mo_relaxed);
+
+	if (g_self_test) {
+		/* The client boots on shard 0 and spawns its own server. */
+		spec.name = "tnt-echo-self-test";
+		spec.types = echo_types;
+		spec.n_types = 2;
+		spec.shard_count = 1;
+		spec.scratch_size = 4096;
+		spec.recv_buf_size = ECHO_BUFSZ;
+		spec.boot_type = CHECK_TYPE;
+		if (xtc_tnt_run(&spec) != 0 || !g_self_test_ok) {
+			printf("self-test: FAILED\n");
+			return 1;
+		}
+		printf("self-test: OK\n");
+		return 0;
+	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
