@@ -359,16 +359,17 @@ ctl_conn_proc(void *arg)
 	q[got] = '\0';
 
 	/*
-	 * Who is asking.  The library fails closed: when it cannot name the
-	 * sender the uid is UINT32_MAX, never a real user.  Through 2.7 it
-	 * reported 0 there, which cannot be told from root, so discod still
-	 * never grants on 0.
+	 * Who is asking.  Only a sender the kernel named (rc XTC_OK) whose
+	 * uid is ours may drop an instance.  The library fails closed: when
+	 * it cannot name the sender the call fails and the uid is
+	 * UINT32_MAX, never a real user.  (Through 2.7 it reported XTC_OK
+	 * with uid 0 there, which could not be told from root.)
 	 */
 	memset(&a, 0, sizeof a);
 	if (sscanf(q, "drop %23s %d", name, &port) == 2) {
-		if (uid == 0 || uid != (uint32_t)getuid()) {
+		if (rc != XTC_OK || uid != (uint32_t)getuid()) {
 			hl = snprintf(hdr, sizeof hdr, "denied for uid %s\n",
-			    uid == 0 ? "0 (or unknown)" : "other");
+			    rc != XTC_OK ? "unknown" : "other");
 		} else {
 			hl = snprintf(hdr, sizeof hdr, "dropped %s:%d\n", name,
 			    port);

@@ -44,7 +44,8 @@ fails closed: it still hands over the bytes, but returns an error and
 reports the uid as `UINT32_MAX`, so discod answers `who` and refuses
 `drop`.  Before libxtc 2.8 (2.1.14 on the LTS line) the call returned
 success with uid 0 there, which cannot be told from root, so discod
-also never grants on uid 0.
+grants only on a call that succeeded and named its own uid (root
+included, when discod runs as root).
 
 **Health checks under a deadline.**  Before an instance is listed as
 healthy, discod resolves its host (`xtc_dns_resolve`, which on a loop runs
