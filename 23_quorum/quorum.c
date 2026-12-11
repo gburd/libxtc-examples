@@ -96,6 +96,7 @@ static struct replica   replicas[N_REPLICAS];
 static xtc_exec_class_t crunch_class;
 static int64_t          stalls;
 static int              failed;
+static int              late_rc; /* the write that allowed 5 ms */
 
 static void
 fail(const char *what, int rc)
@@ -321,7 +322,7 @@ quorum_get(int key, int *out_val, int *out_repaired)
 	return XTC_OK;
 }
 
-static void
+static int
 put_report(int key, int val, int ver, int64_t timeout, const char *why)
 {
 	int polls, rc;
@@ -333,6 +334,7 @@ put_report(int key, int val, int ver, int64_t timeout, const char *why)
 	if (polls == 0)
 		fail("a write that waits for the slow replica was ready at once",
 		    XTC_E_INTERNAL);
+	return rc;
 }
 
 static void
@@ -363,7 +365,7 @@ coordinator_proc(void *arg)
 	put_report(0, 100, 1, WRITE_TIMEOUT, "");
 	put_report(1, 200, 1, WRITE_TIMEOUT, "");
 	get_report(0);
-	put_report(1, 201, 2, TIGHT_TIMEOUT,
+	late_rc = put_report(1, 201, 2, TIGHT_TIMEOUT,
 	    "the slow replica did not answer in time");
 	(void)tell(0, OP_DOWN);
 	put_report(2, 300, 1, WRITE_TIMEOUT, "replica 0 was down");
@@ -554,7 +556,10 @@ report(void)
 	printf("compute class: %d shares, latency bound %lld ns\n",
 	    xtc_exec_class_shares(crunch_class),
 	    (long long)xtc_exec_class_latency(crunch_class));
-	check(replicas[1].ver[1] == 2 && replicas[SLOW_REPLICA].ver[1] == 2,
+	/* The 5 ms write failed on its timeout, not on a refusal, so it was
+	 * still sent, and the slow replica applied it late. */
+	check(xtc_err_is_timeout(late_rc) && replicas[1].ver[1] == 2 &&
+	    replicas[SLOW_REPLICA].ver[1] == 2,
 	    "the late write landed on the slow replica too");
 	check(replicas[0].ver[2] == 1 && refused == 1,
 	    "the replica that was down was repaired by the read");

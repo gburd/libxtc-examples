@@ -285,7 +285,7 @@ request_proc(void *arg)
 	case QUERY:
 		lo.name = "query";
 		rc = xtc_launch(NULL, slow_query, r, STMT_TIMEOUT_NS, &lo, &res);
-		if (rc == XTC_E_AGAIN)
+		if (xtc_err_is_timeout(rc))
 			answer(r, &stats.timed_out, "statement timeout (30 ms)");
 		else
 			answer(r, &stats.ok, rc == XTC_OK ? "ok" : "failed");
@@ -391,7 +391,7 @@ shutdown_fn(void *arg)
 	if ((rc = xtc_send(acceptor, "stop", 4)) != XTC_OK)
 		fail("tell the acceptor to stop", rc);
 	rc = xtc_gate_drain(gate, GRACE_NS);
-	if (rc == XTC_E_AGAIN) {
+	if (xtc_err_is_timeout(rc)) {
 		left = xtc_gate_count(gate);
 		(void)xtc_abort_source_fire(grace, REASON_GRACE);
 		rc = xtc_gate_drain(gate, XTC_FOREVER);
@@ -466,7 +466,7 @@ operator_thread(void *arg)
 		return NULL;
 	}
 	rc = xtc_future_wait(stop_f, &v, SHUTDOWN_MAX_NS);
-	if (rc == XTC_E_AGAIN) {
+	if (xtc_err_is_timeout(rc)) {
 		/* Past the hard limit: cancel the shutdown itself. */
 		fail("shutdown took too long", rc);
 		(void)xtc_dispatch_cancel(stop_h);

@@ -182,7 +182,7 @@ worker_replace(struct pool *p, int call_rc)
 {
 	int status = 0;
 
-	if (call_rc == XTC_E_AGAIN &&
+	if (xtc_err_is_timeout(call_rc) &&
 	    xtc_osproc_try_wait(p->worker, &status) == XTC_E_AGAIN) {
 		(void)xtc_osproc_signal(p->worker, SIGKILL);
 		p->killed++;
@@ -222,7 +222,7 @@ convert(struct pool *p, const char *doc, size_t len)
 		return XTC_OK;
 	}
 	printf("conversion failed: %s\n",
-	    rc == XTC_E_AGAIN ? "timed out" : "the parser died");
+	    xtc_err_is_timeout(rc) ? "timed out" : "the parser died");
 	worker_replace(p, rc);
 	return rc;
 }
@@ -394,7 +394,7 @@ service_proc(void *arg)
 	    "a crafted document fails");
 	check(convert(p, "minutes: met and agreed", 23) == XTC_OK,
 	    "the next document converts on the new worker");
-	check(convert(p, "loop: forever", 13) == XTC_E_AGAIN,
+	check(xtc_err_is_timeout(convert(p, "loop: forever", 13)),
 	    "a document that hangs the parser times out");
 	check(convert(p, "memo: done", 10) == XTC_OK,
 	    "and the service carries on");

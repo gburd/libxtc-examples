@@ -51,10 +51,11 @@ hand for each of those.
 | wait | `xtc_future_await` |
 
 `when_all` reports the first failure it saw: `XTC_E_AGAIN` for a timed out
-acknowledgement, `XTC_E_ABORTED` for a refusal.  A write that timed out
-has still been sent, and the slow replica applies it when it gets to it;
-the program checks that it did.  A real store would roll a failed write
-back, or retry it with the same version.
+acknowledgement (`xtc_err_is_timeout` is true for it), `XTC_E_ABORTED` for
+a refusal.  A write that timed out has still been sent, and the slow
+replica applies it when it gets to it; the program checks that it did.
+A real store would roll a failed write back, or retry it with the same
+version.
 
 **A then step must not wait.**  The callback given to `xtc_future_then`
 runs on the thread that completed the source future, here a replica's

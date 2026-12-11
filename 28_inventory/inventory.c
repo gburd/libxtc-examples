@@ -434,10 +434,11 @@ checker_proc(void *arg)
 		held_shared = xtc_lockmgr_n_held(g_mgr) == 1;
 	printf("stock check: upgrade while a reader shares the row: %s; "
 	    "after it left: %s; downgraded to shared: %s\n",
-	    first == XTC_E_AGAIN ? "timed out at the deadline" : "UNEXPECTED",
+	    xtc_err_is_timeout(first) ? "timed out at the deadline" :
+	    "UNEXPECTED",
 	    rc == XTC_OK ? "granted" : xtc_strerror(rc),
 	    held_shared ? "yes" : "no");
-	check(first == XTC_E_AGAIN && rc == XTC_OK && held_shared,
+	check(xtc_err_is_timeout(first) && rc == XTC_OK && held_shared,
 	    "the upgrade waited, was granted, and downgraded");
 	(void)xtc_lockmgr_id_free(g_mgr, l);
 }

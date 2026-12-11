@@ -532,7 +532,8 @@ probe(const char *what, const char *host, int port, int bounded)
 			   sizeof addr);
 	if (rc != XTC_OK) {
 		printf("health %s (%s): %s\n", what, host,
-		    rc == XTC_E_AGAIN ? "resolver too slow" : "no such host");
+		    xtc_err_is_timeout(rc) ? "resolver too slow" :
+		    "no such host");
 		return rc;
 	}
 	o.keepalive = 1;

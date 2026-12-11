@@ -84,7 +84,10 @@ the grace period anyway.
 
 A query runs its statement on a child fiber with `xtc_launch` and a 30 ms
 deadline.  The statement would take a second; at the deadline the child
-is killed and `xtc_launch` returns `XTC_E_AGAIN`.  The connection belongs
+is killed and `xtc_launch` returns `XTC_E_AGAIN`, which the request
+tests with `xtc_err_is_timeout`, as it does the drain's grace period
+and the operator's hard limit: one test for a timeout whether the call
+predates `XTC_E_TIMEDOUT` or not.  The connection belongs
 to the parent request, which releases it as usual.
 
 ## The config: a thread reader/writer lock
