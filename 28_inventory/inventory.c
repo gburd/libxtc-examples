@@ -257,7 +257,7 @@ receipt_publish(int sku, int order, int qty, int64_t total)
 struct order {
 	int id;
 	int sku[2], qty[2];
-	int64_t timeout_ns;     /* per lock: -1 waits, 0 does not */
+	int64_t timeout_ns;     /* per lock: XTC_FOREVER or XTC_NOWAIT */
 	int64_t start_ns;       /* when to start, after the phase begins */
 	int rc, tries;
 };
@@ -334,7 +334,7 @@ stocktake_proc(void *arg)
 	if (xtc_lockmgr_id(g_mgr, &l) != XTC_OK)
 		return;
 	if (xtc_lock_get(g_mgr, l, &g_row_id[sku], sizeof g_row_id[0],
-	    XTC_LOCK_X, -1) == XTC_OK)
+	    XTC_LOCK_X, XTC_FOREVER) == XTC_OK)
 		(void)xtc_proc_sleep(12 * MS);
 	(void)xtc_lockmgr_id_free(g_mgr, l);    /* releases its locks */
 }
@@ -356,11 +356,11 @@ static void
 phase_orders(xtc_loop_t *loop)
 {
 	static struct order o[5] = {
-		{ 1, { BOLT, NUT }, { 40, 40 }, -1, 0, 0, 0 },
-		{ 2, { WASHER, NUT }, { 100, 20 }, -1, 1 * MS, 0, 0 },
-		{ 3, { BOLT, GEAR }, { 10, 2 }, -1, 2 * MS, 0, 0 },
-		{ 4, { NUT, WASHER }, { 60, 60 }, 0, 4 * MS, 0, 0 },
-		{ 5, { GEAR, BOLT }, { 1, 5 }, -1, 3 * MS, 0, 0 },
+		{ 1, { BOLT, NUT }, { 40, 40 }, XTC_FOREVER, 0, 0, 0 },
+		{ 2, { WASHER, NUT }, { 100, 20 }, XTC_FOREVER, 1 * MS, 0, 0 },
+		{ 3, { BOLT, GEAR }, { 10, 2 }, XTC_FOREVER, 2 * MS, 0, 0 },
+		{ 4, { NUT, WASHER }, { 60, 60 }, XTC_NOWAIT, 4 * MS, 0, 0 },
+		{ 5, { GEAR, BOLT }, { 1, 5 }, XTC_FOREVER, 3 * MS, 0, 0 },
 	};
 	int i, ok = 1;
 
@@ -398,7 +398,7 @@ reader_proc(void *arg)
 	if (xtc_lockmgr_id(g_mgr, &l) != XTC_OK)
 		return;
 	if (xtc_lock_get(g_mgr, l, &g_row_id[GEAR], sizeof g_row_id[0],
-	    XTC_LOCK_S, -1) == XTC_OK)
+	    XTC_LOCK_S, XTC_FOREVER) == XTC_OK)
 		(void)xtc_proc_sleep(30 * MS);
 	(void)xtc_lockmgr_id_free(g_mgr, l);
 	g_reader_done = 1;
@@ -414,15 +414,15 @@ checker_proc(void *arg)
 	(void)arg;
 	(void)xtc_proc_sleep(MS);              /* the reader is in first */
 	if (xtc_lockmgr_id(g_mgr, &l) != XTC_OK ||
-	    xtc_lock_get(g_mgr, l, gear, sizeof g_row_id[0], XTC_LOCK_S, -1) !=
-	    XTC_OK) {
+	    xtc_lock_get(g_mgr, l, gear, sizeof g_row_id[0], XTC_LOCK_S,
+	    XTC_FOREVER) != XTC_OK) {
 		failures++;
 		return;
 	}
 	/* The upgrade has no timeout argument: bound it with a deadline. */
 	(void)xtc_lockmgr_id_set_timeout(g_mgr, l, 5 * MS);
 	first = xtc_lock_upgrade(g_mgr, l, gear, sizeof g_row_id[0], XTC_LOCK_X);
-	(void)xtc_lockmgr_id_set_timeout(g_mgr, l, -1);
+	(void)xtc_lockmgr_id_set_timeout(g_mgr, l, XTC_FOREVER);
 	while (!g_reader_done)
 		(void)xtc_proc_sleep(2 * MS);
 	rc = xtc_lock_upgrade(g_mgr, l, gear, sizeof g_row_id[0], XTC_LOCK_X);
@@ -465,11 +465,11 @@ transfer_proc(void *arg)
 		return;
 	for (;;) {
 		t->rc = xtc_lock_get(g_mgr, l, &g_row_id[t->from],
-		    sizeof g_row_id[0], XTC_LOCK_X, -1);
+		    sizeof g_row_id[0], XTC_LOCK_X, XTC_FOREVER);
 		if (t->rc == XTC_OK) {
 			(void)xtc_proc_sleep(2 * MS);   /* both hold one row */
 			t->rc = xtc_lock_get(g_mgr, l, &g_row_id[t->to],
-			    sizeof g_row_id[0], XTC_LOCK_X, -1);
+			    sizeof g_row_id[0], XTC_LOCK_X, XTC_FOREVER);
 		}
 		if (t->rc != XTC_E_DEADLK)
 			break;
@@ -529,7 +529,7 @@ client_proc(void *arg)
 	(void)arg;
 	if (xtc_lockmgr_id(g_mgr, &g_dead_locker) != XTC_OK ||
 	    xtc_lock_get(g_mgr, g_dead_locker, &g_row_id[WASHER],
-	    sizeof g_row_id[0], XTC_LOCK_X, -1) != XTC_OK)
+	    sizeof g_row_id[0], XTC_LOCK_X, XTC_FOREVER) != XTC_OK)
 		return;
 	(void)xtc_exit_self(1);                 /* dies with the row held */
 }
@@ -559,7 +559,7 @@ supervisor_proc(void *arg)
 	if (xtc_lockmgr_id(g_mgr, &l) != XTC_OK)
 		return;
 	rc = xtc_lock_get(g_mgr, l, &g_row_id[WASHER], sizeof g_row_id[0],
-	    XTC_LOCK_X, 0);
+	    XTC_LOCK_X, XTC_NOWAIT);
 	sv->ok = held == 1 && rc == XTC_OK;
 	printf("failed client: died holding %d lock; after failchk the next "
 	    "locker got the row at once: %s\n", held, rc == XTC_OK ? "yes" :

@@ -317,7 +317,7 @@ compute_thread(void *arg)
 		items[0].events = XTC_IO_READABLE;
 		items[1].kind = XTC_WAIT_NOTIFY;
 		items[1].notify = stop_note;
-		if (xtc_thrd_wait(items, 2, -1, &ready) != XTC_OK)
+		if (xtc_thrd_wait(items, 2, XTC_FOREVER, &ready) != XTC_OK)
 			return NULL;
 		if (items[1].revents)
 			return NULL; /* the server is stopping */

@@ -69,7 +69,7 @@ engine_root(void *arg)
 	size_t len, i;
 
 	(void)arg;
-	while (xtc_recv((void **)&pg, &len, -1) == XTC_OK) {
+	while (xtc_recv((void **)&pg, &len, XTC_FOREVER) == XTC_OK) {
 		if (xtc_app_is_shutdown_msg(pg, len)) {
 			xtc_free(pg);
 			return; /* drained: a clean exit */
@@ -109,7 +109,7 @@ inbox_proc(void *arg)
 	size_t len;
 
 	(void)arg;
-	while (xtc_recv((void **)&pg, &len, -1) == XTC_OK) {
+	while (xtc_recv((void **)&pg, &len, XTC_FOREVER) == XTC_OK) {
 		if (len == sizeof *pg && pg->no >= 0 && pg->no < 8) {
 			memcpy(inbox.text[pg->no], pg->text, sizeof pg->text);
 			inbox.n++;

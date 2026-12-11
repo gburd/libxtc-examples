@@ -234,8 +234,8 @@ udp_proc(void *arg)
 	for (;;) {
 		if (xtc_net_udp_recvfrom(D.udp_fd, buf, sizeof buf, from,
 			sizeof from, &fport, &n) == XTC_E_AGAIN) {
-			if (xtc_proc_wait_fd(D.udp_fd, XTC_IO_READABLE, -1,
-				&rev) != XTC_OK ||
+			if (xtc_proc_wait_fd(D.udp_fd, XTC_IO_READABLE,
+				XTC_FOREVER, &rev) != XTC_OK ||
 			    (rev & XTC_WAIT_WAKE) != 0)
 				return;
 			continue;
@@ -397,8 +397,8 @@ ctl_proc(void *arg)
 	for (;;) {
 		rc = xtc_net_accept(D.ctl_fd, &fd);
 		if (rc == XTC_E_AGAIN) {
-			if (xtc_proc_wait_fd(D.ctl_fd, XTC_IO_READABLE, -1,
-				&rev) != XTC_OK ||
+			if (xtc_proc_wait_fd(D.ctl_fd, XTC_IO_READABLE,
+				XTC_FOREVER, &rev) != XTC_OK ||
 			    (rev & XTC_WAIT_WAKE) != 0)
 				return;
 			continue;
@@ -485,10 +485,10 @@ watcher_proc(void *arg)
 		 * a wake does not end an xtc_recv: that absorbs it and keeps
 		 * waiting for mail, which is why the watcher parks here.
 		 */
-		if (xtc_proc_wait_fd(w->traffic[0], XTC_IO_READABLE, -1, &rev) !=
-		    XTC_OK)
+		if (xtc_proc_wait_fd(w->traffic[0], XTC_IO_READABLE,
+		    XTC_FOREVER, &rev) != XTC_OK)
 			break;
-		while (xtc_recv((void **)&m, &len, 0) == XTC_OK) {
+		while (xtc_recv((void **)&m, &len, XTC_NOWAIT) == XTC_OK) {
 			if (w->n_events < 8)
 				(void)snprintf(w->events[w->n_events++],
 				    sizeof w->events[0], "%.*s", (int)len, m);

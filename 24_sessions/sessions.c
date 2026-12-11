@@ -151,7 +151,7 @@ auditor_proc(void *arg)
 
 	(void)arg;
 	(void)xtc_proc_set_label("auditor");
-	while (xtc_recv((void **)&m, &n, -1) == XTC_OK) {
+	while (xtc_recv((void **)&m, &n, XTC_FOREVER) == XTC_OK) {
 		if (m->kind == M_STOP) {
 			xtc_free(m);
 			return;
@@ -180,7 +180,7 @@ shard_proc(void *arg)
 	size_t n;
 
 	(void)xtc_proc_set_label("shard");
-	while (xtc_recv((void **)&m, &n, -1) == XTC_OK) {
+	while (xtc_recv((void **)&m, &n, XTC_FOREVER) == XTC_OK) {
 		if (m->kind == M_STOP) {
 			xtc_free(m);
 			return;
@@ -407,7 +407,7 @@ session_proc(void *arg)
 	mctx = xtc_proc_mctx();
 	if ((rc = xtc_lockmgr_id(locks, &locker)) != XTC_OK ||
 	    (rc = xtc_lock_get(locks, locker, key, strlen(key), XTC_LOCK_X,
-	    -1)) != XTC_OK ||
+	    XTC_FOREVER)) != XTC_OK ||
 	    (rc = xtc_proc_recovery_track_fd(s->fd)) != XTC_OK ||
 	    (rc = xtc_proc_recovery_track_locks(locks, locker,
 	    release_locks)) != XTC_OK ||
@@ -550,7 +550,7 @@ listener_proc(void *arg)
 	}
 	while (cards < N_CARDS) {
 		if ((rc = xtc_recv_match_ex(0, from_reader, NULL, (void **)&m,
-		    &n, &info, -1)) != XTC_OK) {
+		    &n, &info, XTC_FOREVER)) != XTC_OK) {
 			fail("take a card", rc);
 			return;
 		}
@@ -567,7 +567,7 @@ listener_proc(void *arg)
 	/* Every session but card 5's ends on its own. */
 	while (ended < N_CARDS - 1) {
 		if ((rc = xtc_recv_match_ex(0, is_exit, NULL, (void **)&m, &n,
-		    &info, -1)) != XTC_OK) {
+		    &info, XTC_FOREVER)) != XTC_OK) {
 			fail("take an exit", rc);
 			return;
 		}
@@ -626,7 +626,7 @@ listener_proc(void *arg)
 	    di.kind == XTC_DOWN_KIND_CLEAN;
 	/* Nothing else is left: in particular no EXIT for the session the
 	 * listener unlinked before it stopped it. */
-	while (xtc_recv((void **)&m, &n, 0) == XTC_OK) {
+	while (xtc_recv((void **)&m, &n, XTC_NOWAIT) == XTC_OK) {
 		stray_mail++;
 		xtc_free(m);
 	}
@@ -663,7 +663,8 @@ reader_thread(void *arg)
 		memset(&c, 0, sizeof c);
 		c.kind = M_CARD;
 		c.card = i;
-		if ((rc = xtc_send_wait(to, &c, sizeof c, -1)) != XTC_OK) {
+		if ((rc = xtc_send_wait(to, &c, sizeof c, XTC_FOREVER)) !=
+		    XTC_OK) {
 			fail("hand over a card", rc);
 			return NULL;
 		}

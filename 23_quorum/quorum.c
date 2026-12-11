@@ -122,7 +122,7 @@ replica_proc(void *arg)
 
 	(void)xtc_proc_set_label(r->id == SLOW_REPLICA ? "replica, slow" :
 	    "replica");
-	while (!stop && xtc_recv((void **)&q, &n, -1) == XTC_OK) {
+	while (!stop && xtc_recv((void **)&q, &n, XTC_FOREVER) == XTC_OK) {
 		switch (q->op) {
 		case OP_STOP:
 			stop = 1;
@@ -166,7 +166,7 @@ ask(int i, enum op op, int key, int val, int ver, xtc_future_t **out)
 		return rc;
 	if ((rc = xtc_send(replicas[i].pid, &q, sizeof q)) != XTC_OK) {
 		xtc_promise_destroy(q.prom);
-		(void)xtc_future_wait(f, NULL, -1);    /* consume it */
+		(void)xtc_future_wait(f, NULL, XTC_FOREVER);    /* consume it */
 		return rc;
 	}
 	*out = f;

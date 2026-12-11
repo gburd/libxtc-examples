@@ -238,7 +238,7 @@ worker_proc(void *arg)
 	struct req *r;
 	size_t sz;
 
-	while (xtc_recv((void **)&r, &sz, -1) == XTC_OK) {
+	while (xtc_recv((void **)&r, &sz, XTC_FOREVER) == XTC_OK) {
 		if (sz != sizeof *r) { /* the front end's stop */
 			xtc_free(r);
 			return;
@@ -269,7 +269,7 @@ front_proc(void *arg)
 
 	(void)arg;
 	while (n < N_CLIENTS * N_REQ &&
-	    xtc_recv((void **)&r, &sz, -1) == XTC_OK) {
+	    xtc_recv((void **)&r, &sz, XTC_FOREVER) == XTC_OK) {
 		w = r->id % N_WORKERS;
 		xtc_gauge_add(depth[w], 1);
 		if (xtc_send(workers[w], r, sizeof *r) != XTC_OK)
@@ -296,7 +296,7 @@ client_proc(void *arg)
 		r.start_ns = xtc_clock_mono();
 		xtc_gauge_add(in_flight, 1);
 		if (xtc_send(front, &r, sizeof r) != XTC_OK ||
-		    xtc_recv((void **)&id, &sz, -1) != XTC_OK) {
+		    xtc_recv((void **)&id, &sz, XTC_FOREVER) != XTC_OK) {
 			failures++;
 			return;
 		}

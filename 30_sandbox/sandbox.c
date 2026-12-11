@@ -309,7 +309,7 @@ expander_root(void *arg)
 	long v;
 
 	(void)arg;
-	while (xtc_recv((void **)&req, &len, -1) == XTC_OK) {
+	while (xtc_recv((void **)&req, &len, XTC_FOREVER) == XTC_OK) {
 		n = len < sizeof text - 1 ? len : sizeof text - 1;
 		memcpy(text, req, n);
 		text[n] = '\0';
@@ -446,7 +446,7 @@ thumb_root(void *arg)
 	for (;;) {
 		info.fd = -1;
 		if (xtc_recv_match_ex(0, any_msg, NULL, (void **)&m, &len,
-			&info, -1) != XTC_OK)
+			&info, XTC_FOREVER) != XTC_OK)
 			return;
 		if (len != sizeof *m || m->op != 'J' || info.fd < 0) {
 			int quit = len == sizeof *m && m->op == 'Q';
@@ -510,7 +510,7 @@ render_root(void *arg)
 	size_t len;
 
 	(void)arg;
-	while (xtc_recv((void **)&m, &len, -1) == XTC_OK) {
+	while (xtc_recv((void **)&m, &len, XTC_FOREVER) == XTC_OK) {
 		if (len == 5 && memcmp(m, "crash", 5) == 0) {
 			xtc_free(m);
 			abort();
@@ -570,7 +570,7 @@ session_proc(void *arg)
 	}
 	if (!ss->crash) {
 		/* The user leaves; the session waits to be ended. */
-		(void)xtc_recv((void **)&m, &len, -1);
+		(void)xtc_recv((void **)&m, &len, XTC_FOREVER);
 		return;
 	}
 	(void)xtc_xproc_send(r, "crash", 5);

@@ -141,7 +141,7 @@ fail(const char *what, int rc)
 static void
 stats_add(long *field, long n)
 {
-	(void)xtc_amutex_lock(stats_mu, -1);
+	(void)xtc_amutex_lock(stats_mu, XTC_FOREVER);
 	*field += n;
 	(void)xtc_amutex_unlock(stats_mu);
 }
@@ -151,7 +151,7 @@ stats_answered(void)
 {
 	long n;
 
-	(void)xtc_amutex_lock(stats_mu, -1);
+	(void)xtc_amutex_lock(stats_mu, XTC_FOREVER);
 	n = stats.ok + stats.cut + stats.timed_out + stats.refused;
 	(void)xtc_amutex_unlock(stats_mu);
 	return n;
@@ -160,7 +160,7 @@ stats_answered(void)
 static void
 stats_snapshot(struct stats *out)
 {
-	(void)xtc_amutex_lock(stats_mu, -1);
+	(void)xtc_amutex_lock(stats_mu, XTC_FOREVER);
 	*out = stats;
 	out->answered = stats_answered();
 	(void)xtc_amutex_unlock(stats_mu);
@@ -172,7 +172,7 @@ stats_snapshot(struct stats *out)
 static void
 config_publish(int gen, int rows)
 {
-	if (xtc_thrd_rwlock_wrlock(cfg_lock, -1) != XTC_OK) {
+	if (xtc_thrd_rwlock_wrlock(cfg_lock, XTC_FOREVER) != XTC_OK) {
 		fail("config write lock", XTC_E_INTERNAL);
 		return;
 	}
@@ -190,12 +190,12 @@ render_page(void *u)
 	struct config c;
 
 	(void)u;
-	if (xtc_thrd_rwlock_rdlock(cfg_lock, -1) != XTC_OK)
+	if (xtc_thrd_rwlock_rdlock(cfg_lock, XTC_FOREVER) != XTC_OK)
 		return -1;
 	c = cfg;
 	(void)xtc_thrd_rwlock_unlock(cfg_lock);
 	(void)xtc_thrd_sleep_ns(PAGE_NS);
-	(void)xtc_amutex_lock(stats_mu, -1);
+	(void)xtc_amutex_lock(stats_mu, XTC_FOREVER);
 	stats.pages++;
 	if (c.page_check != c.page_rows * 31)
 		stats.torn_reads++;
@@ -337,7 +337,7 @@ acceptor_proc(void *arg)
 	for (i = 0; i < N_BEFORE_CMD; i++)
 		admit(&script[i]);
 	(void)xtc_notify_signal(op_cue);
-	if ((rc = xtc_recv(&m, &n, -1)) != XTC_OK) {
+	if ((rc = xtc_recv(&m, &n, XTC_FOREVER)) != XTC_OK) {
 		fail("wait for the stop", rc);
 		return;
 	}
@@ -394,7 +394,7 @@ shutdown_fn(void *arg)
 	if (rc == XTC_E_AGAIN) {
 		left = xtc_gate_count(gate);
 		(void)xtc_abort_source_fire(grace, REASON_GRACE);
-		rc = xtc_gate_drain(gate, -1);
+		rc = xtc_gate_drain(gate, XTC_FOREVER);
 	}
 	if (rc != XTC_OK)
 		fail("drain", rc);
@@ -452,13 +452,13 @@ operator_thread(void *arg)
 	if ((rc = xtc_barrier_wait(started)) != XTC_OK)
 		fail("wait at the start barrier", rc);
 	config_publish(2, 50);
-	if ((rc = xtc_notify_wait(op_cue, -1)) != XTC_OK)
+	if ((rc = xtc_notify_wait(op_cue, XTC_FOREVER)) != XTC_OK)
 		fail("wait for the cue", rc);
 
 	/* The warm-up is not done: cancel it.  Its future still resolves,
 	 * once, with XTC_E_ABORTED. */
 	(void)xtc_dispatch_cancel(warm_h);
-	warm_status = xtc_future_wait(warm_f, &v, -1);
+	warm_status = xtc_future_wait(warm_f, &v, XTC_FOREVER);
 
 	if ((rc = xtc_dispatch(loop, shutdown_fn, NULL, &stop_f, &stop_h)) !=
 	    XTC_OK) {
@@ -470,7 +470,7 @@ operator_thread(void *arg)
 		/* Past the hard limit: cancel the shutdown itself. */
 		fail("shutdown took too long", rc);
 		(void)xtc_dispatch_cancel(stop_h);
-		(void)xtc_future_wait(stop_f, &v, -1);
+		(void)xtc_future_wait(stop_f, &v, XTC_FOREVER);
 		return NULL;
 	}
 	/* It finished; the handle is no longer needed to cancel it. */

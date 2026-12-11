@@ -413,7 +413,7 @@ take_acks(struct fwd *f, xtc_credit_t *cr, int64_t timeout_ns)
 		xtc_free(m);
 		(void)xtc_credit_release(cr);
 		f->acked++;
-		timeout_ns = 0;
+		timeout_ns = XTC_NOWAIT;
 	}
 }
 
@@ -471,7 +471,7 @@ forwarder_proc(void *arg)
 		if (rc != XTC_OK)
 			break;
 		/* Take a credit, waiting for an ack when the window is full. */
-		while (xtc_credit_acquire(cr, 0) == XTC_E_AGAIN)
+		while (xtc_credit_acquire(cr, XTC_NOWAIT) == XTC_E_AGAIN)
 			take_acks(f, cr, 1000 * MS);
 		if (xtc_credit_in_flight(cr) > (unsigned)f->peak)
 			f->peak = (int)xtc_credit_in_flight(cr);

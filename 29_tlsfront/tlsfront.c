@@ -621,8 +621,8 @@ listen_proc(void *arg)
 	for (;;) {
 		rc = xtc_net_accept(l->fd, &fd);
 		if (rc == XTC_E_AGAIN) {
-			if (xtc_proc_wait_fd(l->fd, XTC_IO_READABLE, -1,
-				&rev) != XTC_OK)
+			if (xtc_proc_wait_fd(l->fd, XTC_IO_READABLE,
+				XTC_FOREVER, &rev) != XTC_OK)
 				return;
 			if (rev & XTC_WAIT_WAKE)
 				return; /* the driver is done */
