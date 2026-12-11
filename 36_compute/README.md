@@ -22,6 +22,27 @@ timer at all (without it the program yields every chunk).  The check:
 an echo fiber on the same loop ran while the compute ran.  The work
 still shares the loop's core, which is the cost.
 
+## 1b. On the loop, never yielding
+
+Code that cannot be edited to ask for ticks (a third-party inner loop)
+can still be preempted where the platform supports it.  With
+involuntary preemption on (`xtc_runtime_set_preempt_involuntary(1)`), a
+tick yields the fiber at the instruction it interrupted, but only
+inside code the program vouches for: a function marked
+`XTC_PREEMPTIBLE`, or a range added with `xtc_preempt_region_add` (a JIT
+adds the buffer it emits code into).  Never inside libc or libxtc,
+whose per-thread state a loop-mate would disturb.  The program marks its
+inner loop and checks that the echo fiber ran while it spun.  Without
+the mark, in this statically linked binary, the loop is never
+preempted and the echo fiber runs once: the mark is what makes it
+safe, and what makes it work.
+
+`xtc_preempt_involuntary_supported` says whether the build and platform
+can (Linux x86-64 and aarch64).  A sanitizer build skips the section,
+as libxtc's own tests do: the redirect rewrites a signal frame, which
+a sanitizer's signal bookkeeping does not expect.  Elsewhere the
+section prints that it was skipped, and `make test` allows that.
+
 ## 2. On a pinned compute thread, behind a fence
 
 A plain OS thread placed on its own CPU: `xtc_topology` lists the CPUs

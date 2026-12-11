@@ -28,6 +28,18 @@
  *   3. ON THE BLOCKING POOL.  A library that only offers a blocking call
  *      runs through xtc_accel_run_blocking: one pool thread for the call,
  *      the fiber parked, its return value handed back.
+ *   1b. ON THE LOOP, NEVER YIELDING.  Code that cannot be edited to ask
+ *      for ticks (a third-party inner loop) can still be preempted where
+ *      the platform supports it: with involuntary preemption on
+ *      (xtc_runtime_set_preempt_involuntary), a tick yields the fiber at
+ *      the instruction it interrupted, but only inside code the program
+ *      vouches for: a function marked XTC_PREEMPTIBLE, or a range added
+ *      with xtc_preempt_region_add.  Never inside libc or libxtc, whose
+ *      per-thread state a loop-mate would disturb.  The program marks
+ *      its inner loop, and checks the echo fiber ran while it spun.
+ *      xtc_preempt_involuntary_supported says whether this build and
+ *      platform can (Linux x86-64 and aarch64); elsewhere the section
+ *      prints that it was skipped.
  *   4. ON A DEVICE.  xtc_accel_probe lists the GPUs and NPUs present; the
  *      program prints how many (with -v, their nodes).  A real device
  *      completes through a sync_file fence, the same wait as 2.
@@ -45,7 +57,21 @@
 
 #include <xtc.h>
 #include <xtc_accel.h>  /* experimental: named, not in <xtc.h> */
+#include <xtc_preempt_involuntary.h> /* experimental, as above */
 #include <xtc_thread.h> /* experimental: named, not in <xtc.h> */
+
+/* Involuntary preemption rewrites a signal frame to switch fibers, which
+ * a sanitizer's own signal and stack bookkeeping does not expect: the
+ * section is skipped in a sanitizer build, as libxtc's tests skip it. */
+#if !defined(__has_feature)
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SANITIZER_BUILD 1
+#else
+#define SANITIZER_BUILD 0
+#endif
 
 #define BUF_BYTES (8u << 20)
 #define CHUNK (64u << 10)
@@ -137,6 +163,94 @@ on_the_loop(void)
 	xtc_loop_destroy(loop);
 	check(loop_sum != 0 && echo_runs > 1,
 	    "on the loop: the echo fiber kept running while the compute ran");
+}
+
+/* ---- 1b. on the loop, never yielding ------------------------------ */
+
+static int spin_echo_runs, spin_done;
+
+static void
+spin_echo_proc(void *arg)
+{
+	(void)arg;
+	while (!spin_done) {
+		spin_echo_runs++;
+		xtc_yield();
+	}
+}
+
+/* An inner loop with no yield in it, as third-party code would be.  It
+ * calls nothing, so every tick lands in this function, which the
+ * program vouches for: it holds no per-thread state across an
+ * instruction. */
+XTC_PREEMPTIBLE static uint64_t
+spin_sum(const unsigned char *p, size_t n, int rounds)
+{
+	uint64_t h = 1469598103934665603ULL;
+	size_t i;
+	int r;
+
+	for (r = 0; r < rounds; r++)
+		for (i = 0; i < n; i++)
+			h = (h ^ p[i]) * 1099511628211ULL;
+	return h;
+}
+
+static uint64_t spin_result;
+
+static void
+spin_proc(void *arg)
+{
+	(void)arg;
+	if (xtc_preempt_arm(TICK_NS) != XTC_OK) {
+		spin_done = 1;
+		return;
+	}
+	spin_result = spin_sum(buf, BUF_BYTES, 6);
+	(void)xtc_preempt_disarm();
+	spin_done = 1;
+}
+
+/* A JIT would add the buffer it emits code into; this program has no
+ * JIT, so it vouches for a buffer of its own, which shows the call and
+ * its contract (no overlap with libxtc, at most 32 ranges). */
+static unsigned char vouched[4096];
+
+static void
+never_yielding(void)
+{
+	xtc_loop_t *loop;
+	int on;
+
+	if (SANITIZER_BUILD || !xtc_preempt_supported() ||
+	    !xtc_preempt_involuntary_supported()) {
+		printf("skipped: involuntary preemption (not on this platform "
+		       "or build)\n");
+		return;
+	}
+	check(xtc_preempt_region_add(vouched, vouched + sizeof vouched) ==
+	        XTC_OK,
+	    "a vouched-for code range was added");
+	if (xtc_runtime_set_preempt_involuntary(1) != XTC_OK) {
+		printf("skipped: involuntary preemption (refused here)\n");
+		return;
+	}
+	on = xtc_runtime_get_preempt_involuntary();
+	if (xtc_loop_create(&loop) != XTC_OK ||
+	    xtc_proc_spawn(loop, spin_echo_proc, NULL, NULL, NULL) != XTC_OK ||
+	    xtc_proc_spawn(loop, spin_proc, NULL, NULL, NULL) != XTC_OK ||
+	    xtc_loop_run(loop) != XTC_OK) {
+		check(0, "the loop ran");
+		return;
+	}
+	xtc_loop_destroy(loop);
+	(void)xtc_runtime_set_preempt_involuntary(0);
+	if (verbose)
+		printf("  never-yielding loop: echo ran %d times\n",
+		    spin_echo_runs);
+	check(on && spin_result != 0 && spin_echo_runs > 1,
+	    "never yielding: the timer preempted the marked loop, and the "
+	    "echo fiber ran");
 }
 
 /* ---- 2. a pinned compute thread, completing through a fence ------- */
@@ -342,6 +456,7 @@ main(int argc, char **argv)
 	for (i = 0; i < BUF_BYTES; i++)
 		buf[i] = (unsigned char)(i * 2654435761u >> 13);
 	on_the_loop();
+	never_yielding();
 	on_a_thread();
 	on_the_pool();
 	on_a_device();
