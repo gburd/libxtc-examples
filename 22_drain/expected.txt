@@ -11,6 +11,7 @@ request  9 quick : refused: shutting down
 request 10 report: refused: shutting down
 shutdown: 1 request still running when the grace period ran out; aborted
 cache warm-up: cancelled at shutdown
+shutdown record: clean shutdown: config 2, 1 aborted at the grace period
 check: every request answered: ok
 check: the requests after the command refused: ok
 check: the report stopped at the grace period: ok
@@ -19,3 +20,4 @@ check: nothing left in the gate: ok
 check: both connections returned: ok
 check: the warm-up cancelled: ok
 check: every config read whole: ok
+check: the shutdown record was synced and reads back: ok

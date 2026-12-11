@@ -28,6 +28,10 @@
  *   the operator thread waits for its cue  notify, created not to spin
  *   run work on the loop from the          xtc_dispatch, and cancel it
  *   operator thread, and await it
+ *   every blocking call on one bounded     a blocking pool of fixed
+ *   pool, the operator thread's too        size; the operator thread
+ *                                          uses it off the loop, and
+ *                                          main stops it at exit
  *
  * The run is scripted so that its output is the same every time: the
  * operator's shutdown command comes after the eighth request, and two
@@ -58,6 +62,7 @@
 #define BARRIER_SPIN_NS  (50 * 1000)   /* 50 us */
 #define N_BEFORE_CMD     8             /* requests before the command */
 #define REASON_GRACE     1             /* the abort source's reason */
+#define POOL_THREADS     4             /* blocking calls at once, at most */
 
 enum kind { QUICK, REPORT, QUERY };
 
@@ -113,6 +118,9 @@ static struct stats        stats;
 
 /* Results the operator thread leaves for main. */
 static int  warm_status, warm_entries;
+static int  record_status = XTC_E_INTERNAL; /* the shutdown record's write */
+static char record_path[600];
+static char record[128];
 static int  in_flight_at_grace;
 static int  failed;
 
@@ -394,6 +402,31 @@ shutdown_fn(void *arg)
 }
 
 /*
+ * The shutdown record: what the next start reads to know the last one
+ * drained cleanly.  Written and synced on a blocking-pool thread, like
+ * every other blocking call of the service, so the pool's fixed size
+ * bounds how many of them a slow disk sees at once.
+ */
+static int
+write_record(void *arg)
+{
+	size_t len = strlen(record), done = 0;
+	int fd, rc;
+
+	(void)arg;
+	if ((rc = xtc_fs_open(record_path, XTC_FS_WRITE | XTC_FS_TRUNC,
+	    &fd)) != XTC_OK)
+		return rc;
+	rc = xtc_fs_pwrite(fd, record, len, 0, &done);
+	if (rc == XTC_OK && done != len)
+		rc = XTC_E_IO;
+	if (rc == XTC_OK)
+		rc = xtc_fs_fsync(fd);
+	(void)xtc_fs_close(fd);
+	return rc;
+}
+
+/*
  * The operator: an OS thread outside the runtime, as an admin console or
  * a signal-handling thread would be.  It loads the config, starts the
  * cache warm-up on the loop, meets the procs at the start barrier,
@@ -443,6 +476,17 @@ operator_thread(void *arg)
 	/* It finished; the handle is no longer needed to cancel it. */
 	xtc_dispatch_detach(stop_h);
 	in_flight_at_grace = (int)v;
+
+	/* Record the clean shutdown.  This thread is not a fiber, so
+	 * xtc_blocking_run would run the write here, outside the pool's
+	 * bound; xtc_blocking_run_off_loop queues it on the pool and blocks
+	 * this thread until a pool thread has done it.  This thread is the
+	 * config's only writer, so it reads cfg.gen without the lock. */
+	snprintf(record, sizeof record, "clean shutdown: config %d, %d "
+	    "aborted at the grace period\n", cfg.gen, in_flight_at_grace);
+	if ((rc = xtc_blocking_run_off_loop(write_record, NULL,
+	    &record_status)) != XTC_OK)
+		record_status = rc;
 	return NULL;
 }
 
@@ -451,7 +495,7 @@ setup(void)
 {
 	xtc_barrier_opts_t bo = XTC_BARRIER_OPTS_INIT;
 	xtc_notify_opts_t no = XTC_NOTIFY_OPTS_INIT;
-	int rc;
+	int fd, rc = XTC_E_INVAL;
 
 	/* The operator thread usually reaches the barrier last, microseconds
 	 * before the release, so it polls that long before it sleeps.  It
@@ -459,7 +503,13 @@ setup(void)
 	bo.parties = 3;
 	bo.spin_ns = BARRIER_SPIN_NS;
 	no.spin_ns = 0;
-	if ((rc = xtc_loop_create(&loop)) != XTC_OK ||
+	if ((rc = xtc_runtime_set_blocking_threads(POOL_THREADS)) != XTC_OK ||
+	    (rc = xtc_fs_tmpdir(record_path, sizeof record_path)) != XTC_OK ||
+	    xtc_strlcat(record_path, "/drain.XXXXXX", sizeof record_path) >=
+	        sizeof record_path ||
+	    (rc = xtc_fs_mkstemp(record_path, &fd)) != XTC_OK ||
+	    (rc = xtc_fs_close(fd)) != XTC_OK ||
+	    (rc = xtc_loop_create(&loop)) != XTC_OK ||
 	    (rc = xtc_barrier_create_opts(&bo, &started)) != XTC_OK ||
 	    (rc = xtc_notify_create_opts(&no, &op_cue)) != XTC_OK ||
 	    (rc = xtc_sem_create(0, &db)) != XTC_OK ||
@@ -489,6 +539,22 @@ check(int ok, const char *what)
 		failed = 1;
 }
 
+/* Read the shutdown record back, as the next start would. */
+static int
+record_reads_back(void)
+{
+	char got[sizeof record];
+	size_t done = 0;
+	int fd, ok;
+
+	if (xtc_fs_open(record_path, XTC_FS_READ, &fd) != XTC_OK)
+		return 0;
+	ok = xtc_fs_pread(fd, got, sizeof got - 1, 0, &done) == XTC_OK;
+	(void)xtc_fs_close(fd);
+	got[done] = '\0';
+	return ok && strcmp(got, record) == 0;
+}
+
 static void
 report(void)
 {
@@ -502,6 +568,8 @@ report(void)
 	    "ran out; aborted\n", in_flight_at_grace);
 	printf("cache warm-up: %s\n", warm_status == XTC_E_ABORTED ?
 	    "cancelled at shutdown" : xtc_strerror(warm_status));
+	printf("shutdown record: %s", record_status == XTC_OK ? record :
+	    "not written\n");
 	stats_snapshot(&s);
 	check(s.answered == N_REQ, "every request answered");
 	check(s.refused == N_REQ - N_BEFORE_CMD,
@@ -515,6 +583,8 @@ report(void)
 	    "the warm-up cancelled");
 	check(s.torn_reads == 0 && s.max_gen >= 1 && s.max_gen <= 2,
 	    "every config read whole");
+	check(record_status == XTC_OK && record_reads_back(),
+	    "the shutdown record was synced and reads back");
 }
 
 int
@@ -542,8 +612,13 @@ main(int argc, char **argv)
 	if ((rc = xtc_loop_run(loop)) != XTC_OK)
 		fail("run the loop", rc);
 	(void)pthread_join(op, NULL);
+	/* Nothing will block any more: join the pool's threads before the
+	 * exit, so a leak checker sees none of them and an embedder that
+	 * unloads the library leaves none running. */
+	xtc_blocking_shutdown();
 	if (!failed)
 		report();
+	(void)xtc_fs_unlink(record_path);
 	xtc_amutex_destroy(stats_mu);
 	xtc_thrd_rwlock_destroy(cfg_lock);
 	xtc_abort_source_destroy(grace);

@@ -22,6 +22,7 @@ make XTC_BUILD=../../build_unix test       # from this directory
 | counters shared by procs and pool threads | a recursive `xtc_amutex` |
 | the operator thread waits for its cue | `xtc_notify`, created not to spin |
 | run the shutdown on the loop from the operator thread | `xtc_dispatch`, awaited as a future, and cancelled |
+| every blocking call on one bounded pool, the operator thread's too | `xtc_runtime_set_blocking_threads`, `xtc_blocking_run_off_loop`, `xtc_blocking_shutdown` |
 
 The script is fixed: ten requests, the operator's shutdown command after
 the eighth, two requests still waiting to be admitted when it comes.  So
@@ -35,6 +36,7 @@ request  9 quick : refused: shutting down
 request 10 report: refused: shutting down
 shutdown: 1 request still running when the grace period ran out; aborted
 cache warm-up: cancelled at shutdown
+shutdown record: clean shutdown: config 2, 1 aborted at the grace period
 ```
 
 ## The start: a barrier with mixed parties
@@ -119,6 +121,29 @@ The operator also started a cache warm-up on the loop with
 `xtc_dispatch` at boot.  It is not finished at shutdown, so the operator
 cancels it; its future still resolves, exactly once, with
 `XTC_E_ABORTED`.
+
+## The shutdown record: the pool from a plain thread
+
+Every blocking call of the service runs on the blocking pool, which
+`xtc_runtime_set_blocking_threads(4)` fixes at four threads before its
+first use, so a slow disk never has more than four of the service's
+calls on it at once.  The report pages reach it from fibers with
+`xtc_blocking_run`.  When the drain is done, the operator thread writes
+and fsyncs a shutdown record for the next start to read.  It is a plain
+OS thread, not a fiber: `xtc_blocking_run` there would run the write on
+the operator thread itself, outside the pool's bound.
+`xtc_blocking_run_off_loop` queues it on the pool and blocks the
+operator thread until a pool thread has done it, and the call's result
+comes back the same way.  It still blocks the caller for the whole
+write; it moves the call onto the pool, it does not free the caller to
+do other work meanwhile (only a fiber gets that).
+
+When the loop has returned and the operator thread is joined, nothing
+will block any more, so `main` calls `xtc_blocking_shutdown`, which
+joins the pool's threads.  A process about to exit does not need it to
+be correct; a leak checker that counts threads does, and so does an
+embedder that unloads the library or starts the service again (a later
+offload restarts the pool).
 
 ## Not shown
 
