@@ -1,0 +1,6 @@
+spool: tmp/, new/ and cur/ in a directory only its owner can read
+recovery: removed 1 leftover from tmp/
+producer: 12 messages delivered, each synced and its name made durable
+consumer: 12 consumed in order, 0 corrupt
+consumer: refused 1 entry that was not a regular file
+OK

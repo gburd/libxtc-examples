@@ -1,0 +1,6 @@
+pageio: 256 pages of 4096 bytes in a 1048576-byte page file
+load: 256 writes, 1048576 bytes through the write-behind queue, synced
+scan: 6 passes, 1536 page reads in batches the tuner sized, 0 bad pages
+scatter: pages 8-11 read into 4 separate frames with one call, 0 bad pages
+backup: 1048576 bytes to an image of 512-byte sectors, flushed, read back, 0 differences
+OK
