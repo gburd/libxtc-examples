@@ -112,7 +112,7 @@ update writes a record and its index together, and a kill in the middle
 would leave them disagreeing.  It checks for a pending stop at a safe
 point with `xtc_cancel_poll`.  The update is stuck behind a remote lock.
 
-The listener stops it with `xtc_exit_pid_deadline`, which waits a
+The listener stops it with `xtc_exit_pid_timeout`, which waits a
 bounded time and says what happened.  Here it says `XTC_KILL_DEFERRED`:
 the session is masked, the kill is latched, and asking again would not
 help.  The listener frees the remote lock; the update finishes, the mask

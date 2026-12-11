@@ -32,7 +32,7 @@
  *   a fault releases the fd, the memory,     xtc_fault_guard_install,
  *   and the locks the session held           xtc_proc_recovery_arm,
  *                                            _track_fd/_mctx/_locks
- *   stop a session stuck in a critical       xtc_exit_pid_deadline,
+ *   stop a session stuck in a critical       xtc_exit_pid_timeout,
  *   section, and know that it is stuck       xtc_uncancelable,
  *                                            xtc_cancel_poll
  *
@@ -523,7 +523,7 @@ session_of(xtc_pid_t pid)
  * instead of killing it; each session is spawned already linked, so even
  * a session that ends at once is reported.  It reads cards only from the
  * registered reader thread.  The session stuck in its index update is
- * stopped with xtc_exit_pid_deadline, which reports that the kill is
+ * stopped with xtc_exit_pid_timeout, which reports that the kill is
  * DEFERRED (the session is masked) rather than leaving the listener to
  * guess.  Then the listener unlinks it, so its eventual exit is not
  * reported as a session result.
@@ -581,7 +581,7 @@ listener_proc(void *arg)
 	}
 	/*
 	 * Card 5 is masked inside its index update, so a kill cannot land:
-	 * xtc_exit_pid_deadline says so (DEFERRED) instead of timing out.
+	 * xtc_exit_pid_timeout says so (DEFERRED) instead of timing out.
 	 * The listener then frees the remote lock the session is stuck on;
 	 * the update finishes, the mask drops, and the latched kill takes it.
 	 * To know when the session has released everything, the listener
@@ -595,7 +595,7 @@ listener_proc(void *arg)
 		fail("watch the stuck session", rc);
 		return;
 	}
-	rc = xtc_exit_pid_deadline(session_pid[5], REASON_SHUTDOWN,
+	rc = xtc_exit_pid_timeout(session_pid[5], REASON_SHUTDOWN,
 	    WEDGE_WAIT, &status);
 	note("session %d: %s", 5, rc == XTC_OK && status == XTC_KILL_DEFERRED ?
 	    "masked in its index update, kill deferred" : "unexpected");
