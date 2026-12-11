@@ -344,7 +344,10 @@ ctl_conn_proc(void *arg)
 		if (xtc_proc_wait_fd(fd, XTC_IO_READABLE, 2000 * MS, &rev) !=
 		    XTC_OK)
 			goto out;
-	if (rc != XTC_OK || n < 4)
+	/* A sender the platform cannot name fails the call but still hands
+	 * over the bytes, with uid UINT32_MAX: serve it, never grant it.
+	 * n stays 0 when nothing was received. */
+	if (n < 4)
 		goto out;
 	len = ((uint32_t)(unsigned char)q[0] << 24) |
 	    ((uint32_t)(unsigned char)q[1] << 16) |
@@ -356,9 +359,10 @@ ctl_conn_proc(void *arg)
 	q[got] = '\0';
 
 	/*
-	 * Who is asking.  uid 0 is also what a platform without peer
-	 * credentials reports (xtc_net(3)), so it cannot be told from
-	 * root: discod never grants on it.
+	 * Who is asking.  The library fails closed: when it cannot name the
+	 * sender the uid is UINT32_MAX, never a real user.  Through 2.7 it
+	 * reported 0 there, which cannot be told from root, so discod still
+	 * never grants on 0.
 	 */
 	memset(&a, 0, sizeof a);
 	if (sscanf(q, "drop %23s %d", name, &port) == 2) {

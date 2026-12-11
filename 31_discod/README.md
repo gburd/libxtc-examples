@@ -39,8 +39,12 @@ kernel, and allows `drop NAME PORT` only to the user discod runs as.
 `who NAME` is answered in one frame built from a header and a line per
 instance, sent from where they lie (`xtc_net_send_framev`).
 
-uid 0 is never granted: it is also what a platform without peer
-credentials reports (`xtc_net(3)`), so it cannot be told from root.
+When the platform cannot name the sender, `xtc_net_unix_recv_creds`
+fails closed: it still hands over the bytes, but returns an error and
+reports the uid as `UINT32_MAX`, so discod answers `who` and refuses
+`drop`.  Before libxtc 2.8 (2.1.14 on the LTS line) the call returned
+success with uid 0 there, which cannot be told from root, so discod
+also never grants on uid 0.
 
 **Health checks under a deadline.**  Before an instance is listed as
 healthy, discod resolves its host (`xtc_dns_resolve`, which on a loop runs

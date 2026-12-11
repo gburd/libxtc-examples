@@ -35,9 +35,10 @@
  * loop.  It runs as an xtc_osproc worker behind framed calls like the
  * parser, but its body calls xtc_xproc_child_main, which stands a
  * libxtc runtime up in the child and delivers each frame from the
- * parent to its root proc's mailbox; the root answers each with
- * xtc_xproc_parent_send, which the parent's xtc_osproc_call reads as
- * the reply frame.
+ * parent to its root proc's mailbox.  The root expands an archive's
+ * members side by side, a helper proc each, on the loop xtc_proc_loop
+ * names, and answers with xtc_xproc_parent_send, which the parent's
+ * xtc_osproc_call reads as the reply frame.
  *
  * Part 3, a thumbnailer with its own runtime (xtc_xproc).  The image
  * tier runs in a child that is a whole libxtc program: its own loop,
@@ -293,20 +294,56 @@ static void previews(xtc_loop_t *loop);
 /* ---- the archive expander (part 2b) ------------------------------ */
 
 /*
+ * One archive member, expanded by a helper proc of its own.  Expanding
+ * takes a moment (a decompressor), which the helper waits out with
+ * xtc_proc_sleep, a timer on the child's loop; then it reports the
+ * member's size to the root.
+ */
+struct member {
+	xtc_pid_t root;
+	int       size;
+};
+
+struct member_done {
+	char tag;                   /* 'M' */
+	int  size;
+};
+
+static void
+member_proc(void *arg)
+{
+	const struct member *m = arg;
+	struct member_done d = { 'M', m->size };
+
+	(void)xtc_proc_sleep((m->size % 7) * MS);
+	(void)xtc_send(m->root, &d, sizeof d);
+}
+
+static int
+is_member_done(const void *msg, size_t n, void *user)
+{
+	(void)user;
+	return n == sizeof(struct member_done) && *(const char *)msg == 'M';
+}
+
+/*
  * The worker's root proc, inside the child's runtime.  An archive is a
- * list of member sizes ("3 5 8"); expanding a member takes a moment (a
- * decompressor), which the root waits out with xtc_proc_sleep, a timer
- * on the child's own loop.  The answer goes back with
+ * list of member sizes ("3 5 8"), and the root expands them side by
+ * side, one helper proc each.  xtc_xproc_child_main made the child's
+ * loop itself, so the root asks for it with xtc_proc_loop, the loop the
+ * calling fiber runs on.  The answer goes back with
  * xtc_xproc_parent_send, which the parent's xtc_osproc_call reads as
  * its reply frame.
  */
 static void
 expander_root(void *arg)
 {
+	struct member mem[16];
 	char text[64], *req, *p, *end;
 	size_t len, n;
-	int members, total;
+	int members, total, i;
 	long v;
+	xtc_loop_t *loop = xtc_proc_loop();
 
 	(void)arg;
 	while (xtc_recv((void **)&req, &len, XTC_FOREVER) == XTC_OK) {
@@ -314,11 +351,25 @@ expander_root(void *arg)
 		memcpy(text, req, n);
 		text[n] = '\0';
 		xtc_free(req);
-		members = total = 0;
-		for (p = text; (v = strtol(p, &end, 10)), end != p; p = end) {
-			(void)xtc_proc_sleep((v % 7) * MS);
-			members++;
-			total += (int)v;
+		members = 0;
+		for (p = text; (v = strtol(p, &end, 10)), end != p &&
+		    members < (int)(sizeof mem / sizeof mem[0]); p = end) {
+			mem[members].root = xtc_self();
+			mem[members].size = (int)v;
+			if (xtc_proc_spawn(loop, member_proc, &mem[members], NULL,
+			    NULL) == XTC_OK)
+				members++;
+		}
+		/* mem[] outlives the helpers: each reports before this loop
+		 * takes the next request. */
+		total = 0;
+		for (i = 0; i < members; i++) {
+			struct member_done *d;
+			if (xtc_recv_match(is_member_done, NULL, (void **)&d, &n,
+			    -1) != XTC_OK)
+				break;
+			total += d->size;
+			xtc_free(d);
 		}
 		n = (size_t)snprintf(text, sizeof text, "%d members, %d bytes",
 		    members, total);
