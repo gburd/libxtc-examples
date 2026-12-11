@@ -3,7 +3,8 @@
 A loop runs many fibers on one thread, so a fiber that computes for
 milliseconds holds all of them up.  `offload.c` places one kind of
 work (a checksum over a large buffer) four ways, each the right choice
-somewhere, and checks each one.
+somewhere, and checks each one; then it gives the server's file reads
+loops of their own, each with the file-I/O policy that suits it.
 
 ```sh
 make XTC_BUILD=../../build_unix test       # from this directory
@@ -70,8 +71,43 @@ error).  A real device completes through a sync_file fence, the same
 `xtc_accel_wait_fence` as placement 2; 13_gpu_batching and
 14_hetero_batching drive real ones.
 
+## 5. File reads, a policy per loop
+
+A server's file reads go to loops of their own, and each loop gets the
+file-I/O policy that suits what it reads.  The program reads one file
+over and over on a hot loop and another once on a cold loop, while a
+front loop, standing for the server's socket and mailbox loops, keeps
+the defaults.
+
+- The cold loop serves an archive read long after it was written.  On
+  io_uring a buffered read that misses the page cache waits for the
+  device on the submitting thread, so the loop runs nothing else until
+  it returns.  `xtc_loop_set_aio_offload(loop, 1)` sends that loop's
+  `xtc_aio_*` file calls to the blocking pool, where a pool thread waits
+  instead.  A direct read does not have the problem, and a warm read
+  is many times faster on the native engine than on the pool, which is
+  why the library cannot decide it: only the program knows whether its
+  file is cold.
+- The hot loop serves cached data in large reads, four at a time.  On
+  io_uring such reads go to the ring's io-wq workers, and
+  `xtc_loop_set_iowq_workers(loop, 8, 0)` gives this one loop a cap of
+  8 bounded workers.  The process-wide `xtc_runtime_set_iowq_workers`
+  is read when a ring is created, so changing it around one loop would
+  also change any ring another thread creates meanwhile.  The cap is
+  about placement and thread count: on a device a few workers already
+  saturate, it buys no throughput.
+
+Both are set before `xtc_exec_run`, through `xtc_exec_loop(exec, i)`,
+and read back afterwards with `xtc_loop_get_aio_offload` and
+`xtc_loop_get_iowq_workers` (an untouched loop reports the process
+default).  Where the backend has no io-wq (every one but io_uring) the
+cap is `XTC_E_NOSYS`, still recorded so it reads back; `-v` says which
+happened.  The files here were just written, so both are cached, and
+the setting changes only who waits; every chunk is checked.
+
 The printed output is the same on every host: tick counts, the pinned
-CPU, and the device list print only with `-v`.
+CPU, the device list, and whether the io-wq cap reached a ring print
+only with `-v`.
 
 ## Admitting work to a device budget: batch.c
 

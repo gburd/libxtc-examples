@@ -7,7 +7,8 @@
  *
  * A server answers requests on one loop and has CPU work to do on the
  * side: a checksum over a large buffer per request.  Four ways to place
- * that work, each the right one somewhere:
+ * that work, each the right one somewhere, and then where its file reads
+ * go:
  *
  *   1. ON THE LOOP, PREEMPTED.  A fiber that computes for milliseconds
  *      starves every other fiber of its loop.  The per-thread CPU-time
@@ -43,6 +44,15 @@
  *   4. ON A DEVICE.  xtc_accel_probe lists the GPUs and NPUs present; the
  *      program prints how many (with -v, their nodes).  A real device
  *      completes through a sync_file fence, the same wait as 2.
+ *   5. FILE READS, A POLICY PER LOOP.  The server's reads go to loops of
+ *      their own, each set for what it reads.  Cold buffered reads (an
+ *      archive read long after it was written) take the blocking pool
+ *      (xtc_loop_set_aio_offload): on io_uring a read that misses the page
+ *      cache sleeps in the block layer on the loop thread itself.  Large
+ *      cached reads (a hot index) stay on the native engine, which hands
+ *      them to the ring's io-wq workers, and that loop gets its own worker
+ *      cap (xtc_loop_set_iowq_workers).  The front loop keeps the
+ *      defaults.  The getters read each setting back.
  *
  * The printed output is the same on every host: counts that depend on
  * the CPU or the device list print only with -v.
@@ -438,6 +448,200 @@ on_a_device(void)
 	}
 }
 
+/* ---- 5. file reads, a policy per loop ----------------------------- */
+
+/*
+ * The same reader runs on two loops; only the loop's file-I/O policy
+ * differs (xtc_loop.h, PER-LOOP FILE-I/O POLICY):
+ *
+ *   hot loop   a file served again and again, so its pages are in the
+ *              page cache.  The native engine is the fast path for a warm
+ *              read (the pool's thread hop costs more than the read), and
+ *              on io_uring a large cached read with others in flight goes
+ *              to the ring's io-wq workers, so this loop gets its own cap
+ *              on them.  The process-wide cap (xtc_runtime_set_iowq_workers)
+ *              would also change every other loop's ring.
+ *   cold loop  an archive read once, long after it was written.  A
+ *              buffered read that misses the page cache waits for the
+ *              device on the submitting thread under io_uring, and the
+ *              loop runs nothing else meanwhile; on the blocking pool a
+ *              pool thread waits instead.  A direct read does not have the
+ *              problem, which is why this is a knob and not a rule.
+ *
+ * Here both files were just written, so both are cached and the setting
+ * changes only who waits.  The front loop, which stands for the socket
+ * and mailbox loops of a server, keeps the defaults.
+ */
+
+#define FILE_BYTES (4u << 20)
+#define READ_CHUNK (256u << 10)
+#define READS_AT_ONCE 4  /* io_uring hands a cached read to io-wq only
+                          * when it has 3 others in flight */
+#define HOT_PASSES 4
+#define HOT_IOWQ_BOUND 8 /* 8 bound workers suit large cached reads */
+
+enum { FRONT_LOOP, HOT_LOOP, COLD_LOOP, N_FILE_LOOPS };
+
+struct reader {
+	int fd;
+	int passes;
+	int bad;                /* chunks that did not read back intact */
+	xtc_pid_t pid;
+	unsigned char bufs[READS_AT_ONCE][READ_CHUNK];
+};
+
+static struct reader readers[2]; /* [0] on the hot loop, [1] on the cold */
+static int front_replies;
+
+/* Read the file passes times, READS_AT_ONCE chunks per batch, and check
+ * each chunk against the bytes it was written from.  Started by the front
+ * end's message, which carries the pid to answer. */
+static void
+reader_proc(void *arg)
+{
+	xtc_aio_req_t req[READS_AT_ONCE];
+	struct reader *r = arg;
+	xtc_pid_t from;
+	uint32_t off;
+	size_t n;
+	void *m;
+	int pass, i;
+
+	if (xtc_recv(&m, &n, XTC_FOREVER) != XTC_OK)
+		return;
+	memcpy(&from, m, sizeof from);
+	xtc_free(m);
+	for (pass = 0; pass < r->passes; pass++)
+		for (off = 0; off < FILE_BYTES; off += READ_CHUNK * READS_AT_ONCE) {
+			for (i = 0; i < READS_AT_ONCE; i++) {
+				req[i] = (xtc_aio_req_t)XTC_AIO_REQ_INIT;
+				req[i].fd = r->fd;
+				req[i].buf = r->bufs[i];
+				req[i].len = READ_CHUNK;
+				req[i].off = (int64_t)off + (int64_t)i * READ_CHUNK;
+			}
+			if (xtc_aio_preadn(req, READS_AT_ONCE) != XTC_OK) {
+				r->bad++;
+				continue;
+			}
+			for (i = 0; i < READS_AT_ONCE; i++)
+				if (req[i].res != (int64_t)READ_CHUNK ||
+				    memcmp(r->bufs[i], buf + req[i].off,
+				    READ_CHUNK) != 0)
+					r->bad++;
+		}
+	(void)xtc_send(from, &r->bad, sizeof r->bad);
+}
+
+/* The front end hands each reader its job and collects the answers. */
+static void
+front_proc(void *arg)
+{
+	xtc_pid_t self = xtc_self();
+	size_t n;
+	void *m;
+	int i;
+
+	(void)arg;
+	for (i = 0; i < 2; i++)
+		if (xtc_send(readers[i].pid, &self, sizeof self) != XTC_OK)
+			return;
+	for (i = 0; i < 2; i++) {
+		if (xtc_recv(&m, &n, XTC_FOREVER) != XTC_OK)
+			return;
+		xtc_free(m);
+		front_replies++;
+	}
+}
+
+/* A temporary file holding the first FILE_BYTES of buf; *fd stays open. */
+static int
+make_file(char *path, size_t cap, int *fd)
+{
+	size_t done = 0;
+
+	if (xtc_fs_tmpdir(path, cap) != XTC_OK ||
+	    xtc_strlcat(path, "/offload.XXXXXX", cap) >= cap ||
+	    xtc_fs_mkstemp(path, fd) != XTC_OK)
+		return XTC_E_IO;
+	if (xtc_fs_pwrite(*fd, buf, FILE_BYTES, 0, &done) != XTC_OK ||
+	    done != FILE_BYTES)
+		return XTC_E_IO;
+	return XTC_OK;
+}
+
+static void
+file_reads(void)
+{
+	static const char *const name[2] = { "hot", "cold" };
+	xtc_exec_opts_t eo = XTC_EXEC_OPTS_INIT;
+	xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+	xtc_exec_t *exec = NULL;
+	xtc_loop_t *loop[N_FILE_LOOPS];
+	unsigned hot_b = 0, hot_u = 0, front_b = 0, front_u = 0, dflt_b, dflt_u;
+	int on[N_FILE_LOOPS], i, cap_rc, ok = 1;
+	char path[2][600];
+
+	eo.n_loops = N_FILE_LOOPS;
+	for (i = 0; i < 2; i++) {
+		readers[i].fd = -1;
+		readers[i].passes = i == 0 ? HOT_PASSES : 1;
+		if (make_file(path[i], sizeof path[i], &readers[i].fd) != XTC_OK)
+			ok = 0;
+	}
+	if (!ok || xtc_exec_create(&eo, &exec) != XTC_OK) {
+		check(0, "file reads: the files and the executor were made");
+		return;
+	}
+	for (i = 0; i < N_FILE_LOOPS; i++)
+		loop[i] = xtc_exec_loop(exec, i);
+
+	/* The policy, set before xtc_exec_run, the natural call site.  The
+	 * io-wq cap is XTC_E_NOSYS where the backend has no io-wq (all but
+	 * io_uring); the value is still recorded and reads back. */
+	(void)xtc_loop_set_aio_offload(loop[COLD_LOOP], 1);
+	cap_rc = xtc_loop_set_iowq_workers(loop[HOT_LOOP], HOT_IOWQ_BOUND, 0);
+
+	for (i = 0; i < 2 && ok; i++) {
+		po.name = name[i];
+		ok = xtc_proc_spawn(loop[HOT_LOOP + i], reader_proc, &readers[i],
+		    &po, &readers[i].pid) == XTC_OK;
+	}
+	po.name = "front";
+	if (!ok ||
+	    xtc_proc_spawn(loop[FRONT_LOOP], front_proc, NULL, &po, NULL) !=
+	        XTC_OK ||
+	    xtc_exec_run(exec) != XTC_OK)
+		ok = 0;
+
+	/* Read the policy back, as an admin endpoint would report it. */
+	for (i = 0; i < N_FILE_LOOPS; i++)
+		if (xtc_loop_get_aio_offload(loop[i], &on[i]) != XTC_OK)
+			on[i] = -1;
+	(void)xtc_loop_get_iowq_workers(loop[HOT_LOOP], &hot_b, &hot_u);
+	(void)xtc_loop_get_iowq_workers(loop[FRONT_LOOP], &front_b, &front_u);
+	xtc_runtime_get_iowq_workers(&dflt_b, &dflt_u);
+	xtc_exec_destroy(exec);
+	for (i = 0; i < 2; i++) {
+		(void)xtc_fs_close(readers[i].fd);
+		(void)xtc_fs_unlink(path[i]);
+	}
+	if (verbose)
+		printf("  hot loop's io-wq cap: %s\n", cap_rc == XTC_OK ?
+		    "applied to its ring" : cap_rc == XTC_E_NOSYS ?
+		    "recorded; no io-wq on this backend" : xtc_strerror(cap_rc));
+	check(ok && on[FRONT_LOOP] == 0 && on[HOT_LOOP] == 0 &&
+	        on[COLD_LOOP] == 1,
+	    "file reads: only the cold-read loop takes the blocking pool");
+	check((cap_rc == XTC_OK || cap_rc == XTC_E_NOSYS) &&
+	        hot_b == HOT_IOWQ_BOUND && hot_u == 0 && front_b == dflt_b &&
+	        front_u == dflt_u,
+	    "file reads: the hot loop has its own io-wq cap, the front loop "
+	    "the process default");
+	check(front_replies == 2 && readers[0].bad == 0 && readers[1].bad == 0,
+	    "file reads: every chunk came back intact on both loops");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -449,7 +653,8 @@ main(int argc, char **argv)
 		printf("usage: %s [-v]\n"
 		       "Places CPU work four ways next to a loop: preempted on "
 		       "the loop, on a pinned thread behind a fence, on the "
-		       "blocking pool, on a device.  -v prints host details.\n",
+		       "blocking pool, on a device; then file reads on loops "
+		       "with a policy each.  -v prints host details.\n",
 		    argv[0]);
 		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
 	}
@@ -460,6 +665,7 @@ main(int argc, char **argv)
 	on_a_thread();
 	on_the_pool();
 	on_a_device();
+	file_reads();
 	printf("%s\n", failures == 0 ? "OK" : "FAIL");
 	return failures == 0 ? 0 : 1;
 }
