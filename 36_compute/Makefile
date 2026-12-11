@@ -13,16 +13,25 @@ LIBS_X := $(shell sed -n 's/^LIBS[[:space:]]*=[[:space:]]*//p' $(XTC_BUILD)/Make
 LIBXTC  = $(XTC_BUILD)/libxtc.a -pthread $(LIBS_X)
 
 .PHONY: all test clean
-all: offload
+all: offload batch
 
 offload: offload.c $(XTC_BUILD)/libxtc.a
 	$(CC) $(CFLAGS) -I$(XTC_INC) -I$(XTC_BUILD) -o $@ offload.c $(LIBXTC)
 
-test: offload
+batch: batch.c $(XTC_BUILD)/libxtc.a
+	$(CC) $(CFLAGS) -I$(XTC_INC) -I$(XTC_BUILD) -o $@ batch.c $(LIBXTC)
+
+# batch needs --enable-sched-policy; elsewhere it prints one line and
+# exits 0, so it is compared with expected_batch.txt only where it runs.
+test: offload batch
 	./offload > offload.out
 	diff -u expected_offload.txt offload.out
 	./offload --help >/dev/null
-	@rm -f offload.out
+	./batch > batch.out
+	if grep -q 'not a --enable-sched-policy build' batch.out; then \
+		cat batch.out; else diff -u expected_batch.txt batch.out; fi
+	./batch --help >/dev/null
+	@rm -f offload.out batch.out
 
 clean:
 	rm -f offload batch *.out

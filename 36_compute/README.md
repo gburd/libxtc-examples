@@ -51,3 +51,44 @@ error).  A real device completes through a sync_file fence, the same
 
 The printed output is the same on every host: tick counts, the pinned
 CPU, and the device list print only with `-v`.
+
+## Admitting work to a device budget: batch.c
+
+`batch.c` is the scheduler of an inference server, in miniature.  Two
+devices, each with 8 units of memory, and one batch group per device
+(`xtc_batch_create_async`), each on its own loop.  A request is 40
+steps of device work (a 0.2 ms iteration on the blocking pool stands in
+for a kernel launch), and the memory it holds grows a unit every 8
+steps, as a decoding sequence's cache does.
+
+- A front-end loop that owns neither group hands each request in
+  across loops (`xtc_batch_submit_mt`, with a back-off on
+  `XTC_E_AGAIN`: there is no blocking submit) to the group its key
+  routes to (`xtc_batch_router_create`, `xtc_batch_route`): a key always
+  reaches the same device, which keeps its cache warm.
+  `xtc_batch_loop_for_device` would place each group on the loop
+  nearest its device; with no device present it answers loop 0, and the
+  program keeps one loop per device.
+- When a growth does not fit (`xtc_batch_recharge` returns
+  `XTC_E_AGAIN`), the collect takes back the youngest other member
+  (`xtc_batch_preempt`): its units free at once, it drops its state, and
+  it waits first in line to start over with one unit.  The oldest keep
+  running and the youngest are recomputed, which is vLLM's policy.
+- The front end changes requests while they run, from its own loop: in
+  one all-or-nothing call (`xtc_batch_change_mt`) it takes one request
+  back and grows another into the room that frees; it preempts one and
+  recharges it smaller (`xtc_batch_preempt_mt`, `xtc_batch_recharge_mt`);
+  it cancels one (`xtc_batch_cancel_mt`, outcome `XTC_E_ABORTED`); and it
+  resumes one that a step had BLOCKED waiting for input
+  (`xtc_batch_resume_mt`).  The engine applies cross-loop changes at its
+  next iteration boundary, in the order they were made.  A recharge it
+  cannot fit is reported to the group's `charge_refused` callback.
+- Each device loop runs a scheduling policy (`xtc_sched_policy_set`)
+  that prefers a lane with batch members ready; `xtc_sched_get_stats`
+  counts its choices, and `xtc_batch_get_async_stats` the cross-loop
+  hand-ins.
+
+It needs a libxtc configured `--enable-sched-policy`; elsewhere the
+batch calls return `XTC_E_NOSYS` and the program says so and exits 0.
+How many preemptions happen depends on the timing, so `-v` prints the
+counters and the checked output does not.

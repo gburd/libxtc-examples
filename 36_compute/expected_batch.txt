@@ -1,0 +1,8 @@
+12 requests over 2 devices of 8 units: 11 finished, 1 cancelled
+ok: every request finished but the cancelled one
+ok: the blocked request resumed from another loop and finished
+ok: a growth that did not fit preempted the youngest
+ok: every request was handed in across loops
+ok: the loops' policy chose lanes
+ok: each key routed to the device key % 2 names
+OK
