@@ -1,0 +1,5 @@
+ok: on the loop: the echo fiber kept running while the compute ran
+ok: on a compute thread: every job completed through its fence
+ok: on the blocking pool: the call's result came back to the fiber
+ok: the device probe answered (absence is not an error)
+OK
