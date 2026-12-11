@@ -141,12 +141,15 @@ on_the_loop(void)
 
 /* ---- 2. a pinned compute thread, completing through a fence ------- */
 
+/* A job and its answer travel through the pipes, so the two threads
+ * share no memory: the pipe is the only hand-off. */
 struct job {
-	size_t off, n;
+	uint32_t idx;
+	uint32_t pad;
+	uint64_t off, n;
 	uint64_t sum;
 };
 
-static struct job jobs[N_JOBS];
 static int work_pipe[2], fence_pipe[2];
 static xtc_notify_t *stop_note;
 static int pinned_cpu = -1;
@@ -178,7 +181,7 @@ static void *
 compute_thread(void *arg)
 {
 	xtc_wait_item_t items[2];
-	unsigned char idx;
+	struct job j;
 	int ready;
 
 	(void)arg;
@@ -194,11 +197,11 @@ compute_thread(void *arg)
 			return NULL;
 		if (items[1].revents)
 			return NULL; /* the server is stopping */
-		if (read(work_pipe[0], &idx, 1) != 1 || idx >= N_JOBS)
+		if (read(work_pipe[0], &j, sizeof j) != (ssize_t)sizeof j)
 			return NULL;
-		jobs[idx].sum = checksum(jobs[idx].off, jobs[idx].n, 4);
-		/* Signal the job's fence, as a device would. */
-		if (write(fence_pipe[1], &idx, 1) != 1)
+		j.sum = checksum((size_t)j.off, (size_t)j.n, 4);
+		/* Signal the job's fence, as a device would, with the answer. */
+		if (write(fence_pipe[1], &j, sizeof j) != (ssize_t)sizeof j)
 			return NULL;
 	}
 }
@@ -208,23 +211,26 @@ static int fence_ok;
 static void
 submit_proc(void *arg)
 {
-	unsigned char idx, done;
+	struct job j, done;
 	int i;
 
 	(void)arg;
 	for (i = 0; i < N_JOBS; i++) {
-		idx = (unsigned char)i;
-		jobs[i].off = (size_t)i * (BUF_BYTES / N_JOBS);
-		jobs[i].n = BUF_BYTES / N_JOBS;
-		if (write(work_pipe[1], &idx, 1) != 1)
+		memset(&j, 0, sizeof j);
+		j.idx = (uint32_t)i;
+		j.off = (uint64_t)i * (BUF_BYTES / N_JOBS);
+		j.n = BUF_BYTES / N_JOBS;
+		if (write(work_pipe[1], &j, sizeof j) != (ssize_t)sizeof j)
 			return;
 		/* Park this fiber on the fence: no thread is held while the
 		 * compute thread works.  10 s is the give-up time. */
 		if (xtc_accel_wait_fence(fence_pipe[0],
 		        10LL * 1000 * 1000 * 1000) != XTC_OK ||
-		    read(fence_pipe[0], &done, 1) != 1 || done != idx)
+		    read(fence_pipe[0], &done, sizeof done) !=
+		        (ssize_t)sizeof done ||
+		    done.idx != j.idx)
 			return;
-		if (jobs[i].sum != checksum(jobs[i].off, jobs[i].n, 4))
+		if (done.sum != checksum((size_t)j.off, (size_t)j.n, 4))
 			return;
 		fence_ok++;
 	}
