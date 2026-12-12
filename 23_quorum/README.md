@@ -14,7 +14,7 @@ make XTC_BUILD=../../build_unix test       # from this directory
 
 ```
 put k1=201 v2, 5 ms: resource temporarily unavailable, the slow replica did not answer in time
-put k2=300 v1, 50 ms: operation aborted, replica 0 was down
+put k2=300 v1, 2000 ms: operation aborted, replica 0 was down
 get k2: 300, read repair wrote 1 replica
 ```
 
@@ -34,7 +34,7 @@ with `XTC_E_ABORTED`.  A replica that refuses a request can never leave
 the coordinator waiting.
 
 Why not a reply message and `xtc_recv`?  A future can be composed: "the
-first of these three", "all of these three, each within 50 ms", "when
+first of these three", "all of these three, each within 2 s", "when
 this one arrives, start that".  A reply message has to be matched by
 hand for each of those.
 

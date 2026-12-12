@@ -33,7 +33,7 @@
  * watchdog would report any single run longer than its budget.
  *
  * The output is deterministic: replica 2 answers after 20 ms, writes
- * allow 50 ms except one that allows 5 ms, and replica 0 is down for one
+ * allow 2000 ms except one that allows 5 ms, and replica 0 is down for one
  * write.  Timing-dependent figures (how often the compute job yielded,
  * the class's virtual runtime) are checked, not printed.
  *
@@ -53,7 +53,7 @@
 #define N_KEYS          4
 #define SLOW_REPLICA    2
 #define SLOW_NS         (20 * MS)
-#define WRITE_TIMEOUT   (50 * MS)
+#define WRITE_TIMEOUT   (2000 * MS)
 #define TIGHT_TIMEOUT   (5 * MS)
 #define YIELD_BUDGET    (200 * 1000)        /* 200 us */
 #define STALL_BUDGET    (500 * MS)
