@@ -64,6 +64,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L /* mkdtemp */
 #endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1 /* macOS: mkdtemp under _POSIX_C_SOURCE */
+#endif
 
 #include <errno.h>
 #include <signal.h>
