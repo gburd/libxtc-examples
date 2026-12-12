@@ -54,8 +54,11 @@
 #define NEAR     60000              /* under the 65536-row nursery bound */
 /* The open's memory: a fixed part (the pool, run headers, the engine's
  * tables), and per nursery row its frame (the 200-byte row) and its
- * keydir entry, about 360 bytes measured (REVIEW-sbconv2 N3). */
-#define RSS_BASE    (8L * 1024)     /* KiB */
+ * keydir entry, about 360 bytes measured (REVIEW-sbconv2 N3).  The
+ * fixed part depends on the host: 3.6 MiB on 24 CPUs, 4.7 to 8.6 MiB on
+ * 32 (malloc's per-thread arenas), so its bound is 16 MiB, still far
+ * below the +69 MiB of an open that loads every row. */
+#define RSS_BASE    (16L * 1024)    /* KiB */
 #define RSS_PER_ROW 640L            /* bytes */
 
 /* AddressSanitizer keeps freed memory in its quarantine (256 MiB by
