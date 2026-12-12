@@ -332,6 +332,27 @@ compute_thread(void *arg)
 
 static int fence_ok;
 
+/*
+ * Wait for a fence fd to signal.  xtc_accel_wait_fence is the call for a
+ * device fence, and is XTC_E_NOSYS where libxtc has no accelerator
+ * support (macOS, Windows).  This fence is a pipe, which any fd wait can
+ * park on, so there the fiber parks with xtc_proc_wait_fd instead.
+ */
+static int
+wait_fence(int fd, int64_t timeout_ns)
+{
+	uint32_t revents = 0;
+	int rc;
+
+	rc = xtc_accel_wait_fence(fd, timeout_ns);
+	if (rc != XTC_E_NOSYS)
+		return rc;
+	rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE, timeout_ns, &revents);
+	if (rc == XTC_OK && (revents & XTC_IO_READABLE) == 0)
+		return XTC_E_AGAIN;
+	return rc;
+}
+
 static void
 submit_proc(void *arg)
 {
@@ -348,8 +369,8 @@ submit_proc(void *arg)
 			return;
 		/* Park this fiber on the fence: no thread is held while the
 		 * compute thread works.  10 s is the give-up time. */
-		if (xtc_accel_wait_fence(fence_pipe[0],
-		        10LL * 1000 * 1000 * 1000) != XTC_OK ||
+		if (wait_fence(fence_pipe[0], 10LL * 1000 * 1000 * 1000) !=
+		        XTC_OK ||
 		    read(fence_pipe[0], &done, sizeof done) !=
 		        (ssize_t)sizeof done ||
 		    done.idx != j.idx)

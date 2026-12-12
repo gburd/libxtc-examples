@@ -55,7 +55,9 @@ The thread waits for work and for the stop signal in one call,
 `xtc_thrd_wait` over a pipe and an `xtc_notify`, and completes each job
 by writing a second pipe, the shape of a device's completion fence.
 The submitting fiber parks on that fence with `xtc_accel_wait_fence`,
-which holds no thread while it waits.
+which holds no thread while it waits.  Where libxtc has no accelerator
+support (macOS and Windows) that call is `XTC_E_NOSYS`, and since this
+fence is a pipe the fiber parks on it with `xtc_proc_wait_fd` instead.
 
 ## 3. On the blocking pool
 
