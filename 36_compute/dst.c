@@ -21,8 +21,10 @@
  *     device queue does.  Outside a run, begin stores NULL and complete
  *     delivers at once, so the same code runs in production.
  *   - xtc_sim_fd_ready_at makes an fd the run owns ready at a seeded
- *     virtual time (xtc_sim_rand, the application's own stream): a simulated device's completion fence.  The fiber
- *     waits on it with xtc_accel_wait_fence, as on a real sync_file.
+ *     virtual time (xtc_sim_rand, the application's own stream): a
+ *     simulated device's completion fence.  The fiber waits on it with
+ *     xtc_accel_wait_fence, as on a real sync_file (with xtc_proc_wait_fd
+ *     where libxtc has no accelerator support).
  *
  * Per seed, a submitter proc on loop 1 sends N jobs to the compute
  * thread and M to the device, and a monitor proc on loop 2 counts the
@@ -139,6 +141,30 @@ deadline_passed(int64_t deadline_ns)
 	return xtc_clock_mono() >= deadline_ns;
 }
 
+/*
+ * Wait for the device's fence.  xtc_accel_wait_fence is XTC_E_NOSYS where
+ * libxtc has no accelerator support (macOS, Windows); the fence here is a
+ * pipe the simulator makes ready, which xtc_proc_wait_fd parks on as
+ * well, so there the fiber waits with that instead.
+ */
+static int
+wait_fence(int fd, int64_t timeout_ns)
+{
+	uint32_t revents = 0;
+	int rc;
+
+	rc = xtc_accel_wait_fence(fd, timeout_ns);
+	if (rc != XTC_E_NOSYS)
+		return rc;
+	/* XTC_WAIT_FD_ONLY: mail must not end the wait, as it does not end
+	 * xtc_accel_wait_fence's. */
+	rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE | XTC_WAIT_FD_ONLY,
+	    timeout_ns, &revents);
+	if (rc == XTC_OK && (revents & XTC_IO_READABLE) == 0)
+		return XTC_E_AGAIN;
+	return rc;
+}
+
 static void
 forward(int id, int *pending)
 {
@@ -190,7 +216,7 @@ submitter_proc(void *arg)
 		(void)xtc_sim_fd_ready_at(fence[0],
 		    xtc_clock_mono() + (int64_t)xtc_sim_rand(MAX_DELAY),
 		    XTC_IO_READABLE);
-		if (xtc_accel_wait_fence(fence[0], 10 * 1000 * MS) != XTC_OK)
+		if (wait_fence(fence[0], 10 * 1000 * MS) != XTC_OK)
 			rec.bad++;
 		(void)xtc_sim_fd_ready_at(fence[0], 0, 0); /* withdraw */
 		rec.dev_at[i] = xtc_clock_mono();

@@ -347,7 +347,10 @@ wait_fence(int fd, int64_t timeout_ns)
 	rc = xtc_accel_wait_fence(fd, timeout_ns);
 	if (rc != XTC_E_NOSYS)
 		return rc;
-	rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE, timeout_ns, &revents);
+	/* XTC_WAIT_FD_ONLY: mail must not end the wait, as it does not end
+	 * xtc_accel_wait_fence's. */
+	rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE | XTC_WAIT_FD_ONLY,
+	    timeout_ns, &revents);
 	if (rc == XTC_OK && (revents & XTC_IO_READABLE) == 0)
 		return XTC_E_AGAIN;
 	return rc;
