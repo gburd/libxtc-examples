@@ -65,7 +65,10 @@
  * the offload pool (xtc_blocking_run), and the endpoint reads the pool
  * too (xtc_blocking_stat: threads busy, jobs queued and how long they
  * waited) -- the number that says whether a slow request was slow in
- * the device or in the queue for a pool thread.  The end-of-run report is CPU work (it ranks all requests by
+ * the device or in the queue for a pool thread.  A scraper gets both
+ * without code: xtc_runtime_set_metrics(1) adds them to the Prometheus
+ * page (xtc_metrics_write_prometheus) as xtc_loop_*{loop="N"} and
+ * xtc_blocking_*, next to the program's own metrics.  The end-of-run report is CPU work (it ranks all requests by
  * id over several threads, an xtc_par pool of 3), and the pool's own
  * counters (xtc_par_stats) and per-worker view (xtc_inspect_pars) show
  * that every worker took part and how many chunks each ran.
@@ -479,6 +482,19 @@ static xtc_exec_t *exec;
 static xtc_loop_stats_t loop_mid = XTC_LOOP_STATS_INIT;
 static xtc_blocking_stat_t pool_mid = XTC_BLOCKING_STAT_INIT;
 static int admin_rc = XTC_OK;
+static int page_has_loop, page_has_pool;
+
+/* The scrape endpoint's writer: what a /metrics handler would send. */
+static int
+scrape_page(const char *buf, size_t len, void *user)
+{
+	(void)len;
+	(void)user;
+	page_has_loop = strstr(buf, "xtc_loop_busy_seconds_total{loop=") !=
+	    NULL;
+	page_has_pool = strstr(buf, "\nxtc_blocking_threads ") != NULL;
+	return 0;
+}
 
 /* The admin endpoint: look at the loops and the offload pool once the
  * service is busy, as a metrics scrape would. */
@@ -490,6 +506,10 @@ admin_proc(void *arg)
 	(void)xtc_inspect_loops(visit_loop, &loop_seen);
 	if ((admin_rc = xtc_exec_loop_stats(exec, 0, &loop_mid)) == XTC_OK)
 		admin_rc = xtc_blocking_stat(&pool_mid);
+	/* The scrape: the program's metrics, then the runtime's. */
+	if (admin_rc == XTC_OK &&
+	    xtc_metrics_write_prometheus(scrape_page, NULL) < 0)
+		admin_rc = XTC_E_IO;
 }
 
 /* What the loop and the offload pool said, mid-run and at the end. */
@@ -501,6 +521,8 @@ host_report(void)
 	int nslow = slow[ROUTE_GET] + slow[ROUTE_SCAN];
 
 	check(admin_rc == XTC_OK, "the admin read the loop and the pool");
+	check(page_has_loop && page_has_pool,
+	    "the scrape carried the runtime's loop and pool families");
 	if (xtc_exec_loop_stats(exec, 0, &ls) != XTC_OK ||
 	    xtc_blocking_stat(&bs) != XTC_OK) {
 		check(0, "read the counters after the run");
@@ -659,6 +681,7 @@ main(int argc, char **argv)
 	(void)xtc_tail_app_name(APP_DONE, "request_done");
 	(void)xtc_trace_reset();
 	(void)xtc_trace_enable(1);
+	(void)xtc_runtime_set_metrics(1);
 	if (metrics_create() != 0 || service_run() != 0) {
 		fprintf(stderr, "observe: setup failed\n");
 		return 1;

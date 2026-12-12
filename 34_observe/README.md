@@ -99,6 +99,14 @@ small, not because the call was; the two need different fixes.  The
 program checks that all nine slow calls ran on the pool and that the
 loop's time only grows between the mid-run read and the end.
 
+An exporter gets the same numbers without code:
+`xtc_runtime_set_metrics(1)` makes `xtc_metrics_write_prometheus` add
+the runtime's families after the program's own, one sample per live
+loop (`xtc_loop_busy_seconds_total{loop="1"}` and the rest) and the
+pool's (`xtc_blocking_queue_wait_seconds_total` and the rest).  The
+admin endpoint renders the page the way a `/metrics` handler would and
+checks both are on it.
+
 The end-of-run report ranks every request by id, CPU work it spreads
 over an `xtc_par` pool of three threads (the calling thread is worker 0).
 `xtc_par_stats` counts one dispatch and one chunk per item, and
