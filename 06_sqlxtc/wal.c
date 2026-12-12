@@ -442,11 +442,7 @@ struct wal_rd {
 static void
 wal_rd_seq(int fd)
 {
-#if defined(POSIX_FADV_SEQUENTIAL)
-	(void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#else
-	(void)fd;
-#endif
+	(void)xtc_fs_fadvise(fd, 0, 0, XTC_FS_ADVICE_SEQUENTIAL);
 }
 
 static void
@@ -991,17 +987,20 @@ wal_reset_marks(wal_t *w, uint64_t pos, uint64_t lsn)
 static int
 wal_open_fd(const char *path, int flags, int *dsync)
 {
+	uint32_t fl = XTC_FS_READ | XTC_FS_WRITE;
 	int fd;
+
+	if (flags & O_CREAT)
+		fl |= XTC_FS_CREATE;
+	if (flags & O_TRUNC)
+		fl |= XTC_FS_TRUNC;
 	*dsync = 0;
-#if defined(O_DSYNC)
 	if (strcmp(xtc_io_backend_name(), "sim") != 0 &&
-	    (fd = open(path, flags | O_DSYNC, 0600)) >= 0) {
+	    xtc_fs_open(path, fl | XTC_FS_DSYNC, &fd) == XTC_OK) {
 		*dsync = 1;
 		return fd;
 	}
-#endif
-	fd = open(path, flags, 0600);
-	return fd;
+	return xtc_fs_open(path, fl, &fd) == XTC_OK ? fd : -1;
 }
 
 /*
@@ -1030,7 +1029,7 @@ wal_open_fd(const char *path, int flags, int *dsync)
 #ifndef WAL_DIO
 #define WAL_DIO 1
 #endif
-#if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
+#if WAL_DIO && defined(O_DIRECT)
 /* 1 if fd's filesystem takes WAL_BLK direct I/O (see above). */
 static int
 wal_dio_align_ok(int fd)
@@ -1046,10 +1045,9 @@ wal_dio_align_ok(int fd)
 static void
 wal_dio_setup(wal_t *w)
 {
-#if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
+#if WAL_DIO && defined(O_DIRECT)
 	size_t n;
 	uint64_t a;
-	int fl;
 	w->dio = 0;
 	if (!w->dsync || !wal_dio_align_ok(w->fd))
 		return;
@@ -1064,8 +1062,7 @@ wal_dio_setup(wal_t *w)
 	if (n > 0 && pread(w->fd, w->ring + (a & (WAL_RING - 1)), n,
 	    (off_t)wal_foff(w, a)) != (ssize_t)n)
 		return;
-	if ((fl = fcntl(w->fd, F_GETFL)) < 0 ||
-	    fcntl(w->fd, F_SETFL, fl | O_DIRECT) != 0)
+	if (xtc_fs_set_direct(w->fd, 1) != XTC_OK)
 		return;
 	/* Probe: write that block back the way the first flush will (the
 	 * same bytes, zeros past the end).  A filesystem that takes the flag
@@ -1074,7 +1071,7 @@ wal_dio_setup(wal_t *w)
 	memset(w->stage + n, 0, WAL_BLK - n);
 	if (pwrite(w->fd, w->stage, WAL_BLK, (off_t)wal_foff(w, a)) !=
 	    (ssize_t)WAL_BLK) {
-		(void)fcntl(w->fd, F_SETFL, fl);
+		(void)xtc_fs_set_direct(w->fd, 0);
 		return;
 	}
 	if (a + WAL_BLK > w->pre_end)
@@ -2793,16 +2790,13 @@ static _Alignas(WAL_BLK) const uint8_t wal_zeros[WAL_PRE_LEN];
 static int
 wal_pre_dio(const wal_t *w, int fd, int dsync)
 {
-#if WAL_DIO && defined(O_DIRECT) && defined(F_GETFL)
-	int fl;
-
+#if WAL_DIO && defined(O_DIRECT)
 	if (!dsync || w->stage == NULL || !wal_dio_align_ok(fd) ||
-	    (fl = fcntl(fd, F_GETFL)) < 0 ||
-	    fcntl(fd, F_SETFL, fl | O_DIRECT) != 0)
+	    xtc_fs_set_direct(fd, 1) != XTC_OK)
 		return 0;
 	if (pwrite(fd, wal_zeros, WAL_BLK, (off_t)WAL_SEG_HDR) !=
 	    (ssize_t)WAL_BLK) {
-		(void)fcntl(fd, F_SETFL, fl);
+		(void)xtc_fs_set_direct(fd, 0);
 		return 0;
 	}
 	return 1;
@@ -3621,15 +3615,13 @@ wal_cmp_flush(struct wal_cmp_ctx *c)
 		else
 			done += (size_t)n;
 	}
-#if defined(SYNC_FILE_RANGE_WRITE)
 	/* Start the chunk's write-back now (advisory, no wait): the dump
 	 * of the live set is hundreds of MB, and left to the kernel it was
 	 * written back in one burst that the log's own syncs queued behind
-	 * (PostgreSQL's checkpoint_flush_after does the same). */
+	 * (PostgreSQL's checkpoint_flush_after does the same).  XTC_E_NOSYS
+	 * off Linux: the kernel's own write-back then. */
 	if (!c->err && c->blen > 0)
-		(void)sync_file_range(c->fd, c->boff, (off_t)c->blen,
-		    SYNC_FILE_RANGE_WRITE);
-#endif
+		(void)xtc_aio_sync_range(c->fd, c->boff, (int64_t)c->blen, 0);
 	c->boff += (off_t)c->blen;
 	c->blen = 0;
 }
