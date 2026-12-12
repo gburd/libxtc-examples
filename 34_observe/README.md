@@ -85,6 +85,20 @@ process asks the runtime about every loop while the service is busy
 the way an admin endpoint would, and the program checks it saw the one
 loop and all seven procs.
 
+The service runs on a one-loop executor, so the same endpoint reads the
+loop's own counters with `xtc_exec_loop_stats`: `busy_ns` and
+`poll_wait_ns`, the loop thread's time outside and inside a blocking
+poll (busy over the sum is the loop's utilization, the number to alert
+on before a loop saturates), and `runq_len`, the work waiting for it.
+The slow path is a call that blocks its thread, so a worker hands it to
+the offload pool with `xtc_blocking_run`, and the endpoint reads the
+pool with `xtc_blocking_stat`: threads, how many are busy, jobs queued,
+and `queue_wait_ns`, how long jobs waited for a thread.  A slow request
+whose call waited long in that queue was slow because the pool was too
+small, not because the call was; the two need different fixes.  The
+program checks that all nine slow calls ran on the pool and that the
+loop's time only grows between the mid-run read and the end.
+
 The end-of-run report ranks every request by id, CPU work it spreads
 over an `xtc_par` pool of three threads (the calling thread is worker 0).
 `xtc_par_stats` counts one dispatch and one chunk per item, and
