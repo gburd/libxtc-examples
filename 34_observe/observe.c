@@ -666,6 +666,7 @@ int
 main(int argc, char **argv)
 {
 	unsigned env_mask;
+	int metrics_on = 0;
 
 	if (argc > 1) {
 		printf("usage: %s\n"
@@ -681,7 +682,13 @@ main(int argc, char **argv)
 	(void)xtc_tail_app_name(APP_DONE, "request_done");
 	(void)xtc_trace_reset();
 	(void)xtc_trace_enable(1);
-	(void)xtc_runtime_set_metrics(1);
+	/* A library that embeds the service may have its own view; read
+	 * back what is in force rather than assuming the call took. */
+	if (xtc_runtime_set_metrics(1) != XTC_OK ||
+	    xtc_runtime_get_metrics(&metrics_on) != XTC_OK || !metrics_on) {
+		fprintf(stderr, "observe: runtime metrics did not turn on\n");
+		return 1;
+	}
 	if (metrics_create() != 0 || service_run() != 0) {
 		fprintf(stderr, "observe: setup failed\n");
 		return 1;
