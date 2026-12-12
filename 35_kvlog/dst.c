@@ -53,6 +53,10 @@
  * says so and exits 0.  Exit status: 0 every seed passed, 1 one failed.
  */
 
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1 /* macOS: mkdtemp under -std=c11 */
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
