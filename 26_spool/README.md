@@ -40,7 +40,7 @@ xtc_aio_pwrite(fd, body, n, 0);
 xtc_aio_fsync(fd);
 xtc_fs_close(fd);
 xtc_aio_rename(tmp, dst);        /* atomic: whole or absent */
-sync_dir(new_dir);               /* xtc_fs_sync_dir on the blocking pool */
+xtc_aio_sync_dir(new_dir);       /* the new name is durable */
 ```
 
 The order is the point.  The file's data is durable before the rename,
@@ -48,14 +48,16 @@ so `new/` never holds a partial message.  The rename is atomic, but it
 is durable only once the directory that holds the new name is synced:
 a crash after `xtc_aio_rename` returns and before the directory reaches
 disk can bring the file back under its `tmp/` name.  So the delivery
-counts as acknowledged only after `xtc_fs_sync_dir(new/)`.
+counts as acknowledged only after `xtc_aio_sync_dir(new/)`.
 
 The `xtc_aio_*` namespace calls (open, stat, rename, unlink, and the
 directory read) park only the calling fiber.  On io_uring the first four
 are native ring operations; elsewhere they run on the blocking pool.
-`xtc_fs_sync_dir` is a plain blocking call, so the producer runs it with
-`xtc_blocking_run`, which parks the process while a pool thread does the
-fsync.
+`xtc_aio_sync_dir` parks the producer while a pool thread opens and
+fsyncs the directory (io_uring's fsync takes a descriptor, not a path,
+so it runs on the pool there too).  The start-up recovery, which runs
+before the loop, uses the blocking `xtc_fs_sync_dir` after it removes
+leftovers from `tmp/`.
 
 ## A consumer that wakes on arrival
 

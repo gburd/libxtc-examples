@@ -88,9 +88,15 @@ the file, calls `xtc_bdev_flush`, and reads the image back to compare.
 Without `--image` the target is a temp file, which reports 512-byte
 logical and 4096-byte physical sectors.
 
-`xtc_bdev` does not report the memory alignment its descriptor needs,
-so the program aligns the copy buffers to the physical sector size, a
-multiple of every device's DMA alignment.
+The copy buffers take the alignment `xtc_bdev_mem_align` reports: the
+device's DMA alignment when the handle opened it direct, 1 for a
+buffered descriptor.  The first chunk goes through `xtc_bdev_pwrite`,
+which screens each transfer's offset, length and buffer.  The rest go
+on an `xtc_iosched` write-behind queue over the handle's own descriptor,
+which `xtc_bdev_get_fd` lends (the descriptor stays the handle's: do not
+close it or change its flags), so the image is written in batches.  A
+queued write skips the screen, so it is for transfers the caller has
+already aligned.
 
 ## Why choose this, and what not
 

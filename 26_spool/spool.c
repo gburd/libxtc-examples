@@ -23,11 +23,13 @@
  *             attacker would leave them: a partial delivery in tmp/ and
  *             a symlink in new/ that points outside the spool.
  *   recovery  tmp/ is walked; xtc_fs_lstat describes each entry without
- *             following a link, and every leftover is removed.
+ *             following a link, every leftover is removed, and
+ *             xtc_fs_sync_dir makes the removals durable (recovery runs
+ *             before the loop, where a blocking call is fine).
  *   producer  a proc delivers MESSAGES messages: xtc_aio_open in tmp/,
  *             xtc_aio_pwrite, xtc_aio_fsync, xtc_aio_rename into new/,
- *             then xtc_fs_sync_dir(new/) on the blocking pool, after
- *             which the delivery counts as acknowledged.
+ *             then xtc_aio_sync_dir(new/), after which the delivery
+ *             counts as acknowledged.
  *   consumer  a proc watches new/ (xtc_fs_watch_open/_wait/_close) and
  *             on each wake lists it with xtc_aio_dir_read.  It asks
  *             xtc_aio_stat with XTC_FS_NOFOLLOW what each entry is,
@@ -137,24 +139,6 @@ msg_check(const char *buf, size_t n)
 	return fnv(text, n - (size_t)(text - buf)) == csum ? seq : -1;
 }
 
-/* xtc_fs_sync_dir blocks, so a fiber runs it on the blocking pool. */
-static int
-sync_dir_job(void *arg)
-{
-	return xtc_fs_sync_dir(arg);
-}
-
-static int
-sync_dir(const char *dir)
-{
-	int rc, res = XTC_E_IO;
-
-	while ((rc = xtc_blocking_run(sync_dir_job, (void *)dir, &res)) ==
-	    XTC_E_AGAIN)
-		(void)xtc_proc_sleep(1000000);
-	return rc != XTC_OK ? rc : res;
-}
-
 /*
  * One delivery.  The file is complete and synced before it gets its
  * name in new/, so a consumer never sees a partial message, and the
@@ -181,7 +165,7 @@ deliver(int seq)
 	(void)xtc_fs_close(fd);
 	if (rc < 0 || (rc = xtc_aio_rename(tmp, dst)) != 0)
 		return rc < 0 ? rc : XTC_E_IO;
-	return sync_dir(dir);
+	return xtc_aio_sync_dir(dir);
 }
 
 static void
@@ -382,6 +366,8 @@ recover(void)
 		g.stale_removed++;
 	}
 	xtc_fs_dir_close(d);
+	if (rc == XTC_OK && g.stale_removed > 0)
+		rc = xtc_fs_sync_dir(dir);
 	return rc;
 }
 
