@@ -43,12 +43,13 @@
  *             domain and replaced with xtc_rcu_retire_async; the latest
  *             receipt per item lives in a domain of its own
  *             (xtc_rcu_domain_create), replaced with
- *             xtc_rcu_retire_async_d, and closed at the end of the day
- *             with xtc_rcu_retire_d and xtc_rcu_synchronize_d, which does
- *             not wait for a dashboard reader parked in the default
- *             domain.  xtc_rcu_current_epoch_d shows the receipts epoch
- *             move; xtc_rcu_domain_destroy and xtc_rcu_fini drain what
- *             is left at exit.
+ *             xtc_rcu_domain_retire_async, and closed at the end of the
+ *             day with xtc_rcu_domain_retire and
+ *             xtc_rcu_domain_synchronize, which does not wait for a
+ *             dashboard reader parked in the default domain.
+ *             xtc_rcu_domain_current_epoch shows the receipts epoch move;
+ *             xtc_rcu_domain_destroy and xtc_rcu_fini drain what is left
+ *             at exit.
  *
  * The phases run one after another on one loop, and each checks its
  * outcome; the output is deterministic.  Exit 0 iff every check holds.
@@ -247,8 +248,9 @@ receipt_publish(int sku, int order, int qty, int64_t total)
 	old = xtc_atomic_exchange_ptr(&g_receipt[sku], r, xtc_mo_acq_rel);
 	if (old != NULL) {
 		(void)xtc_atomic_i64_add(&g_retired, 1);
-		if (xtc_rcu_retire_async_d(g_receipts, old, rec_free) != XTC_OK)
-			xtc_rcu_retire_d(g_receipts, old, rec_free);
+		if (xtc_rcu_domain_retire_async(g_receipts, old, rec_free) !=
+		    XTC_OK)
+			xtc_rcu_domain_retire(g_receipts, old, rec_free);
 	}
 }
 
@@ -668,23 +670,24 @@ close_day_proc(void *arg)
 	set_price(GEAR, 1150);
 	/* Close the day: retire every receipt into its own domain and wait
 	 * for that domain's grace period only. */
-	e0 = xtc_rcu_current_epoch_d(g_receipts);
+	e0 = xtc_rcu_domain_current_epoch(g_receipts);
 	for (i = 0; i < N_SKU; i++) {
 		struct receipt *r = xtc_atomic_exchange_ptr(&g_receipt[i], NULL,
 		    xtc_mo_acq_rel);
 		if (r != NULL) {
 			(void)xtc_atomic_i64_add(&g_retired, 1);
-			xtc_rcu_retire_d(g_receipts, r, rec_free);
+			xtc_rcu_domain_retire(g_receipts, r, rec_free);
 		}
 	}
-	xtc_rcu_read_lock_d(g_receipts);        /* a read of its own ends first */
-	xtc_rcu_read_unlock_d(g_receipts);
-	xtc_rcu_synchronize_d(g_receipts);
+	/* A read of its own ends first. */
+	xtc_rcu_domain_read_lock(g_receipts);
+	xtc_rcu_domain_read_unlock(g_receipts);
+	xtc_rcu_domain_synchronize(g_receipts);
 	early = !g_reader_out;
 	printf("close of day: receipts reclaimed while the dashboard reader "
 	    "was still in its report: %s (receipts epoch advanced: %s)\n",
-	    early ? "yes" : "no", xtc_rcu_current_epoch_d(g_receipts) > e0 ?
-	    "yes" : "no");
+	    early ? "yes" : "no",
+	    xtc_rcu_domain_current_epoch(g_receipts) > e0 ? "yes" : "no");
 	check(early, "the receipts domain did not wait for a dashboard reader");
 }
 

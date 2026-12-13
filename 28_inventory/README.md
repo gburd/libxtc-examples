@@ -94,12 +94,13 @@ still see it.  It records `xtc_rcu_current_epoch` as its "as of".
 
 The latest receipt per item changes on every order, so it lives in an
 RCU domain of its own (`xtc_rcu_domain_create`), replaced with
-`xtc_rcu_retire_async_d`.  At the close of the day a dashboard reader is
-in a long report, holding a read side in the default domain across a
-park.  Closing the receipts retires them with `xtc_rcu_retire_d` and
-waits with `xtc_rcu_synchronize_d`, which waits only for readers of the
-receipts domain (`xtc_rcu_read_lock_d`/`_unlock_d`), so the receipts are
-freed while the dashboard reader is still reading.  With one domain the
+`xtc_rcu_domain_retire_async`.  At the close of the day a dashboard
+reader is in a long report, holding a read side in the default domain
+across a park.  Closing the receipts retires them with
+`xtc_rcu_domain_retire` and waits with `xtc_rcu_domain_synchronize`,
+which waits only for readers of the receipts domain
+(`xtc_rcu_domain_read_lock`/`_read_unlock`), so the receipts are freed
+while the dashboard reader is still reading.  With one domain the
 close would have waited for the report.  At exit
 `xtc_rcu_domain_destroy` drains the receipts domain, `xtc_rcu_fini`
 drains the rest, and the program checks every retired record was freed.
