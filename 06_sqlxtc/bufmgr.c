@@ -456,33 +456,15 @@ pf_step(uint64_t end)
 	return s < BM_PRE_MIN ? BM_PRE_MIN : s > BM_PRE_MAX ? BM_PRE_MAX : s;
 }
 
-struct pf_job {
-	int      fd;
-	uint64_t off, len;
-};
-
-static int
-pf_fallocate(void *arg)
-{
-	struct pf_job *j = arg;
-#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE)
-	return fallocate(j->fd, 0, (off_t)j->off, (off_t)j->len) == 0 ? 0 : -1;
-#else
-	(void)j;
-	return -1;
-#endif
-}
-
 /* Grow the file to the next step boundary past `end`.  One grower at a
  * time; a writer that finds one running writes on (and extends the file
- * itself, as before).  Off the loop: xtc_blocking_run parks the fiber
- * (inline off a loop and under the simulator). */
+ * itself, as before).  xtc_aio_fallocate parks the fiber while the
+ * blocking pool allocates (inline off a loop and under the simulator). */
 static void
 pf_grow(bm_t *bm, uint64_t end)
 {
-	struct pf_job j;
-	uint64_t pre, step;
-	int expect = 0, res = -1;
+	uint64_t pre, step, len;
+	int expect = 0;
 
 	if (!xtc_atomic_load_i32(&bm->pre_on, xtc_mo_relaxed) ||
 	    !xtc_atomic_cas_i32(&bm->pre_busy, &expect, 1, xtc_mo_seq_cst,
@@ -490,18 +472,14 @@ pf_grow(bm_t *bm, uint64_t end)
 		return;
 	pre = xtc_atomic_load_u64(&bm->pre_end, xtc_mo_acquire);
 	if (end > pre) {
-		j.fd = bm->fd;
-		j.off = pre;
 		step = pf_step(end);
-		j.len = (end / step + 1u) * step - pre;
-		if (xtc_blocking_run(pf_fallocate, &j, &res) == XTC_OK) {
-			if (res == 0)
-				xtc_atomic_store_u64(&bm->pre_end, pre + j.len,
-				    xtc_mo_release);
-			else      /* unsupported, or no space: grow as written */
-				xtc_atomic_store_i32(&bm->pre_on, 0,
-				    xtc_mo_relaxed);
-		}
+		len = (end / step + 1u) * step - pre;
+		if (xtc_aio_fallocate(bm->fd, (int64_t)pre, (int64_t)len, 0) ==
+		    0)
+			xtc_atomic_store_u64(&bm->pre_end, pre + len,
+			    xtc_mo_release);
+		else      /* unsupported, or no space: grow as written */
+			xtc_atomic_store_i32(&bm->pre_on, 0, xtc_mo_relaxed);
 	}
 	xtc_atomic_store_i32(&bm->pre_busy, 0, xtc_mo_release);
 }
@@ -850,9 +828,11 @@ static int
 dw_protect(bm_t *bm, bm_pid_t pid, const void *page)
 {
 	uint8_t hdr[BM_DW_HDR];
+	xtc_aio_req_t r[3];
 	uint64_t seq;
 	uint32_t slot;
 	off_t off;
+	int i;
 
 	if (bm->dw_fd < 0 || bm->dw_off)
 		return 0;                     /* double-write disabled */
@@ -865,13 +845,27 @@ dw_protect(bm_t *bm, bm_pid_t pid, const void *page)
 	memcpy(hdr, &pid, 8);
 	memcpy(hdr + 8, &seq, 8);
 	off = (off_t)slot * (off_t)(BM_DW_HDR + bm->page_size);
-	/* Full-page log to the slot, durable BEFORE the final write, via
-	 * libxtc async file I/O (native io_uring completion, or offloaded
-	 * on a readiness-only backend). */
-	if (xtc_aio_pwrite(bm->dw_fd, hdr, BM_DW_HDR, (int64_t)off) != BM_DW_HDR ||
-	    xtc_aio_pwrite(bm->dw_fd, page, bm->page_size,
-	    (int64_t)off + BM_DW_HDR) != (int)bm->page_size ||
-	    xtc_aio_fdatasync(bm->dw_fd) != 0)
+	/* Full-page log to the slot, durable BEFORE the final write: header,
+	 * page and fdatasync as one linked xtc_aio_submitn, so the sync runs
+	 * only after both writes landed whole and the flusher parks once
+	 * (one io_uring submit; one blocking-pool job on a readiness-only
+	 * backend) instead of three times. */
+	memset(r, 0, sizeof r);
+	for (i = 0; i < 3; i++) {
+		r[i].size = sizeof r[i];
+		r[i].fd = bm->dw_fd;
+		r[i].op = XTC_AIO_OP_WRITE;
+		r[i].flags = XTC_AIO_LINK;
+	}
+	r[0].buf = hdr;
+	r[0].len = BM_DW_HDR;
+	r[0].off = (int64_t)off;
+	r[1].buf = (void *)(uintptr_t)page;
+	r[1].len = bm->page_size;
+	r[1].off = (int64_t)off + BM_DW_HDR;
+	r[2].op = XTC_AIO_OP_FDATASYNC;
+	r[2].flags = 0;
+	if (xtc_aio_submitn(r, 3, 0) != XTC_OK || r[2].res != 0)
 		return -1;
 	return 0;
 }
@@ -1993,19 +1987,12 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 
 	bm->direct = opts->direct ? 1 : 0;
 	bm->adaptive_writeback = opts->adaptive_writeback ? 1 : 0;
-	if (bm->direct) {
-		/* Pages and offsets are page_size-aligned, so the main store
-		 * meets the direct-I/O contract; the double-write file stays
-		 * buffered (its records carry unaligned headers). */
-#if defined(__APPLE__)
-		(void)fcntl(bm->fd, F_NOCACHE, 1);
-#elif defined(O_DIRECT)
-		{
-			int fl = fcntl(bm->fd, F_GETFL);
-			if (fl >= 0) (void)fcntl(bm->fd, F_SETFL, fl | O_DIRECT);
-		}
-#endif
-	}
+	/* Pages and offsets are page_size-aligned, so the main store meets
+	 * the direct-I/O contract; the double-write file stays buffered (its
+	 * records carry unaligned headers).  A file system without direct
+	 * I/O leaves the store buffered. */
+	if (bm->direct)
+		(void)xtc_fs_set_direct(bm->fd, 1);
 
 	/* Double-write area: a sibling "<path>.dwb" file.  Off unless
 	 * requested (it costs an fsync per flush). */
@@ -2074,7 +2061,7 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	xtc_atomic_store_u64(&bm->s_freed, 0, xtc_mo_relaxed);
 	xtc_atomic_store_u64(&bm->s_reissued, 0, xtc_mo_relaxed);
 	xtc_atomic_store_i32(&bm->pre_busy, 0, xtc_mo_relaxed);
-#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE)
+#if defined(__linux__)
 	xtc_atomic_store_i32(&bm->pre_on, 1, xtc_mo_relaxed);
 #else
 	xtc_atomic_store_i32(&bm->pre_on, 0, xtc_mo_relaxed);
@@ -4186,19 +4173,19 @@ fl_save(bm_t *bm, uint8_t *tr)
 	}
 	if (rc == XTC_OK)
 		rc = bm_sync(bm);             /* the chain is durable first */
-#if defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
 	/* Give the listed pages' blocks back to the filesystem (the file's
 	 * size is kept): a free page holds nothing, and a reissued one is
 	 * written whole.  Runs of consecutive ids are one call each.  A
-	 * failure (a filesystem without holes) changes nothing. */
+	 * failure (a filesystem without holes, a platform without the mode)
+	 * changes nothing. */
 	for (i = npages; rc == XTC_OK && i < n; i = k) {
 		for (k = i + 1; k < n && ids[k] == ids[k - 1] + 1; k++)
 			;
-		(void)fallocate(bm->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-		    (off_t)ids[i] * (off_t)bm->page_size,
-		    (off_t)(k - i) * (off_t)bm->page_size);
+		(void)xtc_aio_fallocate(bm->fd,
+		    (int64_t)ids[i] * (int64_t)bm->page_size,
+		    (int64_t)(k - i) * (int64_t)bm->page_size,
+		    XTC_AIO_FALLOC_PUNCH_HOLE);
 	}
-#endif
 	if (rc == XTC_OK) {
 		fl_put32(tr, BM_FL_MAGIC);
 		fl_put32(tr + 4, bm->page_size);

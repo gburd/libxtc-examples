@@ -30,7 +30,8 @@
  *   backup   the file is copied to an image through xtc_bdev, which
  *            probes the target's sector sizes and capacity, refuses an
  *            image that would not fit, and opens a real block device
- *            direct; the image is flushed and read back.
+ *            direct; the frames are queued to it on an xtc_iosched
+ *            queue over the handle's descriptor, flushed, and read back.
  *
  * Every page carries its number and a checksum, and every read is
  * verified.  The default output is deterministic (timings and the
@@ -291,17 +292,25 @@ scatter(void)
  * way; on a device it reads the real geometry and opens direct.  Its
  * transfers must be whole logical sectors, so the copy unit is checked
  * against the probed size, and the image must fit in the capacity.
- * xtc_bdev does not say what memory alignment its descriptor needs, so
- * the buffers are aligned to the physical sector, a multiple of every
- * device's DMA alignment.
+ * The buffers take the alignment xtc_bdev_mem_align reports for the
+ * handle's descriptor (the device's DMA alignment when it opened direct,
+ * 1 when it stayed buffered).  The first chunk goes through
+ * xtc_bdev_pwrite, which screens the transfer; the rest are queued on an
+ * xtc_iosched write-behind queue over the handle's own descriptor
+ * (xtc_bdev_get_fd, borrowed: it stays the handle's), so they go out in
+ * batches.  A queued write skips xtc_bdev's alignment screen, which the
+ * copy unit and the buffers already meet.
  */
 static int
 backup(void)
 {
 	xtc_bdev_t *b;
+	xtc_iosched_opts_t o;
+	xtc_iosched_t *s = NULL;
 	uint8_t *src = NULL, *img = NULL;
 	uint32_t lsec, psec;
 	uint64_t cap, off;
+	size_t align;
 	ssize_t n;
 	int rc, diffs = 0;
 
@@ -316,20 +325,39 @@ backup(void)
 		xtc_bdev_close(b);
 		return XTC_E_INVAL;
 	}
-	src = xtc_aligned_alloc(psec, CHUNK);
-	img = xtc_aligned_alloc(psec, CHUNK);
+	align = xtc_bdev_mem_align(b);
+	if (align < sizeof(void *))
+		align = sizeof(void *);   /* xtc_aligned_alloc's minimum */
+	/* A queued write holds its buffer until the flush, so the copy
+	 * stages the whole file (FILE_BYTES) before flushing once. */
+	src = xtc_aligned_alloc(align, (size_t)FILE_BYTES);
+	img = xtc_aligned_alloc(align, CHUNK);
 	if (src == NULL || img == NULL) {
 		rc = XTC_E_NOMEM;
 		goto out;
 	}
-	for (off = 0; off < (uint64_t)FILE_BYTES; off += CHUNK) {
-		if (xtc_aio_pread(g_fd, src, CHUNK, (int64_t)off) != (int)CHUNK ||
-		    xtc_bdev_pwrite(b, src, CHUNK, off) != (ssize_t)CHUNK) {
+	memset(&o, 0, sizeof o);
+	if ((rc = xtc_bdev_get_fd(b, &o.fd)) != XTC_OK)
+		goto out;
+	o.batch_size = 8;
+	if ((rc = xtc_iosched_create(&o, &s)) != XTC_OK)
+		goto out;
+	/* The first chunk takes the screened call, the rest the queue. */
+	for (off = 0; off < (uint64_t)FILE_BYTES && rc == XTC_OK; off += CHUNK) {
+		if (xtc_aio_pread(g_fd, src + off, CHUNK, (int64_t)off) !=
+		    (int)CHUNK)
 			rc = XTC_E_IO;
-			goto out;
-		}
+		else if (off == 0)
+			rc = xtc_bdev_pwrite(b, src, CHUNK, 0) == (ssize_t)CHUNK ?
+			    XTC_OK : XTC_E_IO;
+		else
+			rc = xtc_iosched_write(s, src + off, CHUNK,
+			    (int64_t)off);
 	}
-	if ((rc = xtc_bdev_flush(b)) != XTC_OK)
+	if (rc == XTC_OK)
+		rc = xtc_iosched_flush(s);
+	xtc_iosched_destroy(s);
+	if (rc != XTC_OK || (rc = xtc_bdev_flush(b)) != XTC_OK)
 		goto out;
 	for (off = 0; off < (uint64_t)FILE_BYTES; off += CHUNK) {
 		n = xtc_bdev_pread(b, img, CHUNK, off);
