@@ -58,7 +58,17 @@
  * stopped polling.  The program asks the runtime about every loop it
  * has (xtc_inspect_loops: procs homed there, tasks run) while the
  * service runs, from a process of its own, the way an admin endpoint
- * would.  The end-of-run report is CPU work (it ranks all requests by
+ * would.  The service runs on a one-loop executor so the same endpoint
+ * can read the loop's own counters (xtc_exec_loop_stats: time busy and
+ * time waiting in a poll, which give its utilization, and the run-queue
+ * depth).  The slow path is a blocking call, so the workers hand it to
+ * the offload pool (xtc_blocking_run), and the endpoint reads the pool
+ * too (xtc_blocking_stat: threads busy, jobs queued and how long they
+ * waited) -- the number that says whether a slow request was slow in
+ * the device or in the queue for a pool thread.  A scraper gets both
+ * without code: xtc_runtime_set_metrics(1) adds them to the Prometheus
+ * page (xtc_metrics_write_prometheus) as xtc_loop_*{loop="N"} and
+ * xtc_blocking_*, next to the program's own metrics.  The end-of-run report is CPU work (it ranks all requests by
  * id over several threads, an xtc_par pool of 3), and the pool's own
  * counters (xtc_par_stats) and per-worker view (xtc_inspect_pars) show
  * that every worker took part and how many chunks each ran.
@@ -230,11 +240,20 @@ metrics_report(void)
 
 /* ---- the service -------------------------------------------------- */
 
+/* The slow path: a call that blocks its thread (a stand-in for a
+ * synchronous library or device call), so it runs on the pool. */
+static int
+slow_call(void *arg)
+{
+	(void)arg;
+	return xtc_thrd_sleep_ns(SLOW_NS);
+}
+
 /* A worker: take a request, do its work, reply to the client. */
 static void
 worker_proc(void *arg)
 {
-	int w = (int)(intptr_t)arg;
+	int w = (int)(intptr_t)arg, res;
 	struct req *r;
 	size_t sz;
 
@@ -247,7 +266,8 @@ worker_proc(void *arg)
 		(void)xtc_tail_app(APP_START, (uint64_t)r->id);
 		if (r->id % SLOW_EVERY == SLOW_EVERY - 1) {
 			slow[r->route]++;
-			(void)xtc_proc_sleep(SLOW_NS);
+			if (xtc_blocking_run(slow_call, NULL, &res) != XTC_OK)
+				failures++;
 		} else {
 			(void)xtc_proc_sleep(FAST_NS);
 		}
@@ -458,14 +478,76 @@ visit_loop(const xtc_loop_info_t *li, void *user)
 }
 
 static struct loop_seen loop_seen;
+static xtc_exec_t *exec;
+static xtc_loop_stats_t loop_mid = XTC_LOOP_STATS_INIT;
+static xtc_blocking_stat_t pool_mid = XTC_BLOCKING_STAT_INIT;
+static int admin_rc = XTC_OK;
+static int page_has_loop, page_has_pool;
 
-/* The admin endpoint: look at the loops once the service is busy. */
+/* The scrape endpoint's writer: what a /metrics handler would send. */
+static int
+scrape_page(const char *buf, size_t len, void *user)
+{
+	(void)len;
+	(void)user;
+	page_has_loop = strstr(buf, "xtc_loop_busy_seconds_total{loop=") !=
+	    NULL;
+	page_has_pool = strstr(buf, "\nxtc_blocking_threads ") != NULL;
+	return 0;
+}
+
+/* The admin endpoint: look at the loops and the offload pool once the
+ * service is busy, as a metrics scrape would. */
 static void
 admin_proc(void *arg)
 {
 	(void)arg;
 	(void)xtc_proc_sleep(2 * SLOW_NS);
 	(void)xtc_inspect_loops(visit_loop, &loop_seen);
+	if ((admin_rc = xtc_exec_loop_stats(exec, 0, &loop_mid)) == XTC_OK)
+		admin_rc = xtc_blocking_stat(&pool_mid);
+	/* The scrape: the program's metrics, then the runtime's. */
+	if (admin_rc == XTC_OK &&
+	    xtc_metrics_write_prometheus(scrape_page, NULL) < 0)
+		admin_rc = XTC_E_IO;
+}
+
+/* What the loop and the offload pool said, mid-run and at the end. */
+static void
+host_report(void)
+{
+	xtc_loop_stats_t ls = XTC_LOOP_STATS_INIT;
+	xtc_blocking_stat_t bs = XTC_BLOCKING_STAT_INIT;
+	int nslow = slow[ROUTE_GET] + slow[ROUTE_SCAN];
+
+	check(admin_rc == XTC_OK, "the admin read the loop and the pool");
+	check(page_has_loop && page_has_pool,
+	    "the scrape carried the runtime's loop and pool families");
+	if (xtc_exec_loop_stats(exec, 0, &ls) != XTC_OK ||
+	    xtc_blocking_stat(&bs) != XTC_OK) {
+		check(0, "read the counters after the run");
+		return;
+	}
+	/* Utilization is busy over busy plus waiting: this service spends
+	 * most of its time waiting on timers and the pool, so both grow. */
+	printf("loop 0 mid-run: busy %s, waiting %s\n",
+	    loop_mid.busy_ns > 0 ? "counted" : "NOT COUNTED",
+	    loop_mid.poll_wait_ns > 0 ? "counted" : "NOT COUNTED");
+	check(ls.busy_ns >= loop_mid.busy_ns &&
+	        ls.poll_wait_ns > loop_mid.poll_wait_ns,
+	    "the loop's time only grows");
+	check(ls.runq_len == 0 && ls.aio_inflight == 0,
+	    "nothing queued or in flight at the end");
+	/* Mid-run the pool may not have started yet: the first slow call
+	 * comes after seven fast ones, whose timers are coarse on some
+	 * backends.  What holds at any read is that busy fits in threads. */
+	check(pool_mid.busy <= pool_mid.threads && bs.threads > 0,
+	    "the pool's threads cover its busy ones");
+	printf("offload pool: %llu slow calls run, %llu refused\n",
+	    (unsigned long long)bs.started, (unsigned long long)bs.refused);
+	check(bs.started == (uint64_t)nslow && bs.queued == 0 &&
+	        bs.busy == 0 && bs.queue_wait_ns >= 0,
+	    "every slow call ran on the pool");
 }
 
 #define N_PAR 3
@@ -539,11 +621,14 @@ pool_report(void)
 static int
 service_run(void)
 {
+	xtc_exec_opts_t eo = XTC_EXEC_OPTS_INIT;
 	xtc_loop_t *loop;
 	int i, rc = 0;
 
-	if (xtc_loop_create(&loop) != XTC_OK)
+	eo.n_loops = 1;
+	if (xtc_exec_create(&eo, &exec) != XTC_OK)
 		return -1;
+	loop = xtc_exec_loop(exec, 0);
 	for (i = 0; i < N_WORKERS && rc == 0; i++)
 		if (xtc_proc_spawn(loop, worker_proc, (void *)(intptr_t)i, NULL,
 		        &workers[i]) != XTC_OK)
@@ -558,9 +643,8 @@ service_run(void)
 	if (rc == 0 &&
 	    xtc_proc_spawn(loop, admin_proc, NULL, NULL, NULL) != XTC_OK)
 		rc = -1;
-	if (rc == 0 && xtc_loop_run(loop) != XTC_OK)
+	if (rc == 0 && xtc_exec_run(exec) != XTC_OK)
 		rc = -1;
-	xtc_loop_destroy(loop);
 	return rc;
 }
 
@@ -582,6 +666,7 @@ int
 main(int argc, char **argv)
 {
 	unsigned env_mask;
+	int metrics_on = 0;
 
 	if (argc > 1) {
 		printf("usage: %s\n"
@@ -597,6 +682,13 @@ main(int argc, char **argv)
 	(void)xtc_tail_app_name(APP_DONE, "request_done");
 	(void)xtc_trace_reset();
 	(void)xtc_trace_enable(1);
+	/* A library that embeds the service may have its own view; read
+	 * back what is in force rather than assuming the call took. */
+	if (xtc_runtime_set_metrics(1) != XTC_OK ||
+	    xtc_runtime_get_metrics(&metrics_on) != XTC_OK || !metrics_on) {
+		fprintf(stderr, "observe: runtime metrics did not turn on\n");
+		return 1;
+	}
 	if (metrics_create() != 0 || service_run() != 0) {
 		fprintf(stderr, "observe: setup failed\n");
 		return 1;
@@ -607,12 +699,14 @@ main(int argc, char **argv)
 	metrics_report();
 	timeline_report();
 	chain_report();
+	host_report();
 	pool_report();
 	if (env_mask & XTC_TAIL_MSG)
 		tail_dump_file();
 	xtc_metric_family_destroy(lat_family);
 	xtc_metric_family_destroy(depth_family);
 	xtc_gauge_destroy(in_flight);
+	xtc_exec_destroy(exec);
 	if (failures != 0) {
 		printf("FAIL: %d check(s) failed\n", failures);
 		return 1;
