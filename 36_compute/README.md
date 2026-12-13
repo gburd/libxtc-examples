@@ -124,7 +124,7 @@ for a kernel launch), and the memory it holds grows a unit every 8
 steps, as a decoding sequence's cache does.
 
 - A front-end loop that owns neither group hands each request in
-  across loops (`xtc_batch_submit_mt`, with a back-off on
+  across loops (`xtc_batch_post`, with a back-off on
   `XTC_E_AGAIN`: there is no blocking submit) to the group its key
   routes to (`xtc_batch_router_create`, `xtc_batch_route`): a key always
   reaches the same device, which keeps its cache warm.
@@ -137,12 +137,12 @@ steps, as a decoding sequence's cache does.
   it waits first in line to start over with one unit.  The oldest keep
   running and the youngest are recomputed, which is vLLM's policy.
 - The front end changes requests while they run, from its own loop: in
-  one all-or-nothing call (`xtc_batch_change_mt`) it takes one request
+  one all-or-nothing call (`xtc_batch_post_change`) it takes one request
   back and grows another into the room that frees; it preempts one and
-  recharges it smaller (`xtc_batch_preempt_mt`, `xtc_batch_recharge_mt`);
-  it cancels one (`xtc_batch_cancel_mt`, outcome `XTC_E_ABORTED`); and it
+  recharges it smaller (`xtc_batch_post_preempt`, `xtc_batch_post_recharge`);
+  it cancels one (`xtc_batch_post_cancel`, outcome `XTC_E_ABORTED`); and it
   resumes one that a step had BLOCKED waiting for input
-  (`xtc_batch_resume_mt`).  The engine applies cross-loop changes at its
+  (`xtc_batch_post_resume`).  The engine applies cross-loop changes at its
   next iteration boundary, in the order they were made.  A recharge it
   cannot fit is reported to the group's `charge_refused` callback.
 - Each device loop runs a scheduling policy (`xtc_sched_policy_set`)

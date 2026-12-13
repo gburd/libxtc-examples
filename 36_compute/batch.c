@@ -8,7 +8,7 @@
  * A server has two devices, each with 8 units of memory, and one batch
  * group per device (xtc_batch_create_async), each on its own loop.
  * Requests arrive from a front-end loop that does not own either group,
- * so it hands each in across loops (xtc_batch_submit_mt), to the group
+ * so it hands each in across loops (xtc_batch_post), to the group
  * the request's key routes to (xtc_batch_router_create and
  * xtc_batch_route: the same key always reaches the same device, which
  * keeps its cache warm).  Each device's group is placed on the loop
@@ -28,13 +28,14 @@
  * keep running, the youngest are recomputed.
  *
  * The front end also changes requests while they run, from its own
- * loop: in one all-or-nothing call (xtc_batch_change_mt) it takes one
+ * loop: in one all-or-nothing call (xtc_batch_post_change) it takes one
  * request back and grows another into the room that frees; it preempts
- * one (xtc_batch_preempt_mt) and recharges it smaller
- * (xtc_batch_recharge_mt); it cancels one (xtc_batch_cancel_mt); and it
- * resumes one a step had BLOCKED waiting for input
- * (xtc_batch_resume_mt).  The engine applies cross-loop changes at its
- * next iteration boundary, in the order they were made.
+ * one (xtc_batch_post_preempt) and recharges it smaller
+ * (xtc_batch_post_recharge); it cancels one (xtc_batch_post_cancel); and
+ * it resumes one a step had BLOCKED waiting for input
+ * (xtc_batch_post_resume).  Each cross-loop call posts a record that the
+ * engine applies at its next iteration boundary, in the order they were
+ * made.
  *
  * Each device loop runs a scheduling policy (xtc_sched_policy_set) that
  * prefers its batch lane over other work, and reports how often it
@@ -228,7 +229,7 @@ dev_complete(uint64_t handle, void *request, int outcome, void *user)
 	(void)xtc_atomic_fetch_add_i32(&n_done, 1, xtc_mo_acq_rel);
 }
 
-/* A recharge_mt that did not fit: the member keeps its old charge. */
+/* A post_recharge that did not fit: the member keeps its old charge. */
 static void
 dev_refused(uint64_t handle, void *request, uint64_t asked, uint64_t kept,
     void *user)
@@ -263,9 +264,9 @@ submit_with_backoff(struct request *r, xtc_batch_t *g)
 	int64_t wait = 20 * 1000;
 	int rc;
 
-	/* No blocking submit_mt: a full ring is XTC_E_AGAIN, and the caller
-	 * backs off (xtc_batch(3), BACKING OFF). */
-	while ((rc = xtc_batch_submit_mt(g, r, 1, &r->handle)) == XTC_E_AGAIN) {
+	/* No blocking xtc_batch_post: a full ring is XTC_E_AGAIN, and the
+	 * caller backs off (xtc_batch(3), BACKING OFF). */
+	while ((rc = xtc_batch_post(g, r, 1, &r->handle)) == XTC_E_AGAIN) {
 		(void)xtc_proc_sleep(wait);
 		if (wait < MS)
 			wait *= 2;
@@ -328,11 +329,12 @@ front_proc(void *arg)
 	}
 	/* The client of request 3 leaves once it has started. */
 	if (await(&req[3], started))
-		(void)xtc_batch_cancel_mt(dev[req[3].dev].g, req[3].handle);
+		(void)xtc_batch_post_cancel(dev[req[3].dev].g, req[3].handle);
 	/* Request 2 goes back to the queue, to return with 1 unit. */
 	if (await(&req[2], started)) {
-		(void)xtc_batch_preempt_mt(dev[req[2].dev].g, req[2].handle);
-		(void)xtc_batch_recharge_mt(dev[req[2].dev].g, req[2].handle, 1);
+		(void)xtc_batch_post_preempt(dev[req[2].dev].g, req[2].handle);
+		(void)xtc_batch_post_recharge(dev[req[2].dev].g, req[2].handle,
+		    1);
 	}
 	/* Requests 5 and 7 share a device: in one call, take 5 back and
 	 * give 7 three units, so 7 grows into the room 5 frees. */
@@ -341,12 +343,12 @@ front_proc(void *arg)
 			a->handle, 0 };
 		vec[1] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_RECHARGE,
 			b->handle, 3 };
-		(void)xtc_batch_change_mt(dev[a->dev].g, vec, 2);
+		(void)xtc_batch_post_change(dev[a->dev].g, vec, 2);
 	}
 	/* Request 4's input arrives once it has blocked for it. */
 	if (await(&req[4], is_blocked)) {
 		xtc_atomic_store_i32(&req[4].resumed, 1, xtc_mo_release);
-		(void)xtc_batch_resume_mt(dev[req[4].dev].g, req[4].handle);
+		(void)xtc_batch_post_resume(dev[req[4].dev].g, req[4].handle);
 	}
 	(void)await(NULL, all_done);
 	/* A group belongs to its owner loop: shut it down from there. */
