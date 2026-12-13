@@ -479,7 +479,7 @@ is_exit(const xtc_msg_info_t *mi, void *user)
 	const xtc_pid_t *only = user;
 
 	return (mi->flags & XTC_MSG_SYS) != 0 &&
-	    xtc_down_decode_ex(mi->data, mi->data_size, &di) == XTC_OK &&
+	    xtc_down_info(mi->data, mi->data_size, &di) == XTC_OK &&
 	    di.ref == 0 && (only == NULL || xtc_pid_eq(di.pid, *only));
 }
 
@@ -489,7 +489,7 @@ is_down_ref(const xtc_msg_info_t *mi, void *user)
 	xtc_down_info_t di = XTC_DOWN_INFO_INIT;
 
 	return (mi->flags & XTC_MSG_SYS) != 0 &&
-	    xtc_down_decode_ex(mi->data, mi->data_size, &di) == XTC_OK &&
+	    xtc_down_info(mi->data, mi->data_size, &di) == XTC_OK &&
 	    di.ref == *(const uint64_t *)user;
 }
 
@@ -571,7 +571,7 @@ listener_proc(void *arg)
 			fail("take an exit", rc);
 			return;
 		}
-		(void)xtc_down_decode_ex(m, n, &di);
+		(void)xtc_down_info(m, n, &di);
 		xtc_free(m);
 		if ((i = session_of(di.pid)) >= 0) {
 			snprintf(sessions[i].end, sizeof sessions[i].end, "%s",
@@ -605,7 +605,7 @@ listener_proc(void *arg)
 		fail("wait for the stuck session", rc);
 		return;
 	}
-	(void)xtc_down_decode_ex(m, n, &di);
+	(void)xtc_down_info(m, n, &di);
 	xtc_free(m);
 	snprintf(sessions[5].end, sizeof sessions[5].end, "%s", how(&di));
 	killed_after_mask = di.kind == XTC_DOWN_KIND_KILLED &&
@@ -620,7 +620,7 @@ listener_proc(void *arg)
 		fail("wait for the auditor", rc);
 		return;
 	}
-	(void)xtc_down_decode_ex(m, n, &di);
+	(void)xtc_down_info(m, n, &di);
 	xtc_free(m);
 	auditor_clean = xtc_pid_eq(di.pid, auditor) &&
 	    di.kind == XTC_DOWN_KIND_CLEAN;

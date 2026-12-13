@@ -32,7 +32,7 @@ The listener calls `xtc_proc_trap_exit(1)` and spawns each session with
 `xtc_proc_spawn_link`.  The link is made before the session runs, so even
 a session that ends at once is reported.  Because the listener traps
 exits, a session's end arrives as an EXIT message instead of killing the
-listener; `xtc_down_decode_ex` says how it ended: finished, crashed (and
+listener; `xtc_down_info` says how it ended: finished, crashed (and
 which signal), or killed.  The listener also links to the auditor with
 `xtc_link`: the server cannot admit anyone without it.
 

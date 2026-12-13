@@ -355,7 +355,7 @@ listener_proc(void *arg)
 	     waited++) {
 		conn_wake_all();
 		if (xtc_recv(&msg, &msg_len, SHUTDOWN_POLL_NS) == XTC_OK) {
-			if (msg != NULL && xtc_down_decode_ex(msg, msg_len,
+			if (msg != NULL && xtc_down_info(msg, msg_len,
 			    &down) == XTC_OK)
 				n_bg--;
 			xtc_free(msg);

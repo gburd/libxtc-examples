@@ -78,7 +78,7 @@
  * compiled-in default from the memory the host has free now
  * (xtc_mem_avail, split across the NUMA nodes) rather than a fixed
  * number; where the platform cannot say, it keeps 4 MiB.  With -v it
- * also runs the host-tuning advisor (xtc_runtime_tuning_check_ex) and
+ * also runs the host-tuning advisor (xtc_runtime_tuning_visit) and
  * prints each finding; the findings depend on the host, so the checked
  * output does not include them.
  *
@@ -271,8 +271,8 @@ startup_checks(int verbose)
 		       "node %d\n",
 		    (long long)(avail >> 20), xtc_numa_nnodes(),
 		    xtc_numa_current_node());
-	n = xtc_runtime_tuning_check_ex(print_finding, NULL);
-	printf("tuning advisor: %d finding(s)\n", n);
+	if (xtc_runtime_tuning_visit(print_finding, NULL, &n) == XTC_OK)
+		printf("tuning advisor: %d finding(s)\n", n);
 	return 0;
 }
 

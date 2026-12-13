@@ -626,7 +626,7 @@ session_proc(void *arg)
 	}
 	(void)xtc_xproc_send(r, "crash", 5);
 	while (xtc_recv((void **)&m, &len, 2000 * MS) == XTC_OK) {
-		int is_exit = xtc_down_decode_ex(m, len, &down) == XTC_OK;
+		int is_exit = xtc_down_info(m, len, &down) == XTC_OK;
 		xtc_free(m);
 		if (is_exit)
 			break;
@@ -737,7 +737,7 @@ thumbs(xtc_loop_t *loop)
 			5000 * MS) != XTC_OK)
 			break;
 		if ((info.flags & XTC_MSG_SYS) != 0 &&
-		    xtc_down_decode_ex(r, len, &down) == XTC_OK) {
+		    xtc_down_info(r, len, &down) == XTC_OK) {
 			xtc_free(r);
 			break;
 		}

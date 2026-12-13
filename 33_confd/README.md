@@ -162,7 +162,7 @@ Before it reads its file the server:
 
 With `-v` it also prints the host (`xtc_runtime_info` for the CPU counts,
 `xtc_numa_current_node` for where the main thread runs)
-and runs the tuning advisor twice: `xtc_runtime_tuning_check_ex` hands
+and runs the tuning advisor twice: `xtc_runtime_tuning_visit` hands
 each finding to a callback, and once the server log is the default,
 `xtc_runtime_tuning_check` writes the same findings to it as INFO
 records, as an `xtc_app` does at start.  Both depend on
