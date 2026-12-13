@@ -294,7 +294,8 @@ scatter(void)
  * against the probed size, and the image must fit in the capacity.
  * The buffers take the alignment xtc_bdev_mem_align reports for the
  * handle's descriptor (the device's DMA alignment when it opened direct,
- * 1 when it stayed buffered).  The first chunk goes through
+ * 1 when it stayed buffered), or the page file's when that is stricter:
+ * the copy reads the direct page file into them too.  The first chunk goes through
  * xtc_bdev_pwrite, which screens the transfer; the rest are queued on an
  * xtc_iosched write-behind queue over the handle's own descriptor
  * (xtc_bdev_get_fd, borrowed: it stays the handle's), so they go out in
@@ -310,7 +311,7 @@ backup(void)
 	uint8_t *src = NULL, *img = NULL;
 	uint32_t lsec, psec;
 	uint64_t cap, off;
-	size_t align;
+	size_t align, fmem = 0;
 	ssize_t n;
 	int rc, diffs = 0;
 
@@ -326,6 +327,11 @@ backup(void)
 		return XTC_E_INVAL;
 	}
 	align = xtc_bdev_mem_align(b);
+	/* The copy reads the page file into these buffers too, and that
+	 * descriptor is direct when it could be: take the stricter of the
+	 * two requirements (both are powers of two). */
+	if (xtc_fs_dio_align(g_fd, &fmem, NULL, NULL) == XTC_OK && fmem > align)
+		align = fmem;
 	if (align < sizeof(void *))
 		align = sizeof(void *);   /* xtc_aligned_alloc's minimum */
 	/* A queued write holds its buffer until the flush, so the copy
