@@ -29,7 +29,9 @@
  *      fence (xtc_accel_wait_fence) without holding any thread.
  *   3. ON THE BLOCKING POOL.  A library that only offers a blocking call
  *      runs through xtc_accel_run_blocking: one pool thread for the call,
- *      the fiber parked, its return value handed back.
+ *      the fiber parked, its return value handed back.  The pool's
+ *      threads run on every usable CPU but the compute thread's
+ *      (xtc_runtime_set_blocking_cpus, before the pool's first use).
  *   1b. ON THE LOOP, NEVER YIELDING.  Code that cannot be edited to ask
  *      for ticks (a third-party inner loop) can still be preempted where
  *      the platform supports it: with involuntary preemption on
@@ -446,11 +448,47 @@ pool_proc(void *arg)
 		pool_ok = 1;
 }
 
+/*
+ * Keep the pool off the compute thread's CPU: every pool thread runs on
+ * the other usable CPUs (xtc_runtime_set_blocking_cpus, before the
+ * pool's first use).  A server does the same to keep its offloads off
+ * its loops' cores.  Returns the set's size, 0 where it stays unpinned:
+ * one usable CPU, a CPU quota (as in pin_self), or no topology (macOS,
+ * XTC_E_NOSYS).
+ */
+static int
+place_pool(void)
+{
+	static int set[256];
+	xtc_topo_cpu_t cpus[256];
+	int n, i, k = 0, quota = 0, got = -1;
+
+	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
+	n = xtc_topology(cpus, 256);
+	if (n > 256)
+		n = 256;
+	if (n < 2 || (xtc_cpu_quota(&quota) == XTC_OK && quota > 0 &&
+	                 quota < n))
+		return 0;
+	for (i = 0; i < n; i++)
+		if (cpus[i].cpu != pinned_cpu)
+			set[k++] = cpus[i].cpu;
+	if (xtc_runtime_set_blocking_cpus(set, k) != XTC_OK ||
+	    xtc_runtime_get_blocking_cpus(NULL, 0, &got) != XTC_OK ||
+	    got != k)
+		return -1;
+	return k;
+}
+
 static void
 on_the_pool(void)
 {
 	xtc_loop_t *loop;
+	int placed = place_pool();
 
+	if (verbose)
+		printf("  blocking pool placed on %d CPUs\n", placed);
+	check(placed >= 0, "on the blocking pool: the pool's CPUs were set");
 	if (xtc_loop_create(&loop) != XTC_OK ||
 	    xtc_proc_spawn(loop, pool_proc, NULL, NULL, NULL) != XTC_OK ||
 	    xtc_loop_run(loop) != XTC_OK)

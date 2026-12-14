@@ -69,6 +69,15 @@ A library that offers only a blocking call goes through
 the call's return value comes back to the fiber.  Prefer a fence when
 there is one; this holds a pool thread for the whole call.
 
+The pool's threads run anywhere by default, including on the compute
+thread's CPU.  `xtc_runtime_set_blocking_cpus` gives them a set (every
+usable CPU but the compute thread's here), which each pool thread pins
+itself to as it starts; it must come before the pool's first use, and
+`xtc_runtime_get_blocking_cpus` reads it back.  A server uses the same
+call to keep its offloads off the cores its loops are pinned to
+(`xtc_exec_opts_t.cpus`).  Under a CPU quota or with one usable CPU
+the pool stays unpinned, as the compute thread does.
+
 ## 4. On a device
 
 `xtc_accel_probe` lists the GPUs and NPUs present (none is not an
