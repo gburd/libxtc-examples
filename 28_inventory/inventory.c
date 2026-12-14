@@ -92,6 +92,10 @@ static int g_stock[N_SKU];
 static int g_shipped[N_SKU];
 static const char g_table[] = "stock";
 static const int g_row_id[N_SKU] = { 0, 1, 2, 3 };
+/* The no-wait order's refusals so far: the stocktake holds its row until
+ * there are two, so the order's tries (and the lock manager's acquire
+ * count) are the same on every host, however its timers run. */
+static int g_nowait_refused;
 
 /* The catalog (left-right: two copies) and the operation that changes it. */
 struct catalog {
@@ -310,6 +314,7 @@ order_proc(void *arg)
 		o->tries++;
 		if ((o->rc = order_lock(l, o)) != XTC_E_AGAIN)
 			break;
+		g_nowait_refused++;
 		(void)xtc_proc_sleep(5 * MS);      /* busy: back off, retry */
 	}
 	if (o->rc == XTC_OK) {
@@ -326,7 +331,8 @@ order_proc(void *arg)
 	(void)xtc_lockmgr_id_free(g_mgr, l);
 }
 
-/* A stocktake: counts one row under an exclusive lock for a while. */
+/* A stocktake: counts one row under an exclusive lock until the no-wait
+ * order has been turned away twice. */
 static void
 stocktake_proc(void *arg)
 {
@@ -337,7 +343,8 @@ stocktake_proc(void *arg)
 		return;
 	if (xtc_lock_get(g_mgr, l, &g_row_id[sku], sizeof g_row_id[0],
 	    XTC_LOCK_X, XTC_FOREVER) == XTC_OK)
-		(void)xtc_proc_sleep(12 * MS);
+		while (g_nowait_refused < 2)
+			(void)xtc_proc_sleep(1 * MS);
 	(void)xtc_lockmgr_id_free(g_mgr, l);    /* releases its locks */
 }
 
