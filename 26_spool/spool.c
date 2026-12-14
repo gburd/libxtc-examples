@@ -26,7 +26,7 @@
  *             following a link, every leftover is removed, and
  *             xtc_fs_sync_dir makes the removals durable (recovery runs
  *             before the loop, where a blocking call is fine).
- *   producer  a proc delivers MESSAGES messages: xtc_aio_open in tmp/,
+ *   producer  a proc delivers MESSAGES messages: xtc_aio_open_fd in tmp/,
  *             xtc_aio_write, xtc_aio_fsync, xtc_aio_rename into new/,
  *             then xtc_aio_sync_dir(new/), after which the delivery
  *             counts as acknowledged.
@@ -157,9 +157,10 @@ deliver(int seq)
 	spool_path(dst, sizeof dst, "new", name);
 	spool_path(dir, sizeof dir, "new", NULL);
 	n = msg_build(body, sizeof body, seq);
-	fd = xtc_aio_open(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL);
-	if (fd < 0)
-		return fd;
+	rc = xtc_aio_open_fd(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL,
+	    &fd);
+	if (rc != XTC_OK)
+		return rc;
 	rc = xtc_aio_write(fd, body, (size_t)n, 0, &moved);
 	if (rc == XTC_OK)
 		rc = moved == (size_t)n ? xtc_aio_fsync(fd) : XTC_E_IO;
@@ -211,9 +212,9 @@ consume(const char *name)
 	}
 	if ((rc = xtc_aio_rename(src, dst)) != 0)
 		return rc;
-	fd = xtc_aio_open(dst, XTC_FS_READ | XTC_FS_NOFOLLOW);
-	if (fd < 0)
-		return fd;
+	if ((rc = xtc_aio_open_fd(dst, XTC_FS_READ | XTC_FS_NOFOLLOW, &fd)) !=
+	    XTC_OK)
+		return rc;
 	rc = xtc_aio_read(fd, body, sizeof body, 0, &n);
 	(void)xtc_fs_close(fd);
 	if (rc != XTC_OK)
