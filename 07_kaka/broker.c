@@ -18,7 +18,8 @@
  *
  *	  conn_proc -- one per client TCP connection.  Parks on the socket
  *	    with xtc_proc_wait_fd, reads a frame, sends a request to the
- *	    owning partition (or the group coordinator) and writes the reply.
+ *	    owning partition (or the group coordinator) and writes the reply;
+ *	    a FETCH reply of 1 MiB or more goes out with xtc_net_send_zc.
  *
  *	A request message carries its own copy of the PRODUCE payload, so a
  *	connection that times out, or exits, never leaves a partition
@@ -654,6 +655,27 @@ conn_write_all(int fd, const uint8_t *buf, size_t len)
 	return 0;
 }
 
+/*
+ * A FETCH reply.  From ZC_MIN bytes it goes out with xtc_net_send_zc,
+ * which hands the network card the records frame itself instead of
+ * copying it into the socket, and returns once the kernel has let go of
+ * it, so the frame can be freed right after.  Below that a copy is
+ * cheaper: a zero-copy send waits for the client's acknowledgement
+ * before the pages are released: measured between two hosts it cost as
+ * much CPU as a copy at 64 KiB, at a lower rate, and about half from
+ * 1 MiB (xtc_net(3)).
+ */
+#define ZC_MIN (1024u * 1024u)
+
+static int
+conn_write_records(int fd, const uint8_t *buf, size_t len)
+{
+	size_t n;
+	if (len < ZC_MIN)
+		return conn_write_all(fd, buf, len);
+	return xtc_net_send_zc(fd, buf, len, &n) == XTC_OK ? 0 : -1;
+}
+
 /* Wait for the reply carrying `tag`; replies to earlier (abandoned)
  * requests are discarded.  Returns 0 and fills *out, or -1 on timeout. */
 static int
@@ -788,7 +810,7 @@ conn_partition_req(int fd, uint8_t type, const uint8_t *body,
 		(void)kaka_encode_produce_ack(ack, sizeof ack, rep.base_offset);
 		return conn_write_all(fd, ack, sizeof ack);
 	}
-	rc = conn_write_all(fd, rep.records, rep.records_len);
+	rc = conn_write_records(fd, rep.records, rep.records_len);
 	free(rep.records);
 	return rc;
 }
@@ -958,14 +980,22 @@ broker_shutdown(int64_t grace_ns)
 	while (xtc_atomic_load_i32(&g_n_conns, xtc_mo_seq_cst) > 0 &&
 	    xtc_clock_mono() < deadline)
 		(void)xtc_proc_sleep(10LL * 1000 * 1000);
-	/* 2. Cut the stragglers (a client that never reads its reply). */
+	/* 2. Cut the stragglers (a client that never reads its reply).  A
+	 *    reply in a zero-copy send stays pinned in the socket's queue
+	 *    after a shutdown(2); the disconnect (connect to AF_UNSPEC, a
+	 *    reset on Linux) drops the queue and ends that send too. */
 	if (xtc_atomic_load_i32(&g_n_conns, xtc_mo_seq_cst) > 0) {
+		struct sockaddr none;
 		XTC_LOG_WARN_F("kaka: cutting %d connection(s)",
 		    xtc_atomic_load_i32(&g_n_conns, xtc_mo_seq_cst));
+		memset(&none, 0, sizeof none);
+		none.sa_family = AF_UNSPEC;
 		(void)pthread_mutex_lock(&g_conns_lock);
 		for (i = 0; i < g_max_conns; i++)
-			if (g_conn_fds[i] >= 0)
+			if (g_conn_fds[i] >= 0) {
 				(void)shutdown(g_conn_fds[i], SHUT_RDWR);
+				(void)connect(g_conn_fds[i], &none, sizeof none);
+			}
 		(void)pthread_mutex_unlock(&g_conns_lock);
 	}
 	/* 3. Partitions answer what is queued, sync, close. */
