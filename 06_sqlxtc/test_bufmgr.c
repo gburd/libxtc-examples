@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #include "bufmgr.h"
 #include "xtc.h"
@@ -88,8 +91,72 @@ worker_proc(void *arg)
 	bm_provider_stop(g_bm);                        /* let the loop drain */
 }
 
-int
-main(void)
+#if defined(__linux__)
+/* The NUMA node page p is on (move_pages query), -1 when unknown. */
+static int
+node_of(void *p)
+{
+	void *pages[1];
+	int st[1] = { -1 };
+
+	pages[0] = p;
+	if (syscall(SYS_move_pages, 0, 1UL, pages, NULL, st, 0) != 0)
+		return -1;
+	return st[0];
+}
+#endif
+
+/*
+ * An interleaved pool puts frames on every node: allocate as many
+ * pages as the pool has frames, write each, and count the nodes their
+ * pages are on.  Linux with two nodes or more; elsewhere a skip.
+ */
+static int
+check_interleave(void)
+{
+#if defined(__linux__)
+	bm_opts_t bo = BM_OPTS_DEFAULT;
+	bm_t *bm = NULL;
+	bm_frame_t *f;
+	bm_pid_t pid;
+	char path[256]; t_tmpl(path, sizeof path, "sqlxtc-bm-numa");
+	int fd, k, seen[8] = { 0 }, nodes = 0, n;
+
+	if (xtc_numa_nnodes() < 2) {
+		printf("  skip interleaved pool: one NUMA node\n");
+		return 0;
+	}
+	fd = mkstemp(path);
+	if (fd < 0) { perror("mkstemp"); return 1; }
+	close(fd);
+	bo.path = path;
+	bo.page_size = PAGE_SZ;
+	bo.n_frames = N_FRAMES;
+	bo.numa = BM_NUMA_INTERLEAVE;
+	if (bm_create(&bo, &bm) != XTC_OK) { fprintf(stderr, "bm_create\n"); return 1; }
+	for (k = 0; k < N_FRAMES; k++) {
+		if (bm_alloc_pid(bm, &f, &pid) != XTC_OK) break;
+		fill_page(bm_page(f), pid, (uint64_t)k);
+		n = node_of(bm_page(f));
+		if (n >= 0 && n < 8 && seen[n]++ == 0)
+			nodes++;
+		bm_unfix(bm, f, 0);
+	}
+	bm_destroy(bm);
+	unlink(path);
+	if (nodes < 2) {
+		fprintf(stderr, "FAIL: an interleaved pool's frames are on %d "
+		    "node(s)\n", nodes);
+		return 1;
+	}
+	printf("  ok   interleaved pool: frames on %d NUMA nodes\n", nodes);
+#endif
+	return 0;
+}
+
+/* The eviction workload, with the pool placed as numa/huge say. */
+static int
+run_pool(int numa, int huge)
 {
 	xtc_loop_t *loop = NULL;
 	xtc_proc_opts_t opts = XTC_PROC_OPTS_INIT;
@@ -107,6 +174,8 @@ main(void)
 	bo.page_size = PAGE_SZ;
 	bo.n_frames = N_FRAMES;
 	bo.cool_pct = 25;
+	bo.numa = (uint8_t)numa;
+	bo.huge = (uint8_t)huge;
 	if (bm_create(&bo, &g_bm) != XTC_OK) { fprintf(stderr, "bm_create\n"); return 1; }
 
 	xtc_atomic_store_i32(&g_result, 0, xtc_mo_seq_cst);
@@ -143,8 +212,9 @@ main(void)
 		return 1;
 	}
 
-	printf("  ok   %d pages cycled through a %d-frame pool; all content "
-	    "survived eviction + reload\n", N_PAGES, N_FRAMES);
+	printf("  ok   %d pages cycled through a %d-frame pool (numa %d, "
+	    "huge %d); all content survived eviction + reload\n", N_PAGES,
+	    N_FRAMES, numa, huge);
 	printf("  ok   cooling-stage eviction "
 	    "(hits=%llu rescues=%llu loads=%llu cooled=%llu flushed=%llu "
 	    "evicted=%llu resident=%llu)\n",
@@ -152,6 +222,15 @@ main(void)
 	    (unsigned long long)st.loads, (unsigned long long)st.cooled,
 	    (unsigned long long)st.flushed, (unsigned long long)st.evicted,
 	    (unsigned long long)st.resident);
+	return 0;
+}
+
+int
+main(void)
+{
+	if (run_pool(BM_NUMA_OFF, 0) != 0 || run_pool(BM_NUMA_LOCAL, 0) != 0 ||
+	    run_pool(BM_NUMA_INTERLEAVE, 1) != 0 || check_interleave() != 0)
+		return 1;
 	printf("All sqlxtc buffer-manager tests passed.\n");
 	return 0;
 }

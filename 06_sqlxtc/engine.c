@@ -815,6 +815,18 @@ sx_storage_set_claim(uint32_t threshold)
 	g_storage_claim = threshold;
 }
 
+/* Buffer-pool placement for the next sx_storage_open (bm_opts_t.numa,
+ * .huge).  Off by default: the pool is one allocation placed by first
+ * touch, which is what every measurement before 2.9 ran. */
+static int g_storage_numa = 0;
+static int g_storage_huge = 0;
+void
+sx_storage_set_placement(int numa, int huge)
+{
+	g_storage_numa = numa;
+	g_storage_huge = huge ? 1 : 0;
+}
+
 void
 sx_storage_set_io(int direct, int adaptive)
 {
@@ -903,6 +915,8 @@ sx_storage_open(const char *path, unsigned int n_frames)
 	o.direct = g_storage_direct;             /* cache-bypass page store */
 	o.adaptive_writeback = g_storage_adaptive;  /* GA-tuned trickler */
 	o.claim_threshold = g_storage_claim;       /* sweep bound (0 = off) */
+	o.numa = (uint8_t)g_storage_numa;          /* frame placement */
+	o.huge = (uint8_t)g_storage_huge;
 	o.cksum_off = BTNODE_CKSUM_OFF;  /* page checksum: every node + ovf page */
 	o.cksum = wal_crc32c;
 

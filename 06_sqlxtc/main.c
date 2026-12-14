@@ -41,6 +41,7 @@
 #include "xtc_res.h"
 #include "xtc_runtime.h"
 
+#include "bufmgr.h"   /* BM_NUMA_*: --storage-numa */
 #include "conn.h"
 #include "db.h"
 #include "engine.h"
@@ -61,6 +62,8 @@ typedef struct server_cfg {
 	unsigned int storage_frames;     /* xstore buffer-pool frames (0 = default) */
 	int          storage_direct;     /* open the page store with direct I/O */
 	int          storage_adaptive;   /* GA-tuned adaptive writeback */
+	int          storage_numa;       /* buffer-pool placement, BM_NUMA_* */
+	int          storage_huge;       /* buffer pool on huge pages */
 	int         shared_handle;       /* 1 default; --no-shared turns off */
 	int         threads;             /* worker loops; 0 = auto (ncpus) */
 	int         verbose;
@@ -424,6 +427,11 @@ usage(FILE *fp, const char *prog)
 	    "      --storage-claim=N   CLOCK sweep bound: after N passed-over\n"
 	    "                        frames, take the next idle one\n"
 	    "                        (default 128; 0 = unbounded)\n"
+	    "      --storage-numa=P    buffer-pool placement: off (default,\n"
+	    "                        first touch), local (the starting\n"
+	    "                        thread's NUMA node), interleave (an\n"
+	    "                        equal share on every node)\n"
+	    "      --storage-huge      buffer pool on huge pages\n"
 	    "      --checkpoint-mb=N   flush the row log's nursery once the log\n"
 	    "                        written since the last flush passes N MiB\n"
 	    "                        (default 64)\n"
@@ -441,7 +449,7 @@ parse_args(int argc, char **argv, server_cfg_t *cfg)
 {
 	enum { OPT_NO_SHARED = 1000, OPT_HELP, OPT_STORAGE, OPT_STORAGE_FRAMES,
 	       OPT_STORAGE_DIRECT, OPT_STORAGE_ADAPTIVE, OPT_CKPT_MB,
-	       OPT_STORAGE_CLAIM };
+	       OPT_STORAGE_CLAIM, OPT_STORAGE_NUMA, OPT_STORAGE_HUGE };
 	static struct option lo[] = {
 		{ "host", required_argument, NULL, 'h' },
 		{ "port", required_argument, NULL, 'p' },
@@ -456,6 +464,8 @@ parse_args(int argc, char **argv, server_cfg_t *cfg)
 		{ "storage-direct", no_argument, NULL, OPT_STORAGE_DIRECT },
 		{ "storage-adaptive", no_argument, NULL, OPT_STORAGE_ADAPTIVE },
 		{ "storage-claim", required_argument, NULL, OPT_STORAGE_CLAIM },
+		{ "storage-numa", required_argument, NULL, OPT_STORAGE_NUMA },
+		{ "storage-huge", no_argument, NULL, OPT_STORAGE_HUGE },
 		{ "checkpoint-mb", required_argument, NULL, OPT_CKPT_MB },
 		{ "no-shared", no_argument, NULL, OPT_NO_SHARED },
 		{ "threads", required_argument, NULL, 't' },
@@ -484,6 +494,20 @@ parse_args(int argc, char **argv, server_cfg_t *cfg)
 		case OPT_STORAGE_CLAIM:
 			sx_storage_set_claim((uint32_t)strtoul(optarg, NULL, 10));
 			break;
+		case OPT_STORAGE_NUMA:
+			if (strcmp(optarg, "off") == 0)
+				cfg->storage_numa = BM_NUMA_OFF;
+			else if (strcmp(optarg, "local") == 0)
+				cfg->storage_numa = BM_NUMA_LOCAL;
+			else if (strcmp(optarg, "interleave") == 0)
+				cfg->storage_numa = BM_NUMA_INTERLEAVE;
+			else {
+				fprintf(stderr, "sqlxtc: --storage-numa=%s: want "
+				    "off, local or interleave\n", optarg);
+				return -1;
+			}
+			break;
+		case OPT_STORAGE_HUGE: cfg->storage_huge = 1; break;
 		case OPT_CKPT_MB:
 			sx_storage_set_checkpoint((uint64_t)strtoull(optarg, NULL, 10) << 20);
 			break;
@@ -611,14 +635,16 @@ main(int argc, char **argv)
 			return 1;
 		}
 		sx_storage_set_io(cfg.storage_direct, cfg.storage_adaptive);
+		sx_storage_set_placement(cfg.storage_numa, cfg.storage_huge);
 		rc = sx_storage_open(cfg.storage_path, cfg.storage_frames);
 		if (rc != SX_OK) {
 			fprintf(stderr, "sx_storage_open(%s) failed: %d\n",
 			        cfg.storage_path, rc);
 			return 1;
 		}
-		XTC_LOG_INFO_F("xstore engine open: %s (direct=%d adaptive=%d)",
-		    cfg.storage_path, cfg.storage_direct, cfg.storage_adaptive);
+		XTC_LOG_INFO_F("xstore engine open: %s (direct=%d adaptive=%d "
+		    "numa=%d huge=%d)", cfg.storage_path, cfg.storage_direct,
+		    cfg.storage_adaptive, cfg.storage_numa, cfg.storage_huge);
 		{
 			/* The pool's size decides whether reads come from memory
 			 * or from disk, so log what it is, what the store needs,

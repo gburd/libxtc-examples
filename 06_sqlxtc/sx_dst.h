@@ -107,5 +107,9 @@
 /* wal.c: a flush never marks its first frame as a flush boundary
  * (WAL_STAMP_SYNC), so a zeroed block in the log reads as a tear */
 #define XTC_DST_BUG_SYNCOFF    228
+/* bufmgr.c: an interleaved pool addresses every frame from the first
+ * region, so the frames of the later regions share pages with the first
+ * region's frames */
+#define XTC_DST_BUG_POOLALIAS  269
 
 #endif /* SQLXTC_SX_DST_H */
