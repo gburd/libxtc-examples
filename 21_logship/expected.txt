@@ -10,13 +10,13 @@ page: h1 req 18: upstream 503
 page: h1 req 19: upstream 503
 page: h1 req 20: upstream 503
 page: h1 req 33: upstream 503
-debug produced 120, dropped at the source  67, at the sink  53
+debug produced 120, dropped at the source  48, at the sink  72
 info  produced  96, dropped at the source   0, at the sink  96
 warn  produced  13, dropped at the source   0, at the sink  13
 error produced  11, dropped at the source   0, at the sink  11
-records: 240 produced, 67 dropped, 173 shipped
+records: 240 produced, 48 dropped, 192 shipped
 alerts: 11 raised, 11 paged, the dashboard saw 8 and missed 3
-backpressure: queue full 9 times, pool empty 10, the shipper waited for credit 31
+backpressure: queue full 11 times, pool empty 7, the shipper waited for credit 36
 check: every record produced: ok
 check: every record kept is at the sink: ok
 check: debug records shipped after an error: ok

@@ -30,14 +30,27 @@ record buffer is back in the pool.
 
 ## Why channels and not mailboxes
 
-Every stage here is a plain `xtc_task`: a step function the loop calls,
+The stages wait in the two ways a channel offers.
+
+The request handlers are coroutines (`xtc_coro_spawn`).  A handler waits
+in the middle of writing a record (for a buffer, then for room in the
+queue), so it calls the parking forms, `xtc_chan_mpmc_recv` and
+`xtc_chan_mpsc_send` with `XTC_FOREVER`: the call parks the coroutine,
+the loop runs the other stages, and the call returns when a buffer comes
+back or the shipper makes room.  The code reads straight through.
+
+Every other stage is a plain `xtc_task`: a step function the loop calls,
 which returns `XTC_TASK_DONE`, `XTC_TASK_RESCHED` (run me again later), or
 `XTC_TASK_PENDING` (park me until my waker fires).  A task has no stack of
-its own and no mailbox, so it is cheaper than an `xtc_proc`, and it talks
-to other stages through channels.  A task that finds its channel empty
-takes its waker with `xtc_task_waker`, registers it on the channel
-(`xtc_chan_mpsc_set_waker`, `xtc_chan_demand_set_consumer_waker`, ...),
-and returns `XTC_TASK_PENDING`; the next send runs it again.
+its own, so it is cheaper than a coroutine, and it cannot park inside a
+call.  A task that finds its channel empty takes its waker with
+`xtc_task_waker`, registers it on the channel (`xtc_chan_mpsc_set_waker`,
+`xtc_chan_demand_set_consumer_waker`, `xtc_chan_broadcast_recv_set_waker`,
+...), and returns `XTC_TASK_PENDING`; the next send runs it again.  The
+shipper holds state between its two waits (a record it could not send
+yet), and a step function keeps that state in plain variables.
+
+Neither kind has a mailbox, so the stages talk through channels.
 
 Use an `xtc_proc` and its mailbox when the stage needs to be supervised,
 linked or monitored, addressed by pid, or written as straight-line code
@@ -50,9 +63,10 @@ on other loops of an `xtc_exec`.
 ## What each kind shows
 
 **mpsc: the queue with one reader.**  The handlers `xtc_chan_mpsc_try_send`
-into a queue of eight.  When it is full the send returns `XTC_E_AGAIN` and
-the handler yields (`XTC_TASK_RESCHED`) and tries again: the queue's bound
-is the backpressure on the handlers.  The shipper reads with
+into a queue of eight.  When it is full the send returns `XTC_E_AGAIN`,
+the handler counts it (`queue full` in the output), and waits for room
+with `xtc_chan_mpsc_send(queue, rec, XTC_FOREVER)`: the queue's bound is
+the backpressure on the handlers.  The shipper reads with
 `xtc_chan_mpsc_try_recv`; when it is empty the shipper returns PENDING and
 its waker, registered once with `xtc_chan_mpsc_set_waker`, brings it back
 when a record arrives.  The last handler to finish calls
@@ -65,10 +79,10 @@ buffers.  The free list is an `mpmc` channel holding pointers to the free
 buffers: any handler takes one with `xtc_chan_mpmc_try_recv`, and the sink
 gives it back with `xtc_chan_mpmc_try_send` once the record is indexed.
 An empty pool is the second kind of backpressure (`pool empty` in the
-output).  At the end `xtc_chan_mpmc_len` and a drain after
-`xtc_chan_mpmc_shutdown` prove every buffer came home.  The mpmc kind has
-no waker: a taker that finds it empty retries, which suits a pool, where
-an empty pool should be rare.
+output): the handler that finds it empty waits for a buffer with
+`xtc_chan_mpmc_recv(freelist, XTC_FOREVER, &v)`, and several handlers may
+wait at once.  At the end `xtc_chan_mpmc_len` and a drain after
+`xtc_chan_mpmc_shutdown` prove every buffer came home.
 
 **watch: the current log level.**  `xtc_chan_watch_send` replaces the
 value; `xtc_chan_watch_recv` reads the latest one.  A handler checks the
@@ -79,9 +93,10 @@ reads between two changes never needs the first one.
 **broadcast: alerts to everyone who listens.**  Each subscriber
 (`xtc_chan_broadcast_subscribe`) has its own cursor, and
 `xtc_chan_broadcast_recv` reads the next alert it has not seen.  The ring
-keeps the last eight alerts.  The pager reads every alert at once: the
-shipper wakes it after each `xtc_chan_broadcast_send`, because a broadcast
-channel has no waker of its own.  The dashboard samples on a timer
+keeps the last eight alerts.  The pager reads every alert at once: its
+waker, registered on its subscription with
+`xtc_chan_broadcast_recv_set_waker`, fires on each
+`xtc_chan_broadcast_send`.  The dashboard samples on a timer
 (`xtc_task_park_on_timer`) and, during the outage on handler 1, falls more
 than eight alerts behind: `recv` skips it to the oldest alert still in the
 ring and reports how many it lost in `lagged`.  The shipper never waited
@@ -118,10 +133,11 @@ send would return `XTC_E_INVAL`: there is exactly one answer.
 
 - `xtc_loop_res` lends every channel the loop's resource accountant, so
   the loop's caps bound the number of channels and of queued messages.
-- `xtc_task_spawn` starts each stage; `xtc_task_waker` gives a task the
-  value its channel stores; `xtc_waker_wake` is how one task runs another
-  (the shipper waking the pager, the reporter waking the readers at
-  shutdown).
+- `xtc_coro_spawn` starts each handler and `xtc_task_spawn` each other
+  stage; `xtc_task_waker` gives a task the value its channel stores;
+  `xtc_waker_wake` is how one task runs another (the reporter waking the
+  readers at shutdown); `xtc_yield` lets a handler give the other
+  handlers a turn after each request.
 - `xtc_task_park_on_timer` puts the dashboard to sleep until its next
   sample; a wake from `xtc_waker_wake` ends the park early.
 - `xtc_timer_set` arms a ten-second watchdog that stops the loop if the

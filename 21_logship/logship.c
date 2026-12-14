@@ -12,10 +12,13 @@
  * error first appears, the shipper turns on DEBUG logging for a while, so
  * the records around an incident carry more detail.
  *
- * Every stage is a plain xtc_task (a step function that returns DONE,
- * RESCHED, or PENDING), not an xtc_proc.  A task has no mailbox, so the
- * stages talk through channels, and a task that finds its channel empty
- * registers its waker on it and returns PENDING until a send wakes it.
+ * The request handlers are coroutines: a handler waits in the middle of
+ * its work (for a buffer, then for room in the queue), so it parks in a
+ * channel call and carries on from there.  Every other stage is a plain
+ * xtc_task (a step function that returns DONE, RESCHED, or PENDING): it
+ * registers its waker on the channel it waits for and returns PENDING
+ * until a send wakes it.  Neither has a mailbox, so the stages talk
+ * through channels.
  *
  *   hop                         kind       why this kind
  *   handlers -> shipper         mpsc       many writers, one reader, FIFO,
@@ -102,7 +105,6 @@ static xtc_chan_oneshot_t   *report_ch;
 
 static xtc_chan_broadcast_recv_t *pager_sub, *dash_sub;
 static xtc_waker_t pager_waker;
-static int         pager_armed;
 static xtc_waker_t dash_waker;
 static int         dash_armed;
 static xtc_timer_t *watchdog;
@@ -158,74 +160,70 @@ record_text(struct record *r)
 }
 
 /*
- * A request handler.  It writes its records in order, dropping those
- * below the current level at the source (the cheapest place to drop a
- * log line is before it is formatted).  A record needs a buffer from the
- * pool and a slot in the queue; neither has a waker for a producer, so a
- * handler that finds either one exhausted yields and retries.  That is
- * the reason the shipper -> sink hop, where waiting is the normal case,
- * is a demand channel instead.
+ * A request handler, a coroutine.  It writes its records in order,
+ * dropping those below the current level at the source (the cheapest
+ * place to drop a log line is before it is formatted).  A record needs a
+ * buffer from the pool and a slot in the queue.  The handler tries each
+ * without waiting first, to count how often the pool or the queue
+ * pushed back, and when one is exhausted it parks in the channel until
+ * a buffer comes back or the shipper makes room.
  */
-static int
-handler_step(xtc_task_t *self, void *u)
+static intptr_t
+handler_run(void *u)
 {
 	struct handler *h = u;
 	void *v;
 	int lvl, rc;
 
-	(void)self;
 	while (h->next < 2 * N_REQUESTS) {
 		lvl = record_level(h->id, h->next);
-		if (h->rec == NULL) {
-			if (xtc_chan_watch_recv(level_ch, &v) == XTC_OK &&
-			    lvl < (int)(intptr_t)v) {
-				produced[lvl]++;
-				filtered[lvl]++;
-				h->next++;
-				continue;
-			}
-			rc = xtc_chan_mpmc_try_recv(freelist, &v);
-			if (rc == XTC_E_AGAIN) {
-				pool_empty++;
-				return XTC_TASK_RESCHED;
-			}
-			if (rc != XTC_OK) {
-				fail("take a record buffer", rc);
-				return XTC_TASK_DONE;
-			}
-			h->rec = v;
-			h->rec->handler = h->id;
-			h->rec->seq = h->next;
-			h->rec->level = lvl;
-			record_text(h->rec);
+		if (xtc_chan_watch_recv(level_ch, &v) == XTC_OK &&
+		    lvl < (int)(intptr_t)v) {
+			produced[lvl]++;
+			filtered[lvl]++;
+			h->next++;
+			continue;
 		}
+		rc = xtc_chan_mpmc_try_recv(freelist, &v);
+		if (rc == XTC_E_AGAIN) {
+			pool_empty++;
+			rc = xtc_chan_mpmc_recv(freelist, XTC_FOREVER, &v);
+		}
+		if (rc != XTC_OK) {
+			fail("take a record buffer", rc);
+			return 0;
+		}
+		h->rec = v;
+		h->rec->handler = h->id;
+		h->rec->seq = h->next;
+		h->rec->level = lvl;
+		record_text(h->rec);
 		rc = xtc_chan_mpsc_try_send(queue, h->rec);
 		if (rc == XTC_E_AGAIN) {
 			queue_full++;
-			return XTC_TASK_RESCHED;
+			rc = xtc_chan_mpsc_send(queue, h->rec, XTC_FOREVER);
 		}
 		if (rc != XTC_OK) {
 			fail("queue a record", rc);
-			return XTC_TASK_DONE;
+			return 0;
 		}
 		produced[lvl]++;
 		h->rec = NULL;
 		h->next++;
 		/* One request's two lines, then let the other handlers run. */
 		if (h->next % 2 == 0)
-			return XTC_TASK_RESCHED;
+			xtc_yield();
 	}
 	/* The last handler out closes the queue; the shipper drains what is
 	 * left and then sees the close. */
 	if (--live_handlers == 0 &&
 	    (rc = xtc_chan_mpsc_shutdown(queue)) != XTC_OK)
 		fail("close the queue", rc);
-	return XTC_TASK_DONE;
+	return 0;
 }
 
-/* Raise an alert for an ERROR record: copy it, fan it out, wake the pager.
- * A broadcast channel has no waker of its own, so the sender wakes the
- * subscriber it knows must react at once; the dashboard polls instead. */
+/* Raise an alert for an ERROR record: copy it and fan it out.  The send
+ * fires the pager's waker; the dashboard polls instead. */
 static void
 raise_alert(const struct record *r)
 {
@@ -240,8 +238,6 @@ raise_alert(const struct record *r)
 	memcpy(a->text, r->text, sizeof a->text);
 	if ((rc = xtc_chan_broadcast_send(alerts_ch, a)) != XTC_OK)
 		fail("broadcast an alert", rc);
-	if (pager_armed)
-		(void)xtc_waker_wake(&pager_waker);
 }
 
 /*
@@ -375,21 +371,25 @@ sink_step(xtc_task_t *self, void *u)
 	}
 }
 
-/* The pager: woken by the shipper for each alert, it pages at once. */
+/* The pager: its waker on its subscription fires on every alert, and it
+ * pages at once. */
 static int
 pager_step(xtc_task_t *self, void *u)
 {
+	static int armed;
 	struct alert *a;
 	void *v;
 	int lagged, rc;
 
 	(void)u;
-	if (!pager_armed) {
-		if ((rc = xtc_task_waker(self, &pager_waker)) != XTC_OK) {
+	if (!armed) {
+		if ((rc = xtc_task_waker(self, &pager_waker)) != XTC_OK ||
+		    (rc = xtc_chan_broadcast_recv_set_waker(pager_sub,
+		    &pager_waker)) != XTC_OK) {
 			fail("arm the pager's waker", rc);
 			return XTC_TASK_DONE;
 		}
-		pager_armed = 1;
+		armed = 1;
 	}
 	while (xtc_chan_broadcast_recv(pager_sub, &v, &lagged) == XTC_OK) {
 		a = v;
@@ -528,7 +528,7 @@ setup(void)
 	for (i = 0; i < N_HANDLERS; i++) {
 		handlers[i].id = i;
 		last_seq[i] = -1;
-		if ((rc = xtc_task_spawn(loop, handler_step, &handlers[i],
+		if ((rc = xtc_coro_spawn(loop, handler_run, &handlers[i],
 		    NULL)) != XTC_OK) {
 			fail("spawn a handler", rc);
 			return -1;

@@ -379,8 +379,11 @@ reader_proc(void *arg)
 		memcpy(line, buf, len);
 		line[len] = '\0';
 		/* No demand yet: wait to be asked (the forwarder's pull). */
-		while (xtc_chan_demand_send(rd->ch, line) == XTC_E_AGAIN)
-			(void)xtc_proc_sleep(MS);
+		if (xtc_chan_demand_send_timeout(rd->ch, line, XTC_FOREVER) !=
+		    XTC_OK) {
+			xtc_free(line);
+			break;
+		}
 		rd->off += (int64_t)len;
 	}
 	(void)xtc_chan_demand_shutdown(rd->ch);

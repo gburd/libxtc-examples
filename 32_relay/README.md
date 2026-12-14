@@ -49,7 +49,8 @@ order.
   message, so whoever started it is not held up.
 * A reader proc turns the spool into a pull stream over a one-slot demand
   channel (`xtc_stream_from_demand`, `xtc_stream_next`): a line is read
-  only when the forwarder asks for one.
+  only when the forwarder asks for one, and the reader waits for that
+  ask in `xtc_chan_demand_send_timeout(..., XTC_FOREVER)`.
 * Each line is a cast of the forwarder's own buffer (`xtc_svr_cast_dtor`),
   at most eight unacknowledged (`xtc_credit_acquire`; the report shows
   `xtc_credit_in_flight` and `xtc_credit_window`).  Casts sent after the
