@@ -18,7 +18,9 @@
  *      answering.  xtc_preempt_ticks counts the ticks; the program
  *      checks the echo fiber ran while the compute ran.  Cheap and
  *      simple; the work still shares the loop's core.
- *   2. ON A PINNED COMPUTE THREAD.  A plain OS thread placed on its own
+ *   2. ON A PINNED COMPUTE THREAD.  A plain OS thread (xtc_thread_spawn
+ *      starts it named, registered and with the fault signals open;
+ *      xtc_thread_join waits for it) placed on its own
  *      CPU (xtc_topology lists the CPUs this process may use;
  *      xtc_cpu_quota says whether a CPU quota makes pinning pointless;
  *      xtc_thread_set_cpus pins; xtc_thread_set_qos asks the system not
@@ -317,7 +319,16 @@ pin_self(void)
 	return cpu;
 }
 
-static void *
+/*
+ * The compute thread.  xtc_thread_spawn has already named it, registered
+ * it as a plain thread (its sends and the tail ring carry its name), and
+ * opened the fault signals, so a fault in the checksum reaches the crash
+ * handler rather than killing the process silently.  It places itself:
+ * each of pin_self's calls is a request the thread can do without, which
+ * the spawn's options (cpus, sched, qos) would make a requirement, a
+ * refusal failing the spawn.
+ */
+static void
 compute_thread(void *arg)
 {
 	xtc_wait_item_t items[2];
@@ -334,15 +345,15 @@ compute_thread(void *arg)
 		items[1].kind = XTC_WAIT_NOTIFY;
 		items[1].notify = stop_note;
 		if (xtc_thrd_wait(items, 2, XTC_FOREVER, &ready) != XTC_OK)
-			return NULL;
+			return;
 		if (items[1].revents)
-			return NULL; /* the server is stopping */
+			return; /* the server is stopping */
 		if (read(work_pipe[0], &j, sizeof j) != (ssize_t)sizeof j)
-			return NULL;
+			return;
 		j.sum = checksum((size_t)j.off, (size_t)j.n, 4);
 		/* Signal the job's fence, as a device would, with the answer. */
 		if (write(fence_pipe[1], &j, sizeof j) != (ssize_t)sizeof j)
-			return NULL;
+			return;
 	}
 }
 
@@ -403,12 +414,14 @@ submit_proc(void *arg)
 static void
 on_a_thread(void)
 {
-	pthread_t t;
+	xtc_thread_opts_t to = XTC_THREAD_OPTS_INIT;
+	xtc_thread_t *t;
 	xtc_loop_t *loop;
 
+	to.name = "compute";
 	if (pipe(work_pipe) != 0 || pipe(fence_pipe) != 0 ||
 	    xtc_notify_create(&stop_note) != XTC_OK ||
-	    pthread_create(&t, NULL, compute_thread, NULL) != 0) {
+	    xtc_thread_spawn(&to, compute_thread, NULL, &t) != XTC_OK) {
 		check(0, "the compute thread started");
 		return;
 	}
@@ -418,7 +431,8 @@ on_a_thread(void)
 		failures++;
 	xtc_loop_destroy(loop);
 	(void)xtc_notify_signal(stop_note);
-	(void)pthread_join(t, NULL);
+	if (xtc_thread_join(t, XTC_FOREVER) != XTC_OK)
+		failures++;
 	xtc_notify_destroy(stop_note);
 	if (verbose)
 		printf("  compute thread pinned to CPU %d\n", pinned_cpu);
