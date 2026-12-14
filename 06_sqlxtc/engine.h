@@ -112,6 +112,10 @@ void sx_storage_set_mem_max(int64_t bytes);
 void sx_storage_set_io(int direct, int adaptive);
 /* CLOCK sweep bound (bm_opts_t.claim_threshold) for the next open. */
 void sx_storage_set_claim(uint32_t threshold);
+/* Buffer-pool placement for the next open: numa is BM_NUMA_OFF (0),
+ * BM_NUMA_LOCAL (1) or BM_NUMA_INTERLEAVE (2), huge != 0 asks for huge
+ * pages (bm_opts_t.numa, .huge; xtc_mem(3)). */
+void sx_storage_set_placement(int numa, int huge);
 /* Start the background storage procs (WAL group-commit writer, page
  * provider, trickler) on `loop`.  Call after the loop exists. */
 int  sx_storage_run(struct xtc_loop *loop);

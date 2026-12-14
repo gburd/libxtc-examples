@@ -30,8 +30,21 @@
  *	The whole tree is read-only during the window (no writers), so any
  *	non-scaling is contention on the READ path itself, not on splits.
  *
- *	Usage: bench_btree_concurrent [n_keys] [seconds_per_point]
- *	       (default 50000 keys, 2 s per loop-count point)
+ *	Usage: bench_btree_concurrent [n_keys] [lookups_per_reader]
+ *	           [loops numa huge [loop_node build_node]]
+ *	       (default 50000 keys, 2000000 lookups, the 1-8 loop sweep)
+ *
+ *	With loops given, one point is run instead of the sweep, with each
+ *	loop pinned to its own core and the loops alternating between NUMA
+ *	nodes (loop 0 on node 0, loop 1 on node 1, ...), so the readers sit
+ *	on every socket.  numa is the pool's placement (off, local or
+ *	interleave: bm_opts_t.numa) and huge 1 puts it on huge pages; the
+ *	tree is built by the main thread pinned on node 0, so with numa off
+ *	every page is on node 0, the first-touch outcome of a pool one
+ *	thread loaded.  The pool is sized to hold the whole tree.
+ *	loop_node N puts every loop on node N instead of alternating, and
+ *	build_node B builds the tree from node B, so a run can read a
+ *	pool that is all local or all remote to its readers.
  */
 
 #ifndef _GNU_SOURCE
@@ -48,6 +61,7 @@
 #include "xtc.h"
 #include "xtc_exec.h"
 #include "xtc_proc.h"
+#include "xtc_thread.h"
 #include "bufmgr.h"
 #include "btree.h"
 
@@ -55,6 +69,12 @@
 #define N_FRAMES   4096          /* large enough to hold the whole warm set */
 #define MAX_LOOPS  8
 #define READERS_PER_LOOP 4
+#define MAX_PIN    512
+
+/* Pinned mode: the CPU each loop runs on, and how many loops pinned. */
+static int g_pin_cpu[MAX_PIN];
+static int g_pin_n;
+static int g_pinned;
 
 static bm_t   *g_bm;
 static bt_t   *g_bt;
@@ -87,7 +107,8 @@ reader_proc(void *arg)
 	long long local_reads = 0, local_hits = 0;
 	long i;
 
-	while (!xtc_atomic_load_i32(&g_go, xtc_mo_acquire))
+	while (!xtc_atomic_load_i32(&g_go, xtc_mo_acquire) ||
+	    xtc_atomic_load_i32(&g_pinned, xtc_mo_acquire) < g_pin_n)
 		xtc_yield();
 
 	for (i = 0; i < g_iters_per_reader; i++) {
@@ -109,6 +130,56 @@ reader_proc(void *arg)
 		bm_provider_stop(g_bm);   /* last reader releases the provider */
 }
 
+/* Pinned mode: move this loop's thread to its CPU, then let the
+ * readers go once every loop is in place. */
+static void
+pin_proc(void *arg)
+{
+	int i = (int)(intptr_t)arg;
+
+	if (xtc_thread_set_cpus(&g_pin_cpu[i], 1) != XTC_OK)
+		fprintf(stderr, "pin loop %d to cpu %d failed\n", i,
+		    g_pin_cpu[i]);
+	xtc_atomic_fetch_add_i32(&g_pinned, 1, xtc_mo_acq_rel);
+}
+
+/* The first core of node n (pin_plan's census), or -1. */
+static int g_node_first[2] = { -1, -1 };
+
+/* Choose g_pin_cpu: one CPU per physical core, alternating nodes, or
+ * all on node only_node when it is 0 or 1. */
+static int
+pin_plan(int nloops, int only_node)
+{
+	static xtc_topo_cpu_t t[MAX_PIN];
+	int per[2][MAX_PIN], cnt[2] = { 0, 0 }, n, i;
+
+	t[0].size = sizeof t[0];
+	n = xtc_topology(t, MAX_PIN);
+	for (i = 0; i < n && i < MAX_PIN; i++)
+		if (t[i].core == t[i].cpu && t[i].node >= 0 && t[i].node < 2)
+			per[t[i].node][cnt[t[i].node]++] = t[i].cpu;
+	if (cnt[0] == 0)
+		return -1;
+	g_node_first[0] = per[0][0];
+	g_node_first[1] = cnt[1] > 0 ? per[1][0] : -1;
+	if (only_node == 1 && cnt[1] == 0)
+		return -1;
+	for (i = 0; i < nloops; i++) {
+		int node = cnt[1] > 0 ? i % 2 : 0;
+		int k = cnt[1] > 0 ? i / 2 : i;
+		if (only_node == 0 || only_node == 1) {
+			node = only_node;
+			k = i;
+		}
+		if (k >= cnt[node])
+			return -1;
+		g_pin_cpu[i] = per[node][k];
+	}
+	g_pin_n = nloops;
+	return 0;
+}
+
 /* Run one sweep point: `nloops` loops, READERS_PER_LOOP readers each,
  * each reader doing a FIXED lookup budget.  Times the whole run from
  * the host thread and returns reads/sec. */
@@ -124,6 +195,7 @@ run_point(int nloops)
 	xtc_atomic_store_llong(&g_reads, 0, xtc_mo_seq_cst);
 	xtc_atomic_store_llong(&g_hits, 0, xtc_mo_seq_cst);
 	xtc_atomic_store_i32(&g_readers_left, readers, xtc_mo_seq_cst);
+	xtc_atomic_store_i32(&g_pinned, 0, xtc_mo_seq_cst);
 
 	if (xtc_exec_create(&(xtc_exec_opts_t){
 	    .size = sizeof(xtc_exec_opts_t), .n_loops = nloops }, &e) != XTC_OK)
@@ -132,6 +204,9 @@ run_point(int nloops)
 	if (bm_provider_spawn(g_bm, xtc_exec_loop(e, 0), 1LL * 1000 * 1000,
 	    NULL) != XTC_OK)
 		return -1;
+	for (i = 0; i < g_pin_n; i++)
+		(void)xtc_proc_spawn(xtc_exec_loop(e, i), pin_proc,
+		    (void *)(intptr_t)i, NULL, NULL);
 	for (i = 0; i < readers; i++)
 		(void)xtc_proc_spawn(xtc_exec_loop(e, i % nloops), reader_proc,
 		    (void *)(intptr_t)(i + 1), NULL, NULL);
@@ -160,14 +235,42 @@ main(int argc, char **argv)
 	long iters = argc > 2 ? atol(argv[2]) : 2000000;
 	const int sweep[] = { 1, 2, 4, 8 };
 	double base = 0.0;
+	int one = argc > 3 ? atoi(argv[3]) : 0;
 
 	g_n_keys = n < 1 ? 1 : n;
 	g_iters_per_reader = iters < 1 ? 1 : iters;
+	if (one > 0) {
+		const char *numa = argc > 4 ? argv[4] : "off";
+		int build_cpu;
+
+		bo.numa = strcmp(numa, "local") == 0 ? BM_NUMA_LOCAL :
+		    strcmp(numa, "interleave") == 0 ? BM_NUMA_INTERLEAVE :
+		    BM_NUMA_OFF;
+		int loop_node = argc > 6 ? atoi(argv[6]) : -1;
+		int build_node = argc > 7 ? atoi(argv[7]) : -1;
+
+		bo.huge = argc > 5 && atoi(argv[5]) != 0;
+		if (one > MAX_PIN || pin_plan(one, loop_node) != 0) {
+			fprintf(stderr, "cannot place %d loops\n", one);
+			return 1;
+		}
+		build_cpu = g_pin_cpu[0];
+		if ((build_node == 0 || build_node == 1) &&
+		    g_node_first[build_node] >= 0)
+			build_cpu = g_node_first[build_node];
+		(void)xtc_thread_set_cpus(&build_cpu, 1);
+		printf("# pinned: %d loops on node %s, built on cpu %d, numa %s, "
+		    "huge %d\n", one, loop_node == 0 ? "0" : loop_node == 1 ?
+		    "1" : "0 and 1 alternating", build_cpu, numa, bo.huge);
+	}
 
 	fd = mkstemp(path);
 	if (fd < 0) { perror("mkstemp"); return 1; }
 	close(fd);
 	bo.path = path; bo.page_size = PAGE_SZ; bo.n_frames = N_FRAMES;
+	/* About 100 keys fit a page; leave room so nothing is evicted. */
+	if ((long)bo.n_frames < g_n_keys / 40 + 1024)
+		bo.n_frames = (uint32_t)(g_n_keys / 40 + 1024);
 	bo.cool_pct = 25;
 	if (bm_create(&bo, &g_bm) != XTC_OK) { fprintf(stderr, "bm_create\n"); return 1; }
 	if (bt_open(g_bm, &g_bt) != XTC_OK) { fprintf(stderr, "bt_open\n"); return 1; }
@@ -201,9 +304,10 @@ main(int argc, char **argv)
 	    "efficiency\n");
 
 	for (i = 0; i < (int)(sizeof sweep / sizeof sweep[0]); i++) {
-		int L = sweep[i];
+		int L = one > 0 ? one : sweep[i];
 		double rps;
-		if (L > MAX_LOOPS) break;
+		if (one == 0 && L > MAX_LOOPS) break;
+		if (one > 0 && i > 0) break;
 		rps = run_point(L);
 		if (rps < 0) { fprintf(stderr, "run_point(%d) failed\n", L); return 1; }
 		if (i == 0) base = rps;
@@ -220,6 +324,13 @@ main(int argc, char **argv)
 	    "the prime suspect) -- OLC is worth building, and this is its "
 	    "before-number.\n");
 
+	{
+		bm_stats_t st;
+		bm_get_stats(g_bm, &st);
+		printf("# pool %u frames, evicted %llu, loads %llu\n",
+		    bo.n_frames, (unsigned long long)st.evicted,
+		    (unsigned long long)st.loads);
+	}
 	bt_close(g_bt);
 	bm_destroy(g_bm);
 	unlink(path);

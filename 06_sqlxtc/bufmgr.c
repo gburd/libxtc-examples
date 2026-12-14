@@ -29,6 +29,7 @@
 #include "xtc_sim.h"        /* xtc_sim_active: the eviction seed */
 #include "xtc_sync.h"
 #include "xtc_dio_sched.h"
+#include "xtc_mem.h"        /* xtc_mem_map: the frames' placement */
 #include "sx_dst.h"       /* DST planted bugs (no-op in prod) */
 #include <stdlib.h>
 #include <fcntl.h>
@@ -203,6 +204,7 @@ _Static_assert(offsetof(struct bm_frame, version) < BM_CACHELINE,
  * ~22ns with amutex, a 24% regression) for no loop-safety gain.
  */
 #define BM_HT_STRIPES 256u
+#define BM_POOL_MAXREG 8u   /* nodes an interleaved pool spreads over */
 typedef union {
 	struct {
 		pthread_mutex_t m;
@@ -232,6 +234,13 @@ struct bm {
 #endif
 	bm_frame_t       *frames;
 	unsigned char    *pool;        /* n_frames * page_size, aligned */
+	/* With bm_opts_t.numa set, the frames' memory is pool_n regions
+	 * from xtc_mem_map instead (pool is NULL): pool_reg[r] holds
+	 * pool_len[r] bytes on node r (BM_NUMA_INTERLEAVE) or on the
+	 * creating thread's node (BM_NUMA_LOCAL, one region). */
+	int               pool_n;
+	unsigned char    *pool_reg[BM_POOL_MAXREG];
+	size_t            pool_len[BM_POOL_MAXREG];
 
 	pthread_mutex_t   free_mu;
 	bm_frame_t       *free_head;
@@ -1905,6 +1914,100 @@ pf_drain(bm_t *bm, int max)
 	}
 }
 
+/* ---- the frames' memory ---- */
+
+/* Release the frames' memory, whichever way pool_map got it. */
+static void
+pool_unmap(bm_t *bm)
+{
+	int r;
+
+	for (r = 0; r < bm->pool_n; r++)
+		xtc_mem_unmap(bm->pool_reg[r], bm->pool_len[r]);
+	bm->pool_n = 0;
+	xtc_aligned_free(bm->pool);
+	bm->pool = NULL;
+}
+
+/*
+ * Map the frames' memory for opts->numa.  BM_NUMA_OFF: one aligned
+ * allocation, as always.  BM_NUMA_LOCAL: one xtc_mem_map region on the
+ * calling thread's node.  BM_NUMA_INTERLEAVE: one region per node (at
+ * most BM_POOL_MAXREG), region r holding frames [r * n / nr, (r + 1) *
+ * n / nr) on node r, so every node's memory holds an equal share of the
+ * pool.  On a host with one node it is still two regions, both on that
+ * node: the frame-to-region split then runs on every host, a CI runner
+ * and a DST run included, and not only where it places anything.
+ * XTC_OK or the error of the region that failed (nothing is left
+ * mapped).
+ */
+static int
+pool_map(bm_t *bm, const bm_opts_t *opts)
+{
+	/* No XTC_MEM_POPULATE: the binding places a page whoever faults it,
+	 * so the pool costs nothing up front, as the default one does. */
+	unsigned flags = opts->huge ? XTC_MEM_HUGE : 0;
+	int nr = 1, nodes = 1, r, rc;
+
+	bm->pool_n = 0;
+	if (opts->numa == BM_NUMA_OFF) {
+		bm->pool = xtc_aligned_alloc(4096,
+		    (size_t)bm->n_frames * bm->page_size);
+		return bm->pool != NULL ? XTC_OK : XTC_E_NOMEM;
+	}
+	if (opts->numa == BM_NUMA_INTERLEAVE) {
+		nodes = xtc_numa_nnodes();
+		nr = nodes > 2 ? nodes : 2;
+	}
+	if (nr > (int)BM_POOL_MAXREG)
+		nr = (int)BM_POOL_MAXREG;
+	if ((uint32_t)nr > bm->n_frames)
+		nr = (int)bm->n_frames;
+	for (r = 0; r < nr; r++) {
+		uint32_t lo = (uint32_t)((uint64_t)bm->n_frames * r / nr);
+		uint32_t hi = (uint32_t)((uint64_t)bm->n_frames * (r + 1) / nr);
+		void *m = NULL;
+
+		bm->pool_len[r] = (size_t)(hi - lo) * bm->page_size;
+		rc = xtc_mem_map(bm->pool_len[r],
+		    nodes > 1 ? r % nodes : XTC_MEM_NODE_LOCAL, flags, &m);
+		if (rc != XTC_OK) {
+			pool_unmap(bm);
+			return rc;
+		}
+		bm->pool_reg[r] = m;
+		bm->pool_n = r + 1;
+	}
+	return XTC_OK;
+}
+
+/* The first frame of region r (pool_map's split). */
+static uint32_t
+pool_lo(const bm_t *bm, int r)
+{
+	return (uint32_t)((uint64_t)bm->n_frames * (uint64_t)r /
+	    (uint64_t)bm->pool_n);
+}
+
+/* The page of frame i.  i * pool_n / n_frames is never past i's
+ * region, so stepping forward from it finds the region. */
+static unsigned char *
+pool_page(const bm_t *bm, uint32_t i)
+{
+	int r;
+
+	if (bm->pool_n == 0)
+		return bm->pool + (size_t)i * bm->page_size;
+	r = (int)((uint64_t)i * (uint64_t)bm->pool_n / bm->n_frames);
+	while (r + 1 < bm->pool_n && i >= pool_lo(bm, r + 1))
+		r++;
+#if XTC_DST_BUG(XTC_DST_BUG_POOLALIAS)
+	return bm->pool_reg[0] + (size_t)(i - pool_lo(bm, r)) * bm->page_size;
+#else
+	return bm->pool_reg[r] + (size_t)(i - pool_lo(bm, r)) * bm->page_size;
+#endif
+}
+
 /* ---- public API ---- */
 static void freelist_load(bm_t *bm, bm_pid_t npid);
 
@@ -2024,14 +2127,13 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	    (size_t)bm->n_frames * sizeof *bm->frames)) == NULL)
 		{ close(bm->fd); xtc_free(bm); return XTC_E_NOMEM; }
 	memset(bm->frames, 0, (size_t)bm->n_frames * sizeof *bm->frames);
-	if ((bm->pool = xtc_aligned_alloc(4096,
-	    (size_t)bm->n_frames * bm->page_size)) == NULL) {
-		xtc_aligned_free(bm->frames); close(bm->fd); xtc_free(bm); return XTC_E_NOMEM;
+	if ((rc = pool_map(bm, opts)) != XTC_OK) {
+		xtc_aligned_free(bm->frames); close(bm->fd); xtc_free(bm); return rc;
 	}
 	for (i = 0; i < bm->n_frames; i++) {
-		bm->frames[i].page = bm->pool + (size_t)i * bm->page_size;
+		bm->frames[i].page = pool_page(bm, i);
 		if ((rc = xtc_arwlock_create(&bm->frames[i].latch)) != XTC_OK) {
-			xtc_aligned_free(bm->pool); xtc_aligned_free(bm->frames);
+			pool_unmap(bm); xtc_aligned_free(bm->frames);
 			close(bm->fd); xtc_free(bm); return rc;
 		}
 		free_push(bm, &bm->frames[i]);
@@ -2041,7 +2143,7 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	while (bm->nbucket < bm->n_frames * 2u) bm->nbucket <<= 1;
 	if ((bm->ht_locks = xtc_calloc(BM_HT_STRIPES, sizeof *bm->ht_locks))
 	    == NULL) {
-		xtc_aligned_free(bm->pool); xtc_aligned_free(bm->frames);
+		pool_unmap(bm); xtc_aligned_free(bm->frames);
 		close(bm->fd); xtc_free(bm); return XTC_E_NOMEM;
 	}
 	for (i = 0; i < (int)BM_HT_STRIPES; i++)
@@ -2049,7 +2151,7 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	if ((bm->buckets = xtc_calloc(bm->nbucket, sizeof *bm->buckets))
 	    == NULL) {
 		xtc_free(bm->ht_locks);
-		xtc_aligned_free(bm->pool); xtc_aligned_free(bm->frames);
+		pool_unmap(bm); xtc_aligned_free(bm->frames);
 		close(bm->fd); xtc_free(bm); return XTC_E_NOMEM;
 	}
 	bm->next_pid = 1;          /* pid 0 reserved as "none" / superblock */
@@ -2158,7 +2260,7 @@ bm_destroy(bm_t *bm)
 			free(bm->cls_agg[k]);
 	}
 #endif
-	xtc_aligned_free(bm->pool);
+	pool_unmap(bm);
 	xtc_aligned_free(bm->frames);
 	xtc_free(bm);
 }

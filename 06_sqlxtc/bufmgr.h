@@ -165,7 +165,22 @@ typedef struct bm_opts {
 	 * otherwise, so eviction choices never depend on the heap address
 	 * or the time.  A test that needs one sampling pattern sets it. */
 	uint64_t    evict_seed;
+
+	/* Where the frames' memory comes from (xtc_mem_map, xtc_mem(3)).
+	 * BM_NUMA_OFF (the default) allocates the pool as before, and the
+	 * pages land wherever the first touch puts them.  BM_NUMA_LOCAL maps
+	 * it on the NUMA node of the thread that calls bm_create.
+	 * BM_NUMA_INTERLEAVE maps one region per node and gives each node an
+	 * equal run of frames, so a pool every loop reads spreads its
+	 * traffic over every node's memory.  huge != 0 asks for huge pages
+	 * (XTC_MEM_HUGE).  Under the simulator all of this is plain memory. */
+	uint8_t     numa;
+	uint8_t     huge;
 } bm_opts_t;
+
+#define BM_NUMA_OFF        0
+#define BM_NUMA_LOCAL      1
+#define BM_NUMA_INTERLEAVE 2
 
 /* Opt in with 128 after measuring the workload's hit-rate trade-off. */
 #define BM_CLAIM_THRESHOLD_DEFAULT 0u
@@ -175,7 +190,8 @@ typedef struct bm_opts {
 	  .scan_resist = 1, .reopen = 0, .double_write = 0, .lsn_off = -1, \
 	  .direct = 0, .adaptive_writeback = 0, \
 	  .claim_threshold = BM_CLAIM_THRESHOLD_DEFAULT, \
-	  .cksum_off = -1, .cksum = NULL, .evict_seed = 0 }
+	  .cksum_off = -1, .cksum = NULL, .evict_seed = 0, \
+	  .numa = BM_NUMA_OFF, .huge = 0 }
 
 /* Lifecycle. */
 int  bm_create(const bm_opts_t *opts, bm_t **out);
