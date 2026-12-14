@@ -47,9 +47,9 @@ batches with a genetic tuner fed by each flush's throughput.
 it does not sync, so the load ends with `xtc_aio_fdatasync`.
 
 NB: today the queue issues a batch's writes one after another, each its
-own `xtc_aio_pwrite`, so a bigger batch defers the writes but does not
+own `xtc_aio_write`, so a bigger batch defers the writes but does not
 put more of them in flight at once.  For writes that must overlap, use
-one `xtc_aio_pwritev` for a contiguous run, or several fibers.
+one `xtc_aio_writev` for a contiguous run, or several fibers.
 
 ## Scan: a read depth that tunes itself
 
@@ -72,7 +72,7 @@ interval, a prefetch distance, a batch size).
 ## Scatter: one read into separate frames
 
 A buffer pool reading ahead puts the pages wherever frames are free,
-which are seldom next to each other.  `xtc_aio_preadv` reads four
+which are seldom next to each other.  `xtc_aio_readv` reads four
 consecutive pages into four frames at the far end of the pool, in one
 call.
 

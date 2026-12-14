@@ -72,8 +72,8 @@ sync_dir(const char *path)
 		return XTC_E_INVAL;
 	else
 		(void)snprintf(dir, sizeof dir, "%.*s", (int)(slash - path), path);
-	if ((fd = xtc_aio_open(dir, XTC_FS_READ)) < 0)
-		return fd;
+	if ((rc = xtc_aio_open_fd(dir, XTC_FS_READ, &fd)) != XTC_OK)
+		return rc;
 	rc = xtc_aio_fsync(fd);
 	(void)xtc_fs_close(fd);
 	return rc < 0 ? rc : XTC_OK;
@@ -86,18 +86,19 @@ sync_dir(const char *path)
 static int
 full_io(int fd, void *buf, int n, int64_t off, int write)
 {
+	size_t got = 0;
 	int done = 0, rc;
 
 	while (done < n) {
-		rc = write ? xtc_aio_pwrite(fd, (char *)buf + done,
-		                 (uint32_t)(n - done), off + done) :
-		             xtc_aio_pread(fd, (char *)buf + done,
-		                 (uint32_t)(n - done), off + done);
-		if (rc < 0)
+		rc = write ? xtc_aio_write(fd, (char *)buf + done,
+		                 (size_t)(n - done), off + done, &got) :
+		             xtc_aio_read(fd, (char *)buf + done,
+		                 (size_t)(n - done), off + done, &got);
+		if (rc != XTC_OK)
 			return rc;
-		if (rc == 0)
-			break; /* the end of the file (a write never returns 0) */
-		done += rc;
+		if (got == 0)
+			break; /* the end of the file (a write never moves 0) */
+		done += (int)got;
 	}
 	return done;
 }
@@ -109,10 +110,10 @@ kv_open(struct kv *kv, const char *path)
 	int rc;
 
 	memset(kv, 0, sizeof *kv);
-	rc = xtc_aio_open(path, XTC_FS_READ | XTC_FS_WRITE | XTC_FS_CREATE);
-	if (rc < 0)
+	rc = xtc_aio_open_fd(path, XTC_FS_READ | XTC_FS_WRITE | XTC_FS_CREATE,
+	    &kv->fd);
+	if (rc != XTC_OK)
 		return rc;
-	kv->fd = rc;
 	if (!XTC_DST_BUG(KV_BUG_NODIRSYNC) && (rc = sync_dir(path)) != XTC_OK) {
 		(void)xtc_fs_close(kv->fd);
 		return rc;

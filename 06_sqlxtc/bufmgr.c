@@ -522,24 +522,22 @@ static int
 do_io(bm_t *bm, void *buf, bm_pid_t pid, int write)
 {
 	off_t off = (off_t)BM_PID_PAGE(pid) * (off_t)bm->page_size;
-	int n, fd = bm_file_fd(bm, pid);
+	int fd = bm_file_fd(bm, pid);
+	size_t n = 0;
 	if (fd < 0)
 		return -1;
 	if (write) {
 		/* Only the page file is grown ahead (pf_extend). */
 		if (BM_PID_FILE(pid) == 0)
 			pf_extend(bm, (uint64_t)off + bm->page_size);
-		n = xtc_aio_pwrite(fd, buf, bm->page_size, off);
-		return (n == (int)bm->page_size) ? 0 : -1;
+		return xtc_aio_write(fd, buf, bm->page_size, off, &n) ==
+		    XTC_OK && n == bm->page_size ? 0 : -1;
 	}
-	n = xtc_aio_pread(fd, buf, bm->page_size, off);
-	if (n == (int)bm->page_size)
-		return 0;
-	if (n >= 0) {                          /* short read: zero-fill the tail */
-		memset((char *)buf + n, 0, bm->page_size - (size_t)n);
-		return 0;
-	}
-	return -1;
+	if (xtc_aio_read(fd, buf, bm->page_size, off, &n) != XTC_OK)
+		return -1;
+	if (n < bm->page_size)                 /* short read: zero-fill the tail */
+		memset((char *)buf + n, 0, bm->page_size - n);
+	return 0;
 }
 
 /* Page 0's checksum slot: the 8 bytes before the freelist trailer at
@@ -3648,9 +3646,11 @@ tr_emit_run(bm_t *bm, uint8_t *base, int run_len, bm_pid_t pid0,
 	off_t off = (off_t)BM_PID_PAGE(pid0) * (off_t)bm->page_size;
 	int len = run_len * (int)bm->page_size, k, ok, written = 0;
 	int fd = bm_file_fd(bm, pid0);
+	size_t n = 0;
 	if (BM_PID_FILE(pid0) == 0)
 		pf_extend(bm, (uint64_t)off + (uint64_t)len);
-	ok = fd >= 0 && xtc_aio_pwrite(fd, base, len, off) == len;
+	ok = fd >= 0 && xtc_aio_write(fd, base, (size_t)len, off, &n) ==
+	    XTC_OK && n == (size_t)len;
 	xtc_atomic_fetch_add_u64(&bm->s_tr_writes, 1, xtc_mo_relaxed);
 	for (k = 0; k < run_len; k++) {
 		tr_release(bm, run_f[k], ok);

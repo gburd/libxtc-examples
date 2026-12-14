@@ -40,7 +40,7 @@
 #include <stdio.h>      /* snprintf, rename */
 #include <stdlib.h>
 #include <string.h>
-#include <sys/uio.h>    /* struct iovec: xtc_aio_pwritev */
+#include <sys/uio.h>    /* struct iovec: xtc_aio_writev */
 #include <time.h>
 #include <unistd.h>
 #if defined(__GNUC__) && defined(__x86_64__)
@@ -906,6 +906,17 @@ static inline int64_t
 wal_foff(const wal_t *w, uint64_t pos)
 {
 	return (int64_t)(pos - w->seg_base);
+}
+
+/* 1 when one xtc_aio_write put all n bytes at off, else 0: a short
+ * write is a failed one here, as every log write is (the caller does
+ * not retry a tail; the flush fails and the log goes dead). */
+static int
+wal_put(int fd, const void *buf, size_t n, int64_t off)
+{
+	size_t done = 0;
+
+	return xtc_aio_write(fd, buf, n, off, &done) == XTC_OK && done == n;
 }
 
 /* Scan an open log fd to its end: *off_out := offset just past the last
@@ -2401,8 +2412,7 @@ wal_prealloc(wal_t *w, uint64_t upto)
 			end = lim;
 	}
 	WAL_ZERO_TEST_HOOK(end - at);
-	if (xtc_aio_pwrite(w->fd, zeros, (uint32_t)(end - at),
-	    wal_foff(w, at)) != (int)(end - at))
+	if (!wal_put(w->fd, zeros, (size_t)(end - at), wal_foff(w, at)))
 		return;
 	w->pre_end = end;
 }
@@ -2414,12 +2424,9 @@ wal_write_ring(wal_t *w, uint64_t from, uint64_t upto)
 	size_t at = (size_t)(from & (WAL_RING - 1));
 	size_t n = (size_t)(upto - from), k = WAL_RING - at;
 	if (n <= k)
-		return xtc_aio_pwrite(w->fd, w->ring + at, (uint32_t)n,
-		    wal_foff(w, from)) == (int)n;
-	return xtc_aio_pwrite(w->fd, w->ring + at, (uint32_t)k,
-	    wal_foff(w, from)) == (int)k &&
-	    xtc_aio_pwrite(w->fd, w->ring, (uint32_t)(n - k),
-	    wal_foff(w, from + k)) == (int)(n - k);
+		return wal_put(w->fd, w->ring + at, n, wal_foff(w, from));
+	return wal_put(w->fd, w->ring + at, k, wal_foff(w, from)) &&
+	    wal_put(w->fd, w->ring, n - k, wal_foff(w, from + k));
 }
 
 /* Leader, direct I/O (wal_dio_setup): write [from, upto) as the whole
@@ -2433,7 +2440,7 @@ wal_write_dio(wal_t *w, uint64_t from, uint64_t upto)
 	struct iovec iv[3];
 	uint64_t fa = from & ~(uint64_t)(WAL_BLK - 1);
 	uint64_t ua = upto & ~(uint64_t)(WAL_BLK - 1), tot = 0;
-	size_t at, n, k;
+	size_t at, n, k, done = 0;
 	int ni = 0, i;
 	if (ua > fa) {
 		at = (size_t)(fa & (WAL_RING - 1));
@@ -2456,7 +2463,8 @@ wal_write_dio(wal_t *w, uint64_t from, uint64_t upto)
 	}
 	for (i = 0; i < ni; i++)
 		tot += iv[i].iov_len;
-	return xtc_aio_pwritev(w->fd, iv, ni, wal_foff(w, fa)) == (int)tot;
+	return xtc_aio_writev(w->fd, iv, ni, wal_foff(w, fa), &done) ==
+	    XTC_OK && done == tot;
 }
 
 /* fl_mu held on entry and exit, w->flushing set by the caller: write
@@ -2654,8 +2662,8 @@ wal_big_put(wal_t *w, size_t *fill, uint64_t *at, const void *src, size_t n)
 		p += k;
 		n -= k;
 		if (*fill == WAL_STAGE) {
-			if (xtc_aio_pwrite(w->fd, w->stage, WAL_STAGE,
-			    wal_foff(w, *at)) != (int)WAL_STAGE)
+			if (!wal_put(w->fd, w->stage, WAL_STAGE,
+			    wal_foff(w, *at)))
 				return 0;
 			*at += WAL_STAGE;
 			*fill = 0;
@@ -2726,8 +2734,7 @@ wal_write_big_dio(wal_t *w, uint64_t start, const uint8_t *hdr,
 	if (bs.fill > 0) {
 		k = (bs.fill + WAL_BLK - 1) & ~(size_t)(WAL_BLK - 1);
 		memset(w->stage + bs.fill, 0, k - bs.fill);
-		if (xtc_aio_pwrite(w->fd, w->stage, (uint32_t)k,
-		    wal_foff(w, bs.at)) != (int)k)
+		if (!wal_put(w->fd, w->stage, k, wal_foff(w, bs.at)))
 			return 0;
 	}
 	/* Its partial tail block [ea, end) into the ring, for the next
@@ -2756,8 +2763,8 @@ wal_write_big_st(wal_t *w, uint64_t start, const uint8_t *hdr,
 	bs.at = start;
 	if (!wal_big_frame(w, &bs, hdr, record, len, trl))
 		return 0;
-	return bs.fill == 0 || xtc_aio_pwrite(w->fd, w->stage,
-	    (uint32_t)bs.fill, wal_foff(w, bs.at)) == (int)bs.fill;
+	return bs.fill == 0 || wal_put(w->fd, w->stage, bs.fill,
+	    wal_foff(w, bs.at));
 }
 
 /* res_mu held: 1 if a frame of `need` bytes must go to a new segment
@@ -3136,16 +3143,15 @@ wal_write_big(wal_t *w, uint64_t start, uint64_t lsn, const void *record,
 		return wal_write_big_dio(w, start, hdr, record, len, trl);
 	if (w->stamped)
 		return wal_write_big_st(w, start, hdr, record, len, trl);
-	ok = xtc_aio_pwrite(w->fd, hdr, WAL_REC_HDR, wal_foff(w, start)) ==
-	    (int)WAL_REC_HDR;
+	ok = wal_put(w->fd, hdr, WAL_REC_HDR, wal_foff(w, start));
 	/* The body in pieces of at most 16 MiB per aio. */
 	for (done = 0; ok && done < len; done += k) {
 		k = len - done < (1u << 24) ? len - done : (1u << 24);
-		ok = xtc_aio_pwrite(w->fd, (const uint8_t *)record + done, k,
-		    wal_foff(w, start + WAL_REC_HDR + done)) == (int)k;
+		ok = wal_put(w->fd, (const uint8_t *)record + done, k,
+		    wal_foff(w, start + WAL_REC_HDR + done));
 	}
-	return ok && xtc_aio_pwrite(w->fd, trl, WAL_REC_CRC,
-	    wal_foff(w, start + WAL_REC_HDR + len)) == (int)WAL_REC_CRC;
+	return ok && wal_put(w->fd, trl, WAL_REC_CRC,
+	    wal_foff(w, start + WAL_REC_HDR + len));
 }
 
 /*

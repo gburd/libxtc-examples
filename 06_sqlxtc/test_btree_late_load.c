@@ -16,10 +16,10 @@
 #include <assert.h>
 #include <limits.h>
 
-static int delayed_pread(int, void *, uint32_t, int64_t);
-#define xtc_aio_pread delayed_pread
+static int delayed_read(int, void *, size_t, int64_t, size_t *);
+#define xtc_aio_read delayed_read
 #include "bufmgr.c"
-#undef xtc_aio_pread
+#undef xtc_aio_read
 
 static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
@@ -43,15 +43,15 @@ capture_leaf(void *user, bm_pid_t pid, const void *image, uint32_t size,
 }
 
 static int
-delayed_pread(int fd, void *buf, uint32_t len, int64_t off)
+delayed_read(int fd, void *buf, size_t len, int64_t off, size_t *out_n)
 {
-	int n = xtc_aio_pread(fd, buf, len, off);
+	int rc = xtc_aio_read(fd, buf, len, off, out_n);
 
-	if (delay_read && off == (int64_t)target * len) {
+	if (delay_read && off == (int64_t)target * (int64_t)len) {
 		/* The old image is now in the loader's private frame. Pause
 		 * BEFORE bm_fix_pid checks for an existing resident copy. */
 		delay_read = 0;
-		assert(n == (int)len);
+		assert(rc == XTC_OK && *out_n == len);
 		assert(pthread_mutex_lock(&gate_mu) == 0);
 		read_ready = 1;
 		assert(pthread_cond_broadcast(&gate_cv) == 0);
@@ -59,7 +59,7 @@ delayed_pread(int fd, void *buf, uint32_t len, int64_t off)
 			assert(pthread_cond_wait(&gate_cv, &gate_mu) == 0);
 		assert(pthread_mutex_unlock(&gate_mu) == 0);
 	}
-	return n;
+	return rc;
 }
 
 static void *
