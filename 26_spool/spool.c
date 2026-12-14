@@ -27,7 +27,7 @@
  *             xtc_fs_sync_dir makes the removals durable (recovery runs
  *             before the loop, where a blocking call is fine).
  *   producer  a proc delivers MESSAGES messages: xtc_aio_open in tmp/,
- *             xtc_aio_pwrite, xtc_aio_fsync, xtc_aio_rename into new/,
+ *             xtc_aio_write, xtc_aio_fsync, xtc_aio_rename into new/,
  *             then xtc_aio_sync_dir(new/), after which the delivery
  *             counts as acknowledged.
  *   consumer  a proc watches new/ (xtc_fs_watch_open/_wait/_close) and
@@ -149,6 +149,7 @@ static int
 deliver(int seq)
 {
 	char name[32], tmp[1100], dst[1100], dir[1100], body[BODY_MAX];
+	size_t moved = 0;
 	int fd, n, rc;
 
 	snprintf(name, sizeof name, "%04d.msg", seq);
@@ -159,9 +160,9 @@ deliver(int seq)
 	fd = xtc_aio_open(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL);
 	if (fd < 0)
 		return fd;
-	rc = xtc_aio_pwrite(fd, body, (uint32_t)n, 0);
-	if (rc == n)
-		rc = xtc_aio_fsync(fd);
+	rc = xtc_aio_write(fd, body, (size_t)n, 0, &moved);
+	if (rc == XTC_OK)
+		rc = moved == (size_t)n ? xtc_aio_fsync(fd) : XTC_E_IO;
 	(void)xtc_fs_close(fd);
 	if (rc < 0 || (rc = xtc_aio_rename(tmp, dst)) != 0)
 		return rc < 0 ? rc : XTC_E_IO;
@@ -197,7 +198,8 @@ consume(const char *name)
 {
 	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
 	char src[1100], dst[1100], body[BODY_MAX];
-	int fd, n, seq, rc;
+	size_t n = 0;
+	int fd, seq, rc;
 
 	spool_path(src, sizeof src, "new", name);
 	spool_path(dst, sizeof dst, "cur", name);
@@ -212,11 +214,11 @@ consume(const char *name)
 	fd = xtc_aio_open(dst, XTC_FS_READ | XTC_FS_NOFOLLOW);
 	if (fd < 0)
 		return fd;
-	n = xtc_aio_pread(fd, body, sizeof body, 0);
+	rc = xtc_aio_read(fd, body, sizeof body, 0, &n);
 	(void)xtc_fs_close(fd);
-	if (n < 0)
-		return n;
-	seq = msg_check(body, (size_t)n);
+	if (rc != XTC_OK)
+		return rc;
+	seq = msg_check(body, n);
 	if (seq < 0)
 		g.corrupt++;
 	else if (seq != g.consumed + 1)

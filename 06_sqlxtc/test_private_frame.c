@@ -8,12 +8,12 @@
 #include "bufmgr.h"
 #include "xtc_aio.h"
 #include <string.h>
-static int probe_read(int, void *, uint32_t, int64_t);
+static int probe_read(int, void *, size_t, int64_t, size_t *);
 static void *probe_clear(void *, int, size_t);
-#define xtc_aio_pread probe_read
+#define xtc_aio_read probe_read
 #define memset probe_clear
 #include "bufmgr.c"
-#undef xtc_aio_pread
+#undef xtc_aio_read
 #undef memset
 #include "t_tmp.h"
 
@@ -39,7 +39,7 @@ probe_clear(void *buf, int value, size_t len)
 }
 
 static int
-probe_read(int fd, void *buf, uint32_t len, int64_t off)
+probe_read(int fd, void *buf, size_t len, int64_t off, size_t *out_n)
 {
 	uint32_t i;
 	if (armed) {
@@ -56,7 +56,7 @@ probe_read(int fd, void *buf, uint32_t len, int64_t off)
 			}
 		}
 	}
-	return xtc_aio_pread(fd, buf, len, off);
+	return xtc_aio_read(fd, buf, len, off, out_n);
 }
 
 int

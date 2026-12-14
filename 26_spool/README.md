@@ -36,7 +36,7 @@ symlink is removed itself, never its target.
 ```c
 /* tmp/NAME: write, sync, then give it its name in new/ */
 fd = xtc_aio_open(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL);
-xtc_aio_pwrite(fd, body, n, 0);
+xtc_aio_write(fd, body, n, 0, &moved);
 xtc_aio_fsync(fd);
 xtc_fs_close(fd);
 xtc_aio_rename(tmp, dst);        /* atomic: whole or absent */

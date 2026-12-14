@@ -26,7 +26,7 @@
  *            the scan measures pages per second, and the tuner breeds
  *            better depths from what it saw.
  *   scatter  four consecutive pages are read into four frames that are
- *            not next to each other, with one xtc_aio_preadv.
+ *            not next to each other, with one xtc_aio_readv.
  *   backup   the file is copied to an image through xtc_bdev, which
  *            probes the target's sector sizes and capacity, refuses an
  *            image that would not fit, and opens a real block device
@@ -268,22 +268,23 @@ scatter(void)
 {
 	struct iovec iov[4];
 	const uint32_t first = 8;
-	int i, n, bad = 0;
+	size_t n = 0;
+	int i, rc, bad = 0;
 
 	memset(g_frames, 0, (size_t)NPAGES * PAGE);
 	for (i = 0; i < 4; i++) {
 		iov[i].iov_base = g_frames + (size_t)(NPAGES - 1 - 2 * i) * PAGE;
 		iov[i].iov_len = PAGE;
 	}
-	n = xtc_aio_preadv(g_fd, iov, 4, (int64_t)first * PAGE);
-	if (n < 0)
-		return n;
+	rc = xtc_aio_readv(g_fd, iov, 4, (int64_t)first * PAGE, &n);
+	if (rc != XTC_OK)
+		return rc;
 	for (i = 0; i < 4; i++)
 		if (!page_ok(iov[i].iov_base, first + (uint32_t)i))
 			bad++;
 	printf("scatter: pages %u-%u read into 4 separate frames with one "
 	    "call, %d bad pages\n", first, first + 3, bad);
-	check(n == (int)(4 * PAGE) && bad == 0, "the vectored read");
+	check(n == (size_t)4 * PAGE && bad == 0, "the vectored read");
 	return XTC_OK;
 }
 
@@ -311,7 +312,7 @@ backup(void)
 	uint8_t *src = NULL, *img = NULL;
 	uint32_t lsec, psec;
 	uint64_t cap, off;
-	size_t align, fmem = 0;
+	size_t align, fmem = 0, got = 0;
 	ssize_t n;
 	int rc, diffs = 0;
 
@@ -350,8 +351,8 @@ backup(void)
 		goto out;
 	/* The first chunk takes the screened call, the rest the queue. */
 	for (off = 0; off < (uint64_t)FILE_BYTES && rc == XTC_OK; off += CHUNK) {
-		if (xtc_aio_pread(g_fd, src + off, CHUNK, (int64_t)off) !=
-		    (int)CHUNK)
+		if (xtc_aio_read(g_fd, src + off, CHUNK, (int64_t)off, &got) !=
+		    XTC_OK || got != CHUNK)
 			rc = XTC_E_IO;
 		else if (off == 0)
 			rc = xtc_bdev_pwrite(b, src, CHUNK, 0) == (ssize_t)CHUNK ?
@@ -368,7 +369,8 @@ backup(void)
 	for (off = 0; off < (uint64_t)FILE_BYTES; off += CHUNK) {
 		n = xtc_bdev_pread(b, img, CHUNK, off);
 		if (n != (ssize_t)CHUNK ||
-		    xtc_aio_pread(g_fd, src, CHUNK, (int64_t)off) != (int)CHUNK) {
+		    xtc_aio_read(g_fd, src, CHUNK, (int64_t)off, &got) !=
+		    XTC_OK || got != CHUNK) {
 			rc = XTC_E_IO;
 			goto out;
 		}

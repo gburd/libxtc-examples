@@ -31,7 +31,7 @@ OS primitives and would benefit from moving to the libxtc model.
 
 ### The buffer pool (bufmgr.c) -- the LeanStore-style cooling pool
 
-- **`xtc_aio`** (`xtc_aio_pread` / `xtc_aio_pwrite` / `xtc_aio_fdatasync`)
+- **`xtc_aio`** (`xtc_aio_read` / `xtc_aio_write` / `xtc_aio_fdatasync`)
   -- ALL page I/O is async/offloaded; a page fault parks the fiber, not
   the loop.  This is what makes the pool larger-than-RAM without
   blocking the event loop.
@@ -56,7 +56,7 @@ OS primitives and would benefit from moving to the libxtc model.
 - **`xtc_svr`** -- the WAL is a gen_server; a writer `xtc_svr_call`s it
   to append a record and parks on the ack (group commit batches the
   fdatasync).
-- **`xtc_aio_pwrite` / `xtc_aio_fdatasync`** -- durable log writes, async.
+- **`xtc_aio_write` / `xtc_aio_fdatasync`** -- durable log writes, async.
 - **`xtc_proc_spawn` / `xtc_recv_correlate`** -- the flush proc; callers
   correlate their ack by request id.
 

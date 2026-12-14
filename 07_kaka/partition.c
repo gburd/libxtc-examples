@@ -372,13 +372,13 @@ __get64(const uint8_t *p)
 static long
 __pread_full(int fd, uint8_t *buf, size_t len, uint64_t pos)
 {
-	size_t got = 0;
+	size_t got = 0, n;
 	while (got < len) {
-		int n = xtc_aio_pread(fd, buf + got, (uint32_t)(len - got),
-		    (int64_t)(pos + got));
-		if (n < 0) return -1;
+		if (xtc_aio_read(fd, buf + got, len - got, (int64_t)(pos + got),
+		    &n) != XTC_OK)
+			return -1;
 		if (n == 0) break;
-		got += (size_t)n;
+		got += n;
 	}
 	return (long)got;
 }
@@ -423,12 +423,12 @@ __seg_create(plog_t *l, uint64_t base)
 static int
 __flush_wbuf(plog_t *l)
 {
-	size_t done = 0;
+	size_t done = 0, n;
 	while (done < l->wbuf_len) {
-		int n = xtc_aio_pwrite(l->fd, l->wbuf + done,
-		    (uint32_t)(l->wbuf_len - done), (int64_t)(l->wpos + done));
-		if (n <= 0) return -1;
-		done += (size_t)n;
+		if (xtc_aio_write(l->fd, l->wbuf + done, l->wbuf_len - done,
+		    (int64_t)(l->wpos + done), &n) != XTC_OK || n == 0)
+			return -1;
+		done += n;
 	}
 	l->wpos += done;
 	l->wbuf_len = 0;

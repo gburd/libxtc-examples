@@ -18,7 +18,7 @@
  *	segment carries an in-memory sparse offset index (one entry per
  *	~4 KiB of log, like Kafka's .index), so a read below the in-RAM
  *	window seeks straight to the record instead of scanning.  Cold
- *	reads use xtc_aio_pread, so the owning proc parks and the loop
+ *	reads use xtc_aio_read, so the owning proc parks and the loop
  *	keeps serving other connections.
  *
  *	Durability is explicit: plog_append makes a record visible to the
