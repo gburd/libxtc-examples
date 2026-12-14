@@ -78,6 +78,16 @@ call to keep its offloads off the cores its loops are pinned to
 (`xtc_exec_opts_t.cpus`).  Under a CPU quota or with one usable CPU
 the pool stays unpinned, as the compute thread does.
 
+The job is CPU-bound, so the pool also runs under the BATCH scheduling
+policy (`xtc_runtime_set_blocking_sched`, read back with
+`xtc_runtime_get_blocking_sched`), and the compute thread of placement
+2 takes the same with `xtc_thread_set_sched`: a BATCH thread keeps its
+share of the CPU but does not preempt a running thread when it wakes.
+`XTC_SCHED_IDLE` yields more (it runs only on CPU time nothing else
+wants), which suits a batch pool on a server's cores but would leave
+this job waiting on a busy host.  Both are Linux policies; elsewhere
+the calls are `XTC_E_NOSYS` and the program goes on without them.
+
 ## 4. On a device
 
 `xtc_accel_probe` lists the GPUs and NPUs present (none is not an

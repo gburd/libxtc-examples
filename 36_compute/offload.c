@@ -31,7 +31,10 @@
  *      runs through xtc_accel_run_blocking: one pool thread for the call,
  *      the fiber parked, its return value handed back.  The pool's
  *      threads run on every usable CPU but the compute thread's
- *      (xtc_runtime_set_blocking_cpus, before the pool's first use).
+ *      (xtc_runtime_set_blocking_cpus, before the pool's first use),
+ *      under the BATCH policy for CPU-bound work
+ *      (xtc_runtime_set_blocking_sched; the compute thread takes the
+ *      same with xtc_thread_set_sched).
  *   1b. ON THE LOOP, NEVER YIELDING.  Code that cannot be edited to ask
  *      for ticks (a third-party inner loop) can still be preempted where
  *      the platform supports it: with involuntary preemption on
@@ -307,6 +310,10 @@ pin_self(void)
 	/* XTC_E_NOSYS on Linux and the BSDs, which have no per-thread
 	 * class: pinning is the placement there. */
 	(void)xtc_thread_set_qos(XTC_QOS_PERFORMANCE);
+	/* The thread is CPU-bound: BATCH keeps a wake-up from preempting
+	 * whatever else runs on its CPU.  XTC_E_NOSYS where the platform
+	 * has no such policy (macOS, the BSDs, Windows). */
+	(void)xtc_thread_set_sched(XTC_SCHED_BATCH);
 	return cpu;
 }
 
@@ -461,7 +468,7 @@ place_pool(void)
 {
 	static int set[256];
 	xtc_topo_cpu_t cpus[256];
-	int n, i, k = 0, quota = 0, got = -1;
+	int n, i, k = 0, quota = 0, got = -1, rc;
 
 	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
 	n = xtc_topology(cpus, 256);
@@ -476,6 +483,16 @@ place_pool(void)
 	if (xtc_runtime_set_blocking_cpus(set, k) != XTC_OK ||
 	    xtc_runtime_get_blocking_cpus(NULL, 0, &got) != XTC_OK ||
 	    got != k)
+		return -1;
+	/* The pool's job here is a checksum, CPU-bound work that should not
+	 * preempt the loops it now shares CPUs with: BATCH.  (IDLE would
+	 * yield even more, and on a busy host leave the job waiting for an
+	 * idle CPU.)  XTC_E_NOSYS where the platform lacks the policy. */
+	rc = xtc_runtime_set_blocking_sched(XTC_SCHED_BATCH);
+	if (rc != XTC_OK && rc != XTC_E_NOSYS)
+		return -1;
+	if (xtc_runtime_get_blocking_sched(&got) != XTC_OK ||
+	    got != (rc == XTC_OK ? XTC_SCHED_BATCH : XTC_SCHED_NORMAL))
 		return -1;
 	return k;
 }
