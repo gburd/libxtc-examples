@@ -46,7 +46,15 @@ section prints that it was skipped, and `make test` allows that.
 
 ## 2. On a pinned compute thread, behind a fence
 
-A plain OS thread placed on its own CPU: `xtc_topology` lists the CPUs
+A plain OS thread placed on its own CPU.  `xtc_thread_spawn` starts it
+the way libxtc starts its own pool threads: named, registered as a
+plain thread (`xtc_thread_register`: its sends and the tail ring carry
+the name), and with the synchronous fault signals open, so a fault in
+the checksum reaches the crash handler instead of killing the process
+with no dump; `xtc_thread_join` waits for it.  The thread then places
+itself, because each placement call is a request it can do without:
+put in the spawn's options (`cpus`, `sched`, `qos`), a refusal would
+fail the spawn instead.  `xtc_topology` lists the CPUs
 this process may use, `xtc_thread_set_cpus` pins to one, and
 `xtc_thread_set_qos(XTC_QOS_PERFORMANCE)` asks the system not to
 throttle it where the platform has a per-thread class (Windows and
@@ -68,6 +76,25 @@ A library that offers only a blocking call goes through
 `xtc_accel_run_blocking`: one pool thread runs it, the fiber parks, and
 the call's return value comes back to the fiber.  Prefer a fence when
 there is one; this holds a pool thread for the whole call.
+
+The pool's threads run anywhere by default, including on the compute
+thread's CPU.  `xtc_runtime_set_blocking_cpus` gives them a set (every
+usable CPU but the compute thread's here), which each pool thread pins
+itself to as it starts; it must come before the pool's first use, and
+`xtc_runtime_get_blocking_cpus` reads it back.  A server uses the same
+call to keep its offloads off the cores its loops are pinned to
+(`xtc_exec_opts_t.cpus`).  Under a CPU quota or with one usable CPU
+the pool stays unpinned, as the compute thread does.
+
+The job is CPU-bound, so the pool also runs under the BATCH scheduling
+policy (`xtc_runtime_set_blocking_sched`, read back with
+`xtc_runtime_get_blocking_sched`), and the compute thread of placement
+2 takes the same with `xtc_thread_set_sched`: a BATCH thread keeps its
+share of the CPU but does not preempt a running thread when it wakes.
+`XTC_SCHED_IDLE` yields more (it runs only on CPU time nothing else
+wants), which suits a batch pool on a server's cores but would leave
+this job waiting on a busy host.  Both are Linux policies; elsewhere
+the calls are `XTC_E_NOSYS` and the program goes on without them.
 
 ## 4. On a device
 

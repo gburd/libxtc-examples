@@ -18,7 +18,9 @@
  *      answering.  xtc_preempt_ticks counts the ticks; the program
  *      checks the echo fiber ran while the compute ran.  Cheap and
  *      simple; the work still shares the loop's core.
- *   2. ON A PINNED COMPUTE THREAD.  A plain OS thread placed on its own
+ *   2. ON A PINNED COMPUTE THREAD.  A plain OS thread (xtc_thread_spawn
+ *      starts it named, registered and with the fault signals open;
+ *      xtc_thread_join waits for it) placed on its own
  *      CPU (xtc_topology lists the CPUs this process may use;
  *      xtc_cpu_quota says whether a CPU quota makes pinning pointless;
  *      xtc_thread_set_cpus pins; xtc_thread_set_qos asks the system not
@@ -29,7 +31,12 @@
  *      fence (xtc_accel_wait_fence) without holding any thread.
  *   3. ON THE BLOCKING POOL.  A library that only offers a blocking call
  *      runs through xtc_accel_run_blocking: one pool thread for the call,
- *      the fiber parked, its return value handed back.
+ *      the fiber parked, its return value handed back.  The pool's
+ *      threads run on every usable CPU but the compute thread's
+ *      (xtc_runtime_set_blocking_cpus, before the pool's first use),
+ *      under the BATCH policy for CPU-bound work
+ *      (xtc_runtime_set_blocking_sched; the compute thread takes the
+ *      same with xtc_thread_set_sched).
  *   1b. ON THE LOOP, NEVER YIELDING.  Code that cannot be edited to ask
  *      for ticks (a third-party inner loop) can still be preempted where
  *      the platform supports it: with involuntary preemption on
@@ -305,10 +312,23 @@ pin_self(void)
 	/* XTC_E_NOSYS on Linux and the BSDs, which have no per-thread
 	 * class: pinning is the placement there. */
 	(void)xtc_thread_set_qos(XTC_QOS_PERFORMANCE);
+	/* The thread is CPU-bound: BATCH keeps a wake-up from preempting
+	 * whatever else runs on its CPU.  XTC_E_NOSYS where the platform
+	 * has no such policy (macOS, the BSDs, Windows). */
+	(void)xtc_thread_set_sched(XTC_SCHED_BATCH);
 	return cpu;
 }
 
-static void *
+/*
+ * The compute thread.  xtc_thread_spawn has already named it, registered
+ * it as a plain thread (its sends and the tail ring carry its name), and
+ * opened the fault signals, so a fault in the checksum reaches the crash
+ * handler rather than killing the process silently.  It places itself:
+ * each of pin_self's calls is a request the thread can do without, which
+ * the spawn's options (cpus, sched, qos) would make a requirement, a
+ * refusal failing the spawn.
+ */
+static void
 compute_thread(void *arg)
 {
 	xtc_wait_item_t items[2];
@@ -325,15 +345,15 @@ compute_thread(void *arg)
 		items[1].kind = XTC_WAIT_NOTIFY;
 		items[1].notify = stop_note;
 		if (xtc_thrd_wait(items, 2, XTC_FOREVER, &ready) != XTC_OK)
-			return NULL;
+			return;
 		if (items[1].revents)
-			return NULL; /* the server is stopping */
+			return; /* the server is stopping */
 		if (read(work_pipe[0], &j, sizeof j) != (ssize_t)sizeof j)
-			return NULL;
+			return;
 		j.sum = checksum((size_t)j.off, (size_t)j.n, 4);
 		/* Signal the job's fence, as a device would, with the answer. */
 		if (write(fence_pipe[1], &j, sizeof j) != (ssize_t)sizeof j)
-			return NULL;
+			return;
 	}
 }
 
@@ -394,12 +414,14 @@ submit_proc(void *arg)
 static void
 on_a_thread(void)
 {
-	pthread_t t;
+	xtc_thread_opts_t to = XTC_THREAD_OPTS_INIT;
+	xtc_thread_t *t;
 	xtc_loop_t *loop;
 
+	to.name = "compute";
 	if (pipe(work_pipe) != 0 || pipe(fence_pipe) != 0 ||
 	    xtc_notify_create(&stop_note) != XTC_OK ||
-	    pthread_create(&t, NULL, compute_thread, NULL) != 0) {
+	    xtc_thread_spawn(&to, compute_thread, NULL, &t) != XTC_OK) {
 		check(0, "the compute thread started");
 		return;
 	}
@@ -409,7 +431,8 @@ on_a_thread(void)
 		failures++;
 	xtc_loop_destroy(loop);
 	(void)xtc_notify_signal(stop_note);
-	(void)pthread_join(t, NULL);
+	if (xtc_thread_join(t, XTC_FOREVER) != XTC_OK)
+		failures++;
 	xtc_notify_destroy(stop_note);
 	if (verbose)
 		printf("  compute thread pinned to CPU %d\n", pinned_cpu);
@@ -446,11 +469,57 @@ pool_proc(void *arg)
 		pool_ok = 1;
 }
 
+/*
+ * Keep the pool off the compute thread's CPU: every pool thread runs on
+ * the other usable CPUs (xtc_runtime_set_blocking_cpus, before the
+ * pool's first use).  A server does the same to keep its offloads off
+ * its loops' cores.  Returns the set's size, 0 where it stays unpinned:
+ * one usable CPU, a CPU quota (as in pin_self), or no topology (macOS,
+ * XTC_E_NOSYS).
+ */
+static int
+place_pool(void)
+{
+	static int set[256];
+	xtc_topo_cpu_t cpus[256];
+	int n, i, k = 0, quota = 0, got = -1, rc;
+
+	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
+	n = xtc_topology(cpus, 256);
+	if (n > 256)
+		n = 256;
+	if (n < 2 || (xtc_cpu_quota(&quota) == XTC_OK && quota > 0 &&
+	                 quota < n))
+		return 0;
+	for (i = 0; i < n; i++)
+		if (cpus[i].cpu != pinned_cpu)
+			set[k++] = cpus[i].cpu;
+	if (xtc_runtime_set_blocking_cpus(set, k) != XTC_OK ||
+	    xtc_runtime_get_blocking_cpus(NULL, 0, &got) != XTC_OK ||
+	    got != k)
+		return -1;
+	/* The pool's job here is a checksum, CPU-bound work that should not
+	 * preempt the loops it now shares CPUs with: BATCH.  (IDLE would
+	 * yield even more, and on a busy host leave the job waiting for an
+	 * idle CPU.)  XTC_E_NOSYS where the platform lacks the policy. */
+	rc = xtc_runtime_set_blocking_sched(XTC_SCHED_BATCH);
+	if (rc != XTC_OK && rc != XTC_E_NOSYS)
+		return -1;
+	if (xtc_runtime_get_blocking_sched(&got) != XTC_OK ||
+	    got != (rc == XTC_OK ? XTC_SCHED_BATCH : XTC_SCHED_NORMAL))
+		return -1;
+	return k;
+}
+
 static void
 on_the_pool(void)
 {
 	xtc_loop_t *loop;
+	int placed = place_pool();
 
+	if (verbose)
+		printf("  blocking pool placed on %d CPUs\n", placed);
+	check(placed >= 0, "on the blocking pool: the pool's CPUs were set");
 	if (xtc_loop_create(&loop) != XTC_OK ||
 	    xtc_proc_spawn(loop, pool_proc, NULL, NULL, NULL) != XTC_OK ||
 	    xtc_loop_run(loop) != XTC_OK)
