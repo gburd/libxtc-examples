@@ -63,6 +63,7 @@ primitive, chosen deliberately.
 | Offset / high-water mark | partition proc state                 | The partition proc is the sole writer and reader; FETCH asks it |
 | Consumer group state     | (not built)                          | Partition assignment / rebalancing is not implemented; consumers pick their partitions |
 | Offset commit store      | coordinator proc + segmented log     | COMMIT / OFFSETS requests; each commit is fdatasync'ed before its ack and replayed on restart |
+| FETCH reply on the wire  | `xtc_net_send_zc` from 1 MiB, a copying send below | The network card reads the records frame itself; below 1 MiB a zero-copy send costs as much CPU as a copy and runs slower (measured in xtc_net(3)) |
 | Per-topic metrics        | `xtc_stats` counters + histograms    | Produce/consume rates, append latency p50/p99 |
 | Resource budget          | `xtc_res`                            | `--max-memory` caps record bytes held in RAM; `--max-clients` caps connections |
 
