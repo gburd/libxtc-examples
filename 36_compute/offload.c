@@ -419,7 +419,7 @@ on_a_thread(void)
 
 	to.name = "compute";
 	if (pipe(work_pipe) != 0 || pipe(fence_pipe) != 0 ||
-	    xtc_notify_create(&stop_note) != XTC_OK ||
+	    xtc_notify_create(NULL, &stop_note) != XTC_OK ||
 	    xtc_thread_spawn(&to, compute_thread, NULL, &t) != XTC_OK) {
 		check(0, "the compute thread started");
 		return;

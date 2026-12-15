@@ -5545,7 +5545,7 @@ xs_wait_visible(uint64_t ts)
 		} else if (q == NULL) {
 			/* xtc_calloc: the preemption-safe allocator */
 			q = xtc_calloc(1, sizeof *q);
-			if (q == NULL || xtc_notify_create(&q->n) != XTC_OK) {
+			if (q == NULL || xtc_notify_create(NULL, &q->n) != XTC_OK) {
 				xtc_free(q);         /* no waiter object: poll */
 				q = NULL;
 				xs_vw_unlock();

@@ -181,8 +181,10 @@ db_create(const db_opts_t *opts, db_t **out)
 		}
 	}
 
-	if (xtc_lrlock_create(sizeof(db_catalog_t), NULL, NULL,
-	                      "sqlxtc.cat", &db->cat) == XTC_OK) {
+	if (xtc_lrlock_create(&(xtc_lrlock_opts_t){
+	    .size = sizeof(xtc_lrlock_opts_t),
+	    .data_size = sizeof(db_catalog_t), .name = "sqlxtc.cat" },
+	    &db->cat) == XTC_OK) {
 		db_catalog_t *c = (db_catalog_t *)xtc_lrlock_write_begin(db->cat);
 		if (c) {
 			c->n_tables = 0;

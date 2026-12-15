@@ -1212,7 +1212,7 @@ run(struct demo *d, int nreqs)
 		opts.collect = batch_collect;
 		opts.complete = batch_complete;
 		opts.user = g;
-		must(xtc_notify_create(&g->done_note), "notify");
+		must(xtc_notify_create(NULL, &g->done_note), "notify");
 		must(xtc_batch_create_async(g->loop, &opts, &g->batch),
 		    "create_async");
 	}

@@ -64,7 +64,7 @@ than spinning the thread.  A price change is an operation
 (`xtc_lrlock_apply_op`) that the lock applies to the hidden copy now and
 replays on the other after `xtc_lrlock_publish`, so the writer never
 copies the whole catalog.  The tax table changes once a day, so it is
-made with `xtc_alrlock_create_ex` and `XTC_LRLOCK_COW`: one copy while
+made with `XTC_LRLOCK_COW` in its options: one copy while
 idle, the second made on the first write.  Both tables start equal with
 one write and `xtc_lrlock_publish_full_sync`.
 
@@ -82,7 +82,7 @@ start-up self-check on the main thread, before the loop runs: it takes
 the statistics lock and then the dashboard lock (the documented order),
 checks the modes, confirms an exclusive `xtc_lwlock_try_acquire` is
 refused while a reader holds it, then takes the two in the reverse order
-(the second with `xtc_lwlock_acquire_cond`), which the tracker reports
+(the second with `xtc_lwlock_try_acquire`), which the tracker reports
 as an inversion.
 
 ## Dashboard and receipts: two RCU domains

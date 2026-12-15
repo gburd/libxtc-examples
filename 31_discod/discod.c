@@ -37,7 +37,7 @@
  * xtc_dns_resolve_deadline for a name that may hang, bounded by the
  * check's deadline), and the probe connection asks for keepalive with a
  * short idle time.  Which of those knobs the platform actually took is
- * reported by xtc_net_apply_tcp_opts_ex, so "keepalive 5 s" in the log
+ * reported by xtc_net_apply_tcp_opts, so "keepalive 5 s" in the log
  * is a fact and not a hope.
  *
  * Part 4: watchers.  A load balancer that routes to "search" wants to
@@ -548,7 +548,7 @@ probe(const char *what, const char *host, int port, int bounded)
 		printf("health %s (%s -> %s): down\n", what, host, addr);
 		return rc;
 	}
-	(void)xtc_net_apply_tcp_opts_ex(fd, &o, &applied);
+	(void)xtc_net_apply_tcp_opts(fd, &o, &applied);
 	printf("health %s (%s -> %s): up, keepalive %s\n", what, host, addr,
 	    (applied & XTC_TCP_APPLIED_KEEPIDLE) != 0 ? "5 s" :
 	    (applied & XTC_TCP_APPLIED_KEEPALIVE) != 0 ? "OS idle time" :

@@ -393,7 +393,7 @@ driver_proc(void *arg)
 	}
 
 	{
-		xtc_lockmgr_stat_t s;
+		xtc_lockmgr_stat_t s = XTC_LOCKMGR_STAT_INIT;
 		xtc_lockmgr_stat(g_mgr, &s);
 		printf("\nlockmgr stats: acquires=%llu releases=%llu deadlocks=%llu\n",
 		    (unsigned long long)s.n_acquires,
