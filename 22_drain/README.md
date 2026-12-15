@@ -41,7 +41,7 @@ shutdown record: clean shutdown: config 2, 1 aborted at the grace period
 
 ## The start: a barrier with mixed parties
 
-`xtc_barrier_create_opts` makes a barrier of three parties: the acceptor
+`xtc_barrier_create` makes a barrier of three parties: the acceptor
 proc, the database pool proc, and the operator thread.  A fiber party
 parks; the operator thread is a plain OS thread, and it usually arrives
 last, microseconds before the release, so `spin_ns` lets it poll that long
@@ -111,7 +111,7 @@ helper that takes it too.
 ## The operator: notify and dispatch
 
 The operator thread waits for its cue on an `xtc_notify` created with
-`xtc_notify_create_opts` and `spin_ns` 0: the wait is long, so polling
+`xtc_notify_create` and `spin_ns` 0: the wait is long, so polling
 would only burn a CPU.  To shut down, it cannot call the gate and the
 abort source from its own thread and wait there for procs; instead it
 runs `shutdown_fn` on the loop with `xtc_dispatch` and waits for the
@@ -150,6 +150,6 @@ offload restarts the pool).
 
 ## Not shown
 
-`xtc_arwlock` (the parking reader/writer lock) and plain
-`xtc_barrier_create`: other examples use them (`06_sqlxtc` and
-`05_rexis` the first, `19_edgeacl` the second).
+`xtc_arwlock` (the parking reader/writer lock) and a barrier with no
+spin budget: other examples use them (`06_sqlxtc` and `05_rexis` the
+first, `19_edgeacl` the second).

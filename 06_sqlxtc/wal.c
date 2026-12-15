@@ -2569,7 +2569,7 @@ wal_wait_locked(wal_t *w, uint64_t need)
 		/* xtc_calloc: the preemption-safe allocator (a fiber here
 		 * holds no lock, but could be preempted inside glibc's) */
 		q = xtc_calloc(1, sizeof *q);
-		if (q == NULL || xtc_notify_create(&q->n) != XTC_OK) {
+		if (q == NULL || xtc_notify_create(NULL, &q->n) != XTC_OK) {
 			/* no waiter object: poll instead */
 			xtc_free(q);
 			wal_unlock(&w->fl_mu);

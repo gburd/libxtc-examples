@@ -510,8 +510,8 @@ setup(void)
 	    (rc = xtc_fs_mkstemp(record_path, &fd)) != XTC_OK ||
 	    (rc = xtc_fs_close(fd)) != XTC_OK ||
 	    (rc = xtc_loop_create(&loop)) != XTC_OK ||
-	    (rc = xtc_barrier_create_opts(&bo, &started)) != XTC_OK ||
-	    (rc = xtc_notify_create_opts(&no, &op_cue)) != XTC_OK ||
+	    (rc = xtc_barrier_create(&bo, &started)) != XTC_OK ||
+	    (rc = xtc_notify_create(&no, &op_cue)) != XTC_OK ||
 	    (rc = xtc_sem_create(0, &db)) != XTC_OK ||
 	    (rc = xtc_gate_create(&gate)) != XTC_OK ||
 	    (rc = xtc_abort_source_create(&grace)) != XTC_OK ||
