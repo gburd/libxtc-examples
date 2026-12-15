@@ -72,7 +72,7 @@ struct msg {
 static struct {
 	pthread_mutex_t lock;
 	pthread_cond_t cv;
-	xtc_sim_ext_t *tok[N_CPU];
+	xtc_sim_external_t *tok[N_CPU];
 	int id[N_CPU];
 	int head, tail, stop;
 } q = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, { 0 }, { 0 },
@@ -108,7 +108,7 @@ deliver(void *arg)
 static void *
 compute_thread(void *arg)
 {
-	xtc_sim_ext_t *t;
+	xtc_sim_external_t *t;
 	int id;
 
 	(void)arg;
@@ -183,7 +183,7 @@ submitter_proc(void *arg)
 {
 	int fence[2], pending[1 + N_CPU + N_DEV], i, k, got = 0;
 	int64_t deadline;
-	xtc_sim_ext_t *t;
+	xtc_sim_external_t *t;
 	struct msg *m;
 	size_t n;
 

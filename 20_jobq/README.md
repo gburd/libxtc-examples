@@ -106,10 +106,10 @@ For each seed it does the following.
 1. **Draws the run's faults from the seed**, swarm style: each fault
    class is on or off per seed, so some runs see one class alone and
    others see them all at once.  The classes are cross-loop message
-   latency (`xtc_sim_net_latency`), one-slot delivery reordering
-   (`xtc_sim_swizzle_enable`), the pessimal scheduler that starves a loop
-   (`xtc_sim_sched_pessimal`), clock jitter (`xtc_sim_clock_skew`), and
-   buggify (`xtc_sim_buggify_enable`).
+   latency (`xtc_sim_net_latency_enable`), one-slot delivery reordering
+   (`xtc_sim_swizzle_enable`), the pessimal scheduler that starves a
+   loop (`xtc_sim_sched_pessimal_enable`), clock jitter
+   (`xtc_sim_clock_skew`), and buggify (`xtc_sim_buggify_enable`).
 2. **Spawns a nemesis** proc next to the service.  At seeded times it
    kills the queue, kills a worker (`xtc_exit_pid`; the supervisors
    restart them), or cuts a loop off the network for a while

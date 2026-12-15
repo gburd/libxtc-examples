@@ -26,7 +26,7 @@
 #include "xtc_aio.h"
 #include "xtc_blocking.h"   /* xtc_blocking_run: page-file growth off the loop */
 #include "xtc_stats.h"
-#include "xtc_sim.h"        /* xtc_sim_active: the eviction seed */
+#include "xtc_sim.h"        /* xtc_sim_is_active: the eviction seed */
 #include "xtc_sync.h"
 #include "xtc_dio_sched.h"
 #include "xtc_mem.h"        /* xtc_mem_map: the frames' placement */
@@ -2041,7 +2041,7 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	 * unchanged. */
 	if (opts->evict_seed != 0)
 		evict_seed = opts->evict_seed;
-	else if (xtc_sim_active())
+	else if (xtc_sim_is_active())
 		evict_seed = xtc_rand_u64();
 	else
 		evict_seed = BM_EVICT_SEED_DEFAULT;

@@ -104,8 +104,8 @@ compares the simulator's fsync frontier for its fd
 runs twice, and the two runs must agree on what was acknowledged and
 what was recovered.  A failing seed prints the command that replays
 it.  After the sweep the harness prints what the fault classes did
-(window yields counted by `xtc_sim_fault_point_fires`, the store's one
-point by `xtc_sim_fault_points_seen`, buggify sites on by
+(window yields counted by `xtc_sim_fault_point_fire_count`, the store's
+one point by `xtc_sim_fault_point_reached_count`, buggify sites on by
 `xtc_sim_buggify_active_count`, sectors reverted, mid-run reopens) and
 fails if one never fired: a sweep that never reached a fault tested
 less than it claims.

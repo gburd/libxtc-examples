@@ -381,10 +381,10 @@ run_seed(uint64_t seed, struct outcome *o)
 	o->rc = sim_run(seed, writer_proc, 1);
 	/* Coverage, read before the knobs are reset: did the window's
 	 * fault point fire, did the buggify site turn on. */
-	window_fires += xtc_sim_fault_point_fires("kvlog.put.window");
+	window_fires += xtc_sim_fault_point_fire_count("kvlog.put.window");
 	/* The store has one fault point; a crash before the first put
 	 * reaches it leaves the table empty. */
-	if (f.window && xtc_sim_fault_points_seen() > 1)
+	if (f.window && xtc_sim_fault_point_reached_count() > 1)
 		o->rc = XTC_E_INTERNAL;
 	buggify_on += xtc_sim_buggify_active_count();
 	faults_off();
