@@ -30,8 +30,8 @@
  *             readers drain.  A price change is an operation the lock
  *             replays on the second copy (xtc_lrlock_apply_op,
  *             xtc_lrlock_publish).  The tax table changes once a day, so
- *             it is made with xtc_alrlock_create_ex and XTC_LRLOCK_COW:
- *             one copy while idle.
+ *             it is made with XTC_LRLOCK_COW in its options: one copy
+ *             while idle.
  *   stats     the counters every order bumps, under an xtc_lwlock, the
  *             cheapest lock here; a fiber always releases it before it
  *             parks.  A start-up self-check, off the loop, exercises its
@@ -704,21 +704,25 @@ static int
 setup(void)
 {
 	xtc_lockmgr_opts_t lo = XTC_LOCKMGR_OPTS_INIT;
+	xtc_lrlock_opts_t co = XTC_LRLOCK_OPTS_INIT;
 	xtc_lrlock_opts_t to = XTC_LRLOCK_OPTS_INIT;
 	struct catalog *c;
 	int *tax, k, rc;
 
 	lo.detect_mode = XTC_LOCK_DETECT_NONE;   /* the store drives it */
 	lo.victim = XTC_LOCK_VICTIM_YOUNGEST;
+	co.name = "catalog";
+	co.data_size = sizeof(struct catalog);
+	co.apply_fn = catalog_apply;
+	co.sync_fn = lr_copy;
 	if ((rc = xtc_lockmgr_create(&lo, &g_mgr)) != XTC_OK ||
-	    (rc = xtc_alrlock_create(sizeof(struct catalog), catalog_apply,
-	    lr_copy, "catalog", &g_catalog)) != XTC_OK)
+	    (rc = xtc_alrlock_create(&co, &g_catalog)) != XTC_OK)
 		return rc;
 	to.name = "tax";
 	to.data_size = sizeof(int);
 	to.sync_fn = lr_copy;
 	to.flags = XTC_LRLOCK_COW;               /* one copy while idle */
-	if ((rc = xtc_alrlock_create_ex(&to, &g_tax)) != XTC_OK)
+	if ((rc = xtc_alrlock_create(&to, &g_tax)) != XTC_OK)
 		return rc;
 	/* Both copies of the catalog start equal: write one, full-sync. */
 	c = xtc_lrlock_write_begin(g_catalog);

@@ -726,7 +726,7 @@ shard_init(db_t *db, int k)
 	lr_opts.apply_fn = db_apply_op;
 	lr_opts.sync_fn = db_sync;
 	lr_opts.oplog_capacity = 64;     /* no ops are logged (db_apply_op) */
-	if (xtc_lrlock_create_ex(&lr_opts, &sh->lr) != XTC_OK)
+	if (xtc_lrlock_create(&lr_opts, &sh->lr) != XTC_OK)
 		return XTC_E_NOMEM;
 	if (db->opts.shared && xtc_arwlock_create(&sh->mt) != XTC_OK) {
 		xtc_lrlock_destroy(sh->lr);

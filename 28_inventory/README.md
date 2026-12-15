@@ -64,7 +64,7 @@ than spinning the thread.  A price change is an operation
 (`xtc_lrlock_apply_op`) that the lock applies to the hidden copy now and
 replays on the other after `xtc_lrlock_publish`, so the writer never
 copies the whole catalog.  The tax table changes once a day, so it is
-made with `xtc_alrlock_create_ex` and `XTC_LRLOCK_COW`: one copy while
+made with `XTC_LRLOCK_COW` in its options: one copy while
 idle, the second made on the first write.  Both tables start equal with
 one write and `xtc_lrlock_publish_full_sync`.
 
