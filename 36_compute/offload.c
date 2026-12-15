@@ -379,7 +379,7 @@ wait_fence(int fd, int64_t timeout_ns)
 	rc = xtc_proc_wait_fd(fd, XTC_IO_READABLE | XTC_WAIT_FD_ONLY,
 	    timeout_ns, &revents);
 	if (rc == XTC_OK && (revents & XTC_IO_READABLE) == 0)
-		return XTC_E_AGAIN;
+		return XTC_E_TIMEDOUT;
 	return rc;
 }
 

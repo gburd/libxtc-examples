@@ -107,7 +107,7 @@ client(void *arg)
 		if (xtc_send(g_server, &r, sizeof r) != XTC_OK)
 			return;
 		rc = xtc_recv(&m, &sz, REPLY_WAIT);
-		if (rc == XTC_E_AGAIN) {
+		if (rc == XTC_E_TIMEDOUT) {
 			g_timeouts++;
 			continue;
 		}

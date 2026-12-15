@@ -985,7 +985,7 @@ conn_proc(void *arg)
 			park_ns = CONN_TRIM_NS;   /* to see idleness soon */
 		revents = 0;
 		if (xtc_proc_wait_fd(st->fd, interest | XTC_IO_HUP | XTC_IO_ERR,
-		    park_ns, &revents) == XTC_E_AGAIN)
+		    park_ns, &revents) == XTC_E_TIMEDOUT)
 			xtc_atomic_fetch_add_i64(&g_idle_wakes, 1,
 			    xtc_mo_seq_cst);
 		if ((st->rcap > CONN_BASE_BUF || st->wcap > CONN_BASE_BUF) &&

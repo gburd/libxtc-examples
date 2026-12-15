@@ -3447,7 +3447,7 @@ bg_park(int64_t ns)
 	int rc = xtc_recv(&m, &n, ns);
 	if (rc == XTC_OK)
 		xtc_free(m);
-	return rc == XTC_OK || rc == XTC_E_AGAIN ? 0 : -1;
+	return rc == XTC_OK || rc == XTC_E_TIMEDOUT ? 0 : -1;
 }
 
 /* At-exit hook: clear a background proc's alive flag on EVERY exit

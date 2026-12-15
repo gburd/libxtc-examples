@@ -425,7 +425,7 @@ conn_proc(void *arg)
 		 * Its text is the backend's own, so it goes to the log, and
 		 * the report says only that this was the reason.
 		 */
-		if (rc == XTC_E_AGAIN) {
+		if (rc == XTC_E_TIMEDOUT) {
 			printf("server: dropped a client that did not finish "
 			       "its handshake in time\n");
 			f->dropped++;

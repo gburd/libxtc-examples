@@ -465,7 +465,7 @@ md_fiber(void *arg)
 		void *m;
 		size_t sz;
 		int rc = xtc_recv(&m, &sz, 500LL * 1000 * 1000);
-		if (rc == XTC_E_AGAIN)
+		if (rc == XTC_E_TIMEDOUT)
 			continue;
 		if (rc != XTC_OK)
 			break;
@@ -646,7 +646,7 @@ sse_stream(int fd, int sym)
 					    (long long)u->qty);
 			}
 			xtc_free(m);
-		} else if (rc != XTC_E_AGAIN)
+		} else if (rc != XTC_E_TIMEDOUT)
 			break;
 		if (n > 0 && write_full(fd, line, (size_t)n) != 0)
 			break;
