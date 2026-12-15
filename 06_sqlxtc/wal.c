@@ -32,6 +32,7 @@
 #include <dirent.h>     /* wal_seg_list */
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>   /* flock: wal_hold_writes */
 #include <sys/stat.h>   /* mkdir */
 #include <pthread.h>
 #include "xtc_atomic.h"
@@ -1009,9 +1010,89 @@ wal_open_fd(const char *path, int flags, int *dsync)
 	if (strcmp(xtc_io_backend_name(), "sim") != 0 &&
 	    xtc_fs_open(path, fl | XTC_FS_DSYNC, &fd) == XTC_OK) {
 		*dsync = 1;
+		wal_hold_writes(fd);
 		return fd;
 	}
-	return xtc_fs_open(path, fl, &fd) == XTC_OK ? fd : -1;
+	if (xtc_fs_open(path, fl, &fd) != XTC_OK)
+		return -1;
+	wal_hold_writes(fd);
+	return fd;
+}
+
+/*
+ * Late writes.  A process killed with an io_uring write in flight is
+ * reaped before the write reaches the file: the kernel finishes the
+ * request after the exit, and on a slow disk that is tens of
+ * milliseconds later (an O_DIRECT write submitted just before a SIGKILL
+ * was absent at waitpid and present 200 ms on, every time, on NVMe too).
+ * An open that read the log in between truncated the torn tail and
+ * appended there, and the dead process's frame then overwrote the new
+ * one: a commit the restart had acknowledged was lost, and one it had
+ * dropped came back (test_crash_oracle on a 25 ms disk, both).
+ *
+ * The in-flight request holds the file description, so a lock on it
+ * outlives the process until the write is done.  Every fd that writes a
+ * store file takes a shared flock (wal_hold_writes); an open takes an
+ * exclusive one on each file before it reads it (wal_wait_writes), which
+ * waits for every late write of a dead writer.  A lock on a separate
+ * file would not do: the dead process's lock file is closed at its exit,
+ * while its data file is still referenced by the request.
+ */
+void
+wal_hold_writes(int fd)
+{
+	/* Shared: the live writers of this process do not exclude each
+	 * other.  Best-effort: a file system without flock (some network
+	 * ones) keeps the window, as before. */
+	if (fd >= 0)
+		(void)flock(fd, LOCK_SH | LOCK_NB);
+}
+
+int
+wal_wait_writes(const char *path, int64_t timeout_ns)
+{
+	int64_t until = xtc_clock_mono() + timeout_ns;
+	int fd, rc;
+
+	/* The simulator completes every write before it returns, and its
+	 * crash model keeps a dup of each fd it watches (which would hold
+	 * this process's own lock). */
+	if (strcmp(xtc_io_backend_name(), "sim") == 0)
+		return XTC_OK;
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return errno == ENOENT ? XTC_OK : xtc_err_from_errno(errno);
+	while ((rc = flock(fd, LOCK_EX | LOCK_NB)) != 0 &&
+	    errno == EWOULDBLOCK && xtc_clock_mono() < until) {
+		if (xtc_pid_is_none(xtc_self()))
+			(void)xtc_thrd_sleep_ns(1000LL * 1000);
+		else
+			(void)xtc_proc_sleep(1000LL * 1000);
+	}
+	/* A file system that refuses flock holds no lock for a late write
+	 * either: nothing to wait for. */
+	if (rc != 0 && errno != EWOULDBLOCK)
+		rc = 0;
+	(void)close(fd);
+	return rc == 0 ? XTC_OK : XTC_E_TIMEDOUT;
+}
+
+static void wal_seg_path(const char *dir, uint32_t seg, char *out,
+    size_t cap);
+
+int
+wal_wait_seg_writes(const char *dir, int64_t timeout_ns)
+{
+	uint32_t lo, hi, s;
+	char p[1200];
+	int rc;
+
+	wal_seg_list_dir(dir, &lo, &hi);
+	for (s = lo; hi != 0 && s <= hi; s++) {
+		wal_seg_path(dir, s, p, sizeof p);
+		if ((rc = wal_wait_writes(p, timeout_ns)) != XTC_OK)
+			return rc;
+	}
+	return XTC_OK;
 }
 
 /*
