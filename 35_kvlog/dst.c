@@ -87,7 +87,7 @@ struct writer {
 	uint64_t val[N_PUTS];
 	struct kv recovered;
 	int recover_rc;
-	uint64_t durable;          /* the simulator's fsync frontier */
+	int64_t durable;           /* the simulator's fsync frontier */
 	int reopens, reopen_bad;   /* mid-run reopens, and one that lost puts */
 	int synced_bytes;          /* the writer's own: acked puts x KV_REC */
 };
@@ -294,11 +294,11 @@ verify(struct outcome *o)
 			return -1;
 		}
 		n = r->seq;
-		if (me->durable < (uint64_t)me->synced_bytes) {
+		if (me->durable < (int64_t)me->synced_bytes) {
 			(void)snprintf(o->why, sizeof o->why,
-			    "writer %d: the fsync frontier %llu is short of the "
+			    "writer %d: the fsync frontier %lld is short of the "
 			    "%d acknowledged bytes",
-			    i, (unsigned long long)me->durable, me->synced_bytes);
+			    i, (long long)me->durable, me->synced_bytes);
 			return -1;
 		}
 		if (n > me->attempted ||
