@@ -35,7 +35,6 @@
 #include <string.h>
 
 #include <xtc.h>
-#include <xtc_inject.h> /* experimental: named, not in <xtc.h> */
 
 #include "kvlog.h"
 

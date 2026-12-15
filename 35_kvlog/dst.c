@@ -63,7 +63,6 @@
 #include <unistd.h> /* mkdtemp: macOS declares it here */
 
 #include <xtc.h>
-#include <xtc_sim.h> /* experimental: named, not in <xtc.h> */
 
 #include "kvlog.h"
 

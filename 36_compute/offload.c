@@ -76,7 +76,6 @@
 #include <xtc.h>
 #include <xtc_accel.h>  /* experimental: named, not in <xtc.h> */
 #include <xtc_preempt_involuntary.h> /* experimental, as above */
-#include <xtc_thread.h> /* experimental: named, not in <xtc.h> */
 
 /* Involuntary preemption rewrites a signal frame to switch fibers, which
  * a sanitizer's own signal and stack bookkeeping does not expect: the

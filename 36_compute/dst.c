@@ -56,7 +56,6 @@
 
 #include <xtc.h>
 #include <xtc_accel.h> /* experimental: named, not in <xtc.h> */
-#include <xtc_sim.h>   /* experimental, as above */
 
 #define MS (1000LL * 1000)
 #define N_CPU 12

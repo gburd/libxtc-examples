@@ -113,5 +113,4 @@ over an `xtc_par` pool of three threads (the calling thread is worker 0).
 `xtc_inspect_pars` shows each worker of every live pool and how many
 chunks it ran.  A pool blocks the thread that calls `xtc_par_run`, so in
 a server the report runs off the loop: here it runs after the loop has
-stopped.  `xtc_par.h` is an experimental header, so the program names
-it in its own `#include` line.
+stopped.

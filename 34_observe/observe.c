@@ -81,7 +81,6 @@
 #include <string.h>
 
 #include <xtc.h>
-#include <xtc_par.h> /* experimental: named, not in <xtc.h> */
 
 #define N_CLIENTS 3
 #define N_WORKERS 2
