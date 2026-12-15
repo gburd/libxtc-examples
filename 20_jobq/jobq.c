@@ -239,7 +239,8 @@ jq_worker_pid(int i)
 
 /* ---- messages ----------------------------------------------------- */
 
-/* Receive one jq_msg, dropping anything else.  XTC_E_AGAIN on timeout. */
+/* Receive one jq_msg, dropping anything else.  XTC_E_TIMEDOUT when the
+ * wait runs out. */
 static int
 recv_msg(struct jq_msg *m, int64_t timeout_ns)
 {
@@ -253,7 +254,7 @@ recv_msg(struct jq_msg *m, int64_t timeout_ns)
 	if (n == sizeof *m)
 		memcpy(m, buf, sizeof *m);
 	xtc_free(buf);
-	return n == sizeof *m ? XTC_OK : XTC_E_AGAIN;
+	return n == sizeof *m ? XTC_OK : XTC_E_TIMEDOUT;
 }
 
 /* Answer req.  A lost reply is the client's to retry, so a failed send
@@ -269,7 +270,7 @@ reply(const struct jq_msg *req, int type)
 
 /*
  * Send req to the proc registered as name and wait for its reply.
- * XTC_OK with *rep filled, or XTC_E_AGAIN when no reply came within
+ * XTC_OK with *rep filled, or XTC_E_TIMEDOUT when no reply came within
  * RPC_NS: the request or the reply was lost, or the server is
  * restarting.  A late reply to an earlier attempt is dropped by its
  * request id.
@@ -284,13 +285,13 @@ rpc(const char *name, struct jq_msg *req, struct jq_msg *rep)
 	req->from = xtc_self();
 	if (xtc_pid_is_none(to) || xtc_send(to, req, sizeof *req) != XTC_OK) {
 		(void)xtc_proc_sleep(RPC_NS);
-		return XTC_E_AGAIN;
+		return XTC_E_TIMEDOUT;
 	}
 	deadline = xtc_clock_mono() + RPC_NS;
 	for (;;) {
 		left = deadline - xtc_clock_mono();
-		if (left <= 0 || recv_msg(rep, left) == XTC_E_AGAIN)
-			return XTC_E_AGAIN;
+		if (left <= 0 || recv_msg(rep, left) == XTC_E_TIMEDOUT)
+			return XTC_E_TIMEDOUT;
 		if (rep->rid == req->rid)
 			return XTC_OK;
 	}
