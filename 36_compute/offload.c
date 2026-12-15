@@ -295,10 +295,10 @@ static int pinned_cpu = -1;
 static int
 pin_self(void)
 {
-	xtc_topo_cpu_t cpus[256];
+	xtc_topology_cpu_t cpus[256];
 	int n, cpu, quota = 0;
 
-	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
+	cpus[0] = (xtc_topology_cpu_t)XTC_TOPOLOGY_CPU_INIT;
 	n = xtc_topology(cpus, 256);
 	if (n <= 0)
 		return -1;
@@ -315,7 +315,7 @@ pin_self(void)
 	/* The thread is CPU-bound: BATCH keeps a wake-up from preempting
 	 * whatever else runs on its CPU.  XTC_E_NOSYS where the platform
 	 * has no such policy (macOS, the BSDs, Windows). */
-	(void)xtc_thread_set_sched(XTC_SCHED_BATCH);
+	(void)xtc_thread_set_sched(XTC_THREAD_SCHED_BATCH);
 	return cpu;
 }
 
@@ -481,10 +481,10 @@ static int
 place_pool(void)
 {
 	static int set[256];
-	xtc_topo_cpu_t cpus[256];
-	int n, i, k = 0, quota = 0, got = -1, rc;
+	xtc_topology_cpu_t cpus[256];
+	int n, i, k = 0, quota = 0, got = -1, rc, want;
 
-	cpus[0] = (xtc_topo_cpu_t)XTC_TOPO_CPU_INIT;
+	cpus[0] = (xtc_topology_cpu_t)XTC_TOPOLOGY_CPU_INIT;
 	n = xtc_topology(cpus, 256);
 	if (n > 256)
 		n = 256;
@@ -502,11 +502,11 @@ place_pool(void)
 	 * preempt the loops it now shares CPUs with: BATCH.  (IDLE would
 	 * yield even more, and on a busy host leave the job waiting for an
 	 * idle CPU.)  XTC_E_NOSYS where the platform lacks the policy. */
-	rc = xtc_runtime_set_blocking_sched(XTC_SCHED_BATCH);
+	rc = xtc_runtime_set_blocking_sched(XTC_THREAD_SCHED_BATCH);
 	if (rc != XTC_OK && rc != XTC_E_NOSYS)
 		return -1;
-	if (xtc_runtime_get_blocking_sched(&got) != XTC_OK ||
-	    got != (rc == XTC_OK ? XTC_SCHED_BATCH : XTC_SCHED_NORMAL))
+	want = rc == XTC_OK ? XTC_THREAD_SCHED_BATCH : XTC_THREAD_SCHED_NORMAL;
+	if (xtc_runtime_get_blocking_sched(&got) != XTC_OK || got != want)
 		return -1;
 	return k;
 }

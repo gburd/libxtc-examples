@@ -151,7 +151,7 @@ static int g_node_first[2] = { -1, -1 };
 static int
 pin_plan(int nloops, int only_node)
 {
-	static xtc_topo_cpu_t t[MAX_PIN];
+	static xtc_topology_cpu_t t[MAX_PIN];
 	int per[2][MAX_PIN], cnt[2] = { 0, 0 }, n, i;
 
 	t[0].size = sizeof t[0];
