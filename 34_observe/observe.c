@@ -70,7 +70,7 @@
  * page (xtc_metrics_write_prometheus) as xtc_loop_*{loop="N"} and
  * xtc_blocking_*, next to the program's own metrics.  The end-of-run report is CPU work (it ranks all requests by
  * id over several threads, an xtc_par pool of 3), and the pool's own
- * counters (xtc_par_stats) and per-worker view (xtc_inspect_pars) show
+ * counters (xtc_par_stat) and per-worker view (xtc_inspect_pars) show
  * that every worker took part and how many chunks each ran.
  *
  * Uses only the public xtc_* API (this is a consumer program).
@@ -81,7 +81,6 @@
 #include <string.h>
 
 #include <xtc.h>
-#include <xtc_par.h> /* experimental: named, not in <xtc.h> */
 
 #define N_CLIENTS 3
 #define N_WORKERS 2
@@ -608,7 +607,7 @@ pool_report(void)
 	for (i = 0; i < N_ITEMS; i++)
 		if (rank_out[i] < 0 || rank_out[i] >= N_ITEMS)
 			sorted = 0;
-	(void)xtc_par_stats(p, &st);
+	(void)xtc_par_stat(p, &st);
 	shown = xtc_inspect_pars(visit_par, &with_chunks);
 	printf("report pool: %d workers, one dispatch of %d chunks: %s\n",
 	    shown, N_ITEMS, sorted ? "ranked" : "NOT RANKED");

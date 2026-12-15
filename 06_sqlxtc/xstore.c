@@ -206,7 +206,7 @@ hlc_phys_ms(void)
 	int64_t mono_ns = xtc_clock_mono();
 	int64_t mono_ms = (mono_ns < 0 ? 0 : mono_ns) / 1000000LL;
 
-	if (xtc_sim_clock_active())
+	if (xtc_sim_clock_is_active())
 		return (uint64_t)mono_ms;    /* virtual: no real-time offset */
 	if (!xtc_atomic_load_i32(&epoch_set, xtc_mo_acquire)) {
 		/* One wall-clock read, outside any hot/simulated path, to
@@ -11962,7 +11962,7 @@ xs_ctx_init_and_map(struct xsql *db, bt_t *bt, int native)
 	 * connection's open order, so it is a function of the seed's
 	 * schedule and draws from no simulator stream: a draw would shift
 	 * every later draw of that stream and move every pinned seed. */
-	if (xtc_sim_active() &&
+	if (xtc_sim_is_active() &&
 	    (xtc_atomic_fetch_add_u64(&g_snap_ovf_sim_n, 1, xtc_mo_relaxed) *
 	    0x9E3779B97F4A7C15ull) >> 63)
 		ctx->snap_ovf.ts = SNAP_OVF_FORCE;

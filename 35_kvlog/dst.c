@@ -63,7 +63,6 @@
 #include <unistd.h> /* mkdtemp: macOS declares it here */
 
 #include <xtc.h>
-#include <xtc_sim.h> /* experimental: named, not in <xtc.h> */
 
 #include "kvlog.h"
 
@@ -88,7 +87,7 @@ struct writer {
 	uint64_t val[N_PUTS];
 	struct kv recovered;
 	int recover_rc;
-	uint64_t durable;          /* the simulator's fsync frontier */
+	int64_t durable;           /* the simulator's fsync frontier */
 	int reopens, reopen_bad;   /* mid-run reopens, and one that lost puts */
 	int synced_bytes;          /* the writer's own: acked puts x KV_REC */
 };
@@ -295,11 +294,11 @@ verify(struct outcome *o)
 			return -1;
 		}
 		n = r->seq;
-		if (me->durable < (uint64_t)me->synced_bytes) {
+		if (me->durable < (int64_t)me->synced_bytes) {
 			(void)snprintf(o->why, sizeof o->why,
-			    "writer %d: the fsync frontier %llu is short of the "
+			    "writer %d: the fsync frontier %lld is short of the "
 			    "%d acknowledged bytes",
-			    i, (unsigned long long)me->durable, me->synced_bytes);
+			    i, (long long)me->durable, me->synced_bytes);
 			return -1;
 		}
 		if (n > me->attempted ||
@@ -382,10 +381,10 @@ run_seed(uint64_t seed, struct outcome *o)
 	o->rc = sim_run(seed, writer_proc, 1);
 	/* Coverage, read before the knobs are reset: did the window's
 	 * fault point fire, did the buggify site turn on. */
-	window_fires += xtc_sim_fault_point_fires("kvlog.put.window");
+	window_fires += xtc_sim_fault_point_fire_count("kvlog.put.window");
 	/* The store has one fault point; a crash before the first put
 	 * reaches it leaves the table empty. */
-	if (f.window && xtc_sim_fault_points_seen() > 1)
+	if (f.window && xtc_sim_fault_point_reached_count() > 1)
 		o->rc = XTC_E_INTERNAL;
 	buggify_on += xtc_sim_buggify_active_count();
 	faults_off();

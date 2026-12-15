@@ -176,7 +176,7 @@ jq_trace(const char *ev, int a, uint64_t b)
 	int64_t now;
 	int i;
 
-	if (!xtc_sim_active())
+	if (!xtc_sim_is_active())
 		return;
 	now = xtc_clock_mono();
 	for (i = 0; ev[i] != '\0'; i++)

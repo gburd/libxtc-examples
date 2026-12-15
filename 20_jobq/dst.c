@@ -124,7 +124,7 @@ static void
 set_latency(void)
 {
 	if (g_f.latency)
-		xtc_sim_net_latency(MS / 20, 2 * MS);
+		xtc_sim_net_latency_enable(MS / 20, 2 * MS);
 }
 
 /* Heal the network.  xtc_sim_partition_clear also clears the latency
@@ -265,7 +265,7 @@ run_seed(uint64_t seed, struct outcome *out)
 	if (g_f.swizzle)
 		xtc_sim_swizzle_enable(100);
 	if (g_f.pessimal)
-		xtc_sim_sched_pessimal(200);
+		xtc_sim_sched_pessimal_enable(200);
 	if (g_f.jitter)
 		xtc_sim_clock_skew(0, (int)(MS / 2));
 	if (g_f.buggify)
