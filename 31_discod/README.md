@@ -51,7 +51,7 @@ included, when discod runs as root).
 healthy, discod resolves its host (`xtc_dns_resolve`, which on a loop runs
 on the blocking pool, or `xtc_dns_resolve_deadline` for a name that may
 hang) and dials it with keepalive asked for (`xtc_net_dial_deadline`).
-`xtc_net_apply_tcp_opts_ex` reports which knobs the platform took, so the
+`xtc_net_apply_tcp_opts` reports which knobs the platform took, so the
 log says "keepalive 5 s" only when it is true.
 
 **Watchers through a process group.**  Load balancers join

@@ -274,7 +274,8 @@ listener_proc(void *arg)
 
 			/* Nagle off (xtc_net_accept already made the fd
 			 * non-blocking and close-on-exec). */
-			(void)xtc_net_apply_tcp_opts(fd, &srv->conn_tcp_opts);
+			(void)xtc_net_apply_tcp_opts(fd, &srv->conn_tcp_opts,
+			    NULL);
 
 			/* Spawn connection proc */
 			memset(&opts, 0, sizeof(opts));

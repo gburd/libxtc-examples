@@ -793,7 +793,7 @@ listener_fiber(void *arg)
 			xtc_tcp_opts_t t = XTC_TCP_OPTS_INIT;
 			xtc_pid_t pid;
 			t.nodelay = 1;
-			(void)xtc_net_apply_tcp_opts(cfd, &t);
+			(void)xtc_net_apply_tcp_opts(cfd, &t, NULL);
 			if (ca == NULL) {
 				xtc_net_close(cfd);
 				continue;

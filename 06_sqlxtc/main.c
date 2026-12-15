@@ -312,7 +312,7 @@ listener_proc(void *arg)
 
 			/* Disable Nagle via the portable helper (the fd is already
 			 * non-blocking from xtc_net_accept). */
-			(void)xtc_net_apply_tcp_opts(fd, &nodelay);
+			(void)xtc_net_apply_tcp_opts(fd, &nodelay, NULL);
 
 			memset(&opts, 0, sizeof opts);
 			opts.fd = fd;

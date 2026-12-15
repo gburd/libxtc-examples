@@ -161,7 +161,7 @@ listener_proc(void *arg)
 			}
 			{
 				xtc_tcp_opts_t t = { .size = sizeof(xtc_tcp_opts_t), .nodelay = 1 };
-				(void)xtc_net_apply_tcp_opts(fd, &t);
+				(void)xtc_net_apply_tcp_opts(fd, &t, NULL);
 				xtc_net_setnonblock(fd);
 			}
 			ea.client_fd = fd;
