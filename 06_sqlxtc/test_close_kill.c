@@ -37,11 +37,21 @@
  *	         requires the reopen to accept a log ending past where it
  *	         stood before the flush, trusted, with its indexes kept.
  *
+ *	  late   a process killed with an io_uring write in flight is
+ *	         reaped before the write lands, and the open must wait for
+ *	         it (wal.c, "Late writes").  The in-flight request holds the
+ *	         open file of the segment it writes; here a child that
+ *	         holds the open log's fd stands for it: the open of the
+ *	         store must wait until that file is released, and refuse
+ *	         with the store untouched if it never is.
+ *
  *	Each child is a fresh fork, so a killed one leaves the store exactly
  *	as a killed process does.  The run is bounded by alarm(300).
  */
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,6 +65,7 @@
 #include "manifest.h"     /* MF_STEP_* */
 #include "wal.h"          /* wal_end_wa */
 #include "xstore.h"
+#include "xtc.h"          /* xtc_clock_mono */
 #include "t_tmp.h"
 
 #define NROW  900         /* rows each child adds */
@@ -300,6 +311,75 @@ t_tail(const char *path)
 	t_store_rm(path);
 }
 
+/* The time since t0, in milliseconds. */
+static long
+ms_since(int64_t t0)
+{
+	return (long)((xtc_clock_mono() - t0) / 1000000);
+}
+
+/*
+ * Part 3: an open waits for the late writes of a dead writer.  The
+ * child inherits the parent's open log and holds it for HOLD_MS after
+ * the parent closes its own copy, as the kernel holds the file of a
+ * killed process's write until the write is done.  The parent's next
+ * open must not read the log before the child lets go.  A fork keeps
+ * the parent's flock (one open file, two descriptors), so the parent's
+ * close does not drop it while the child still holds the fd.
+ */
+#define HOLD_MS 400
+
+static void
+t_late(const char *path)
+{
+	int pfd[2], st;
+	sx_db *h = NULL;
+	int64_t t0;
+	pid_t p;
+	char c;
+
+	t_store_rm(path);
+	sx_storage_set_nursery(1600, 1ull << 30);
+	sx_storage_set_segment(64u << 10);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	if (h == NULL)
+		return;
+	CK(create_schema(h) == 0);
+	CK(fill(h, 0, 200) == 200);
+	sx_close(h);
+	CK(pipe(pfd) == 0);
+	if ((p = fork()) == 0) {
+		struct pollfd q = { .fd = pfd[0], .events = POLLIN };
+
+		/* Hold the inherited fds until the parent has closed its
+		 * copies (it writes a byte then), and HOLD_MS more. */
+		close(pfd[1]);
+		while (poll(&q, 1, -1) < 0 && errno == EINTR)
+			;
+		(void)poll(NULL, 0, HOLD_MS);
+		_exit(0);
+	}
+	close(pfd[0]);
+	sx_storage_abandon();
+	t0 = xtc_clock_mono();
+	c = 1;
+	CK(write(pfd[1], &c, 1) == 1);
+	close(pfd[1]);
+	CK(sx_storage_open(path, 256) == SX_OK);
+	/* The open began before the child let go, so it waited. */
+	CK(ms_since(t0) >= HOLD_MS - 50);
+	printf("  late: the open waited %ld ms for a dead writer's open log "
+	    "(held %d ms)\n", ms_since(t0), HOLD_MS);
+	CK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CK(sx_open(":memory:", &h) == SX_OK);
+	CK(create_schema(h) == 0);
+	CK(one(h, "SELECT count(*) FROM t") == 200);
+	sx_close(h);
+	CK(sx_storage_close() == SX_OK);
+	t_store_rm(path);
+}
+
 int
 main(void)
 {
@@ -314,6 +394,7 @@ main(void)
 	close(fd);
 	t_kill(path);
 	t_tail(path);
+	t_late(path);
 	sx_storage_set_nursery(0, 0);
 	sx_storage_set_segment(0);
 	t_store_rm(path);

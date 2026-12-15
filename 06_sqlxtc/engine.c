@@ -847,6 +847,9 @@ sx_storage_open_fail(struct rowlog *rl)
 	if (g_xbm != NULL) { bm_destroy(g_xbm); g_xbm = NULL; }
 }
 
+/* How long an open waits for a dead writer's last writes (wal.c). */
+#define SX_LATE_WRITE_NS (60LL * 1000 * 1000 * 1000)
+
 int
 sx_storage_open(const char *path, unsigned int n_frames)
 {
@@ -934,6 +937,19 @@ sx_storage_open(const char *path, unsigned int n_frames)
 		    "the older server (SELECT every table) and load it into a new "
 		    "store (docs/examples/sqlxtc.md, \"Upgrading from an older "
 		    "store\")\n", g_xwal_path);
+		return SX_ERROR;
+	}
+
+	/* A process killed with writes in flight is reaped before they
+	 * land (wal.c, "Late writes"): wait for them before reading a byte,
+	 * or the replay reads a log that a dead process is still writing,
+	 * and this process's frames are then overwritten by it. */
+	if (wal_wait_writes(dpath, SX_LATE_WRITE_NS) != XTC_OK ||
+	    wal_wait_seg_writes(g_xwal_path, SX_LATE_WRITE_NS) != XTC_OK) {
+		fprintf(stderr, "sqlxtc: %s: a process that wrote the store "
+		    "still has writes in flight after %d s; the store is not "
+		    "opened (retry once that process is gone)\n", dpath,
+		    (int)(SX_LATE_WRITE_NS / 1000000000LL));
 		return SX_ERROR;
 	}
 

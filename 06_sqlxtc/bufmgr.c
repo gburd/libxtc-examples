@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/file.h>   /* flock: the page file's late writes */
 
 /* ---- frame states ---- */
 enum { BM_FREE = 0, BM_HOT, BM_COOL, BM_LOADED, BM_WRITING };
@@ -2082,9 +2083,12 @@ bm_create(const bm_opts_t *opts, bm_t **out)
 	(void)pthread_mutex_init(&bm->pid_mu, NULL);
 	(void)pthread_mutex_init(&bm->xf_mu, NULL);
 
-	bm->fd = open(opts->path ? opts->path : "/tmp/sqlxtc-bm.tmp",
-	    opts->reopen ? (O_RDWR | O_CREAT) : (O_RDWR | O_CREAT | O_TRUNC), 0644);
+	bm->fd = open(opts->path ? opts->path : "/tmp/sqlxtc-bm.tmp", O_CLOEXEC |
+	    (opts->reopen ? (O_RDWR | O_CREAT) : (O_RDWR | O_CREAT | O_TRUNC)), 0644);
 	if (bm->fd < 0) { xtc_free(bm); return XTC_E_INVAL; }
+	/* Held for the late writes of a killed process (wal.c, "Late
+	 * writes"): sx_storage_open waits for its exclusive lock. */
+	(void)flock(bm->fd, LOCK_SH | LOCK_NB);
 
 	bm->direct = opts->direct ? 1 : 0;
 	bm->adaptive_writeback = opts->adaptive_writeback ? 1 : 0;

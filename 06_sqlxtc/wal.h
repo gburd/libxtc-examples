@@ -199,6 +199,16 @@ uint64_t wal_durable_lsn(const wal_t *w);
  * writer's self-reported LSN.  Returns -1 if the WAL is closed. */
 int wal_fd(const wal_t *w);
 
+/* Late writes of a killed process (wal.c, "Late writes").  Every fd
+ * that writes a store file calls wal_hold_writes on it once opened.  An
+ * open calls wal_wait_writes on a store file (wal_wait_seg_writes: on
+ * each segment of a log directory) before reading it: XTC_OK once no
+ * fd of a dead process can still write it (a missing file is XTC_OK),
+ * XTC_E_TIMEDOUT if one still could after timeout_ns. */
+void wal_hold_writes(int fd);
+int  wal_wait_writes(const char *path, int64_t timeout_ns);
+int  wal_wait_seg_writes(const char *dir, int64_t timeout_ns);
+
 /* Ensure the log is durable through `lsn`: XTC_OK if it already is,
  * XTC_E_AGAIN if not yet (the buffer manager then defers writing a page
  * whose LSN is past the durable point -- the write-ahead rule). */
