@@ -32,7 +32,7 @@ an injection point does, every time.  `kv_put` has
   releases it.  So the file can hold a put nobody acknowledged, which is
   why a client must retry a put that did not return and why the replay
   owes nothing to a record past the last acknowledged one.
-- `kv_put` asks `xtc_inject_check("kvlog.put.fail_sync")` and, when a
+- `kv_put` asks `xtc_inject_has_attachment("kvlog.put.fail_sync")` and, when a
   test attached a callback there (`xtc_inject_attach`), triggers it
   (`xtc_inject_trigger`) and fails the put with `XTC_E_SYS(EIO)` as a
   failing disk would.  The test checks the put reports EIO
@@ -44,7 +44,7 @@ an injection point does, every time.  `kv_put` has
   the failed one, whose write reached the file before the fsync failed.
   A client that did not get `XTC_OK` must not assume either way.
 - `xtc_inject_detach` removes each attachment, and
-  `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
+  `xtc_inject_attached_count` is 0 at the end.  With nothing attached a
   point costs one atomic load, so the points stay in the shipped engine.
 
 ## Crashing it on purpose: dst.c

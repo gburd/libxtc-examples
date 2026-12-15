@@ -168,7 +168,7 @@ kv_put(struct kv *kv, int key, uint64_t val)
 		xtc_yield();
 	/* A test can make the fsync fail (xtc_inject in inject.c), the
 	 * case a real disk reports with EIO. */
-	if (xtc_inject_check("kvlog.put.fail_sync")) {
+	if (xtc_inject_has_attachment("kvlog.put.fail_sync")) {
 		xtc_inject_trigger("kvlog.put.fail_sync");
 		kv->failed = 1;
 		return XTC_E_SYS(EIO);

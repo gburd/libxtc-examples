@@ -17,16 +17,16 @@
  *      treats the file's tail as "maybe" and a client must retry an
  *      unacknowledged put.  Then the controller releases it
  *      (xtc_inject_wakeup) and the put completes.
- *   2. The fsync is made to fail: kv_put asks xtc_inject_check whether a
- *      test attached "kvlog.put.fail_sync", and if so returns EIO as a
- *      failing disk would.  The put must report the error, the store
+ *   2. The fsync is made to fail: kv_put asks xtc_inject_has_attachment
+ *      whether a test attached "kvlog.put.fail_sync", and if so returns
+ *      EIO as a failing disk would.  The put must report the error, the store
  *      must refuse further puts until it is reopened (a second fsync
  *      after a failed one proves nothing), and after the reopen every
  *      acknowledged put must be there.  The failed one may be too: its
  *      write reached the file, and only the fsync failed.
  *
  * In production nothing is attached, and each point costs one atomic
- * load (xtc_inject_n_attached is 0).
+ * load (xtc_inject_attached_count is 0).
  */
 
 #include <errno.h>
@@ -106,14 +106,14 @@ store_proc(void *arg)
 	/* Case 2: the fsync fails. */
 	(void)xtc_inject_attach("kvlog.put.fail_sync", count_sync_failure,
 	    NULL);
-	check(xtc_inject_check("kvlog.put.fail_sync") == 1,
+	check(xtc_inject_has_attachment("kvlog.put.fail_sync") == 1,
 	    "the failure is attached");
 	rc = kv_put(&kv, 2, 222);
 	check(xtc_err_errno(rc) == EIO && sync_failures == 1 &&
 	        kv_get(&kv, 2) == -1,
 	    "a failed fsync fails the put, and the table does not take it");
 	(void)xtc_inject_detach("kvlog.put.fail_sync");
-	check(xtc_inject_n_attached() == 0, "nothing attached any more");
+	check(xtc_inject_attached_count() == 0, "nothing attached any more");
 	check(kv_put(&kv, 3, 333) == XTC_E_STATE,
 	    "after a failed fsync the store refuses puts until reopened");
 	(void)kv_close(&kv);
