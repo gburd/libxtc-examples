@@ -35,8 +35,8 @@
  *   stats     the counters every order bumps, under an xtc_lwlock, the
  *             cheapest lock here; a fiber always releases it before it
  *             parks.  A start-up self-check, off the loop, exercises its
- *             diagnostics (xtc_lwlock_held_by_me, _in_mode, try_acquire,
- *             acquire_cond) and its lock-order tracker
+ *             diagnostics (xtc_lwlock_held_by_me, _in_mode, try_acquire)
+ *             and its lock-order tracker
  *             (xtc_lwlock_track_*): their held-list is per thread, so on
  *             a loop they would see every fiber's holds at once.
  *   reclaim   the dashboard snapshot is RCU-published in the default
@@ -621,7 +621,7 @@ stats_selfcheck(void)
 
 	/* A careless path that takes them the other way round. */
 	(void)xtc_lwlock_acquire(&g_dash_lock, XTC_LWLOCK_SHARED);
-	if (xtc_lwlock_acquire_cond(&g_stats_lock, XTC_LWLOCK_SHARED) == XTC_OK)
+	if (xtc_lwlock_try_acquire(&g_stats_lock, XTC_LWLOCK_SHARED) == XTC_OK)
 		xtc_lwlock_release(&g_stats_lock);
 	xtc_lwlock_release(&g_dash_lock);
 
@@ -704,7 +704,7 @@ static int
 setup(void)
 {
 	xtc_lockmgr_opts_t lo = XTC_LOCKMGR_OPTS_INIT;
-	xtc_lrlock_opts_t to;
+	xtc_lrlock_opts_t to = XTC_LRLOCK_OPTS_INIT;
 	struct catalog *c;
 	int *tax, k, rc;
 
@@ -714,7 +714,6 @@ setup(void)
 	    (rc = xtc_alrlock_create(sizeof(struct catalog), catalog_apply,
 	    lr_copy, "catalog", &g_catalog)) != XTC_OK)
 		return rc;
-	memset(&to, 0, sizeof to);
 	to.name = "tax";
 	to.data_size = sizeof(int);
 	to.sync_fn = lr_copy;
@@ -772,7 +771,7 @@ static void
 report(void)
 {
 	const struct catalog *c;
-	xtc_lockmgr_stat_t st;
+	xtc_lockmgr_stat_t st = XTC_LOCKMGR_STAT_INIT;
 	int k, units = 0;
 
 	for (k = 0; k < N_SKU; k++) {

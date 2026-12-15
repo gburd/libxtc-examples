@@ -82,7 +82,7 @@ start-up self-check on the main thread, before the loop runs: it takes
 the statistics lock and then the dashboard lock (the documented order),
 checks the modes, confirms an exclusive `xtc_lwlock_try_acquire` is
 refused while a reader holds it, then takes the two in the reverse order
-(the second with `xtc_lwlock_acquire_cond`), which the tracker reports
+(the second with `xtc_lwlock_try_acquire`), which the tracker reports
 as an inversion.
 
 ## Dashboard and receipts: two RCU domains

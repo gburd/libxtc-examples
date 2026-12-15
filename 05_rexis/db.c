@@ -716,7 +716,7 @@ shards_destroy(db_t *db, int n)
 static int
 shard_init(db_t *db, int k)
 {
-	xtc_lrlock_opts_t lr_opts = { 0 };
+	xtc_lrlock_opts_t lr_opts = XTC_LRLOCK_OPTS_INIT;
 	struct db_shard *sh = &db->sh[k];
 	db_table_t *tbl;
 	size_t nb = db->opts.n_buckets / (size_t)db->nshard;
