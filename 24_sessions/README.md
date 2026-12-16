@@ -43,7 +43,7 @@ A session asks the auditor "may this card log in?" (`ask_auditor`):
 1. `xtc_monitor(auditor)`, so the wait cannot hang if the auditor dies:
    its death becomes a DOWN in our mailbox;
 2. `xtc_recv_mark`, then send the question with a fresh tag;
-3. `xtc_recv_match(mark, ...)`: the selective receive looks only at
+3. `xtc_recv_match_info(mark, ...)`: the selective receive looks only at
    mail that arrived after the mark, so a session with a long queue does
    not rescan it for every question;
 4. `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)`: on the answer the monitor is
@@ -54,7 +54,7 @@ shard and collects the replies with `xtc_recv_correlate`, which takes the
 first N messages whose leading bytes match the query's id and leaves
 everything else queued.
 
-The listener takes cards with `xtc_recv_match`, which shows the
+The listener takes cards with `xtc_recv_match_info`, which shows the
 predicate the envelope: the sender's pid and the `XTC_MSG_SYS` flag.  It
 accepts only cards from the registered reader thread, and it treats a
 message as a DOWN or EXIT only when the library sent it, so a peer cannot
@@ -66,7 +66,7 @@ The auditor's mailbox holds two messages (`mailbox_cap`), and each
 session files three audit records.  A send to a full mailbox returns
 `XTC_E_AGAIN`.  A proc should not block on one slow receiver, so
 `send_when_room` asks for a ROOM notice with `xtc_send_notify`, waits for
-that one message (`xtc_recv_match`), decodes it with
+that one message (`xtc_recv_match_info`), decodes it with
 `xtc_room_decode`, and sends again.  The card reader thread, which has
 nothing else to do, uses `xtc_send_wait` instead and blocks until the
 listener has room.

@@ -320,11 +320,10 @@ member_proc(void *arg)
 }
 
 static int
-is_member_done(const xtc_msg_info_t *mi, void *user)
+is_member_done(const void *msg, size_t n, void *user)
 {
 	(void)user;
-	return mi->data_size == sizeof(struct member_done) &&
-	    *(const char *)mi->data == 'M';
+	return n == sizeof(struct member_done) && *(const char *)msg == 'M';
 }
 
 /*
@@ -366,8 +365,8 @@ expander_root(void *arg)
 		total = 0;
 		for (i = 0; i < members; i++) {
 			struct member_done *d;
-			if (xtc_recv_match(0, is_member_done, NULL, (void **)&d,
-			    &n, NULL, -1) != XTC_OK)
+			if (xtc_recv_match(is_member_done, NULL, (void **)&d, &n,
+			    -1) != XTC_OK)
 				break;
 			total += d->size;
 			xtc_free(d);
@@ -473,7 +472,7 @@ struct thumb_msg {
  * The child's root proc.  Every job carries its image as a descriptor;
  * the "thumbnail" is every 16th byte of it, written to a new unlinked
  * file whose descriptor goes back with the result.  Owning a received
- * descriptor takes xtc_recv_match with a full xtc_msg_info_t.
+ * descriptor takes xtc_recv_match_info with a full xtc_msg_info_t.
  */
 static int
 any_msg(const xtc_msg_info_t *m, void *u)
@@ -497,7 +496,7 @@ thumb_root(void *arg)
 	(void)arg;
 	for (;;) {
 		info.fd = -1;
-		if (xtc_recv_match(0, any_msg, NULL, (void **)&m, &len,
+		if (xtc_recv_match_info(0, any_msg, NULL, (void **)&m, &len,
 			&info, XTC_FOREVER) != XTC_OK)
 			return;
 		if (len != sizeof *m || m->op != 'J' || info.fd < 0) {
@@ -734,8 +733,8 @@ thumbs(xtc_loop_t *loop)
 	/* Results, then the DOWN: one sender, so the DOWN comes last. */
 	for (;;) {
 		info.fd = -1;
-		if (xtc_recv_match(0, any_msg, NULL, (void **)&r, &len, &info,
-			5000 * MS) != XTC_OK)
+		if (xtc_recv_match_info(0, any_msg, NULL, (void **)&r, &len,
+			&info, 5000 * MS) != XTC_OK)
 			break;
 		if ((info.flags & XTC_MSG_SYS) != 0 &&
 		    xtc_down_info(r, len, &down) == XTC_OK) {

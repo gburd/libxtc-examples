@@ -65,7 +65,7 @@ inherited from the parent's threads.  Jobs are messages
 name for.  Results come back the same way (`xtc_xproc_parent_send_fd`) to
 the proc the service named with `xtc_xproc_recv_from`.  A received
 descriptor belongs to the receiver only when it takes the message with
-`xtc_recv_match` and a full `xtc_msg_info_t`; otherwise the library
+`xtc_recv_match_info` and a full `xtc_msg_info_t`; otherwise the library
 closes it.  The monitor's DOWN (`xtc_xproc_monitor`) comes after the last
 result, because both come from one sender.
 

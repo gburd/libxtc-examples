@@ -18,10 +18,10 @@
  *   learns how each session ended            xtc_proc_trap_exit in the
  *                                            listener
  *   ask the auditor and wait only for        xtc_monitor, xtc_recv_mark,
- *   its reply, or its DOWN                   xtc_recv_match from the mark,
- *                                            xtc_demonitor(FLUSH)
- *   take only mail from a known sender,      xtc_recv_match: the sender
- *   and never a forged DOWN                  and the library's SYS flag
+ *   its reply, or its DOWN                   xtc_recv_match_info from the
+ *                                            mark, xtc_demonitor(FLUSH)
+ *   take only mail from a known sender,      xtc_recv_match_info: the
+ *   and never a forged DOWN                  sender, the library's SYS flag
  *   fan a query out and collect N replies    xtc_recv_correlate
  *   tell a slow auditor without dropping     xtc_send_notify and
  *   the message or blocking on it            xtc_room_decode
@@ -199,7 +199,7 @@ shard_proc(void *arg)
  * Send to a receiver whose mailbox may be full.  A proc must not block
  * on one slow receiver, so instead of xtc_send_wait it asks for a ROOM
  * notice (xtc_send_notify) and waits for that, taking only the ROOM
- * message with xtc_recv_match so nothing else in the mailbox is
+ * message with xtc_recv_match_info so nothing else in the mailbox is
  * consumed.  *waited counts the refusals.
  */
 static int
@@ -226,7 +226,7 @@ send_when_room(xtc_pid_t to, const struct msg *m, int *waited)
 		(*waited)++;
 		if ((rc = xtc_send_notify(to, &ref)) != XTC_OK)
 			return rc;
-		if ((rc = xtc_recv_match(0, is_room, &ref, &r, &n, &info,
+		if ((rc = xtc_recv_match_info(0, is_room, &ref, &r, &n, &info,
 		    ASK_TIMEOUT)) != XTC_OK)
 			return rc;
 		rc = xtc_room_decode(r, n, &ri);
@@ -275,7 +275,7 @@ ask_auditor(int card, int *allowed, int *waited)
 	q.from = xtc_self();
 	if ((rc = send_when_room(auditor, &q, waited)) != XTC_OK)
 		return rc;
-	rc = xtc_recv_match(mark, is_answer, &tag, (void **)&m, &n, NULL,
+	rc = xtc_recv_match_info(mark, is_answer, &tag, (void **)&m, &n, NULL,
 	    ASK_TIMEOUT);
 	(void)xtc_demonitor(ref, XTC_DEMONITOR_FLUSH);
 	if (rc != XTC_OK)
@@ -549,8 +549,8 @@ listener_proc(void *arg)
 		return;
 	}
 	while (cards < N_CARDS) {
-		if ((rc = xtc_recv_match(0, from_reader, NULL, (void **)&m,
-		    &n, &info, XTC_FOREVER)) != XTC_OK) {
+		if ((rc = xtc_recv_match_info(0, from_reader, NULL,
+		    (void **)&m, &n, &info, XTC_FOREVER)) != XTC_OK) {
 			fail("take a card", rc);
 			return;
 		}
@@ -566,8 +566,8 @@ listener_proc(void *arg)
 	}
 	/* Every session but card 5's ends on its own. */
 	while (ended < N_CARDS - 1) {
-		if ((rc = xtc_recv_match(0, is_exit, NULL, (void **)&m, &n,
-		    &info, XTC_FOREVER)) != XTC_OK) {
+		if ((rc = xtc_recv_match_info(0, is_exit, NULL, (void **)&m,
+		    &n, &info, XTC_FOREVER)) != XTC_OK) {
 			fail("take an exit", rc);
 			return;
 		}
@@ -600,7 +600,7 @@ listener_proc(void *arg)
 	note("session %d: %s", 5, rc == XTC_OK && status == XTC_KILL_DEFERRED ?
 	    "masked in its index update, kill deferred" : "unexpected");
 	remote_lock_held = 0;
-	if ((rc = xtc_recv_match(0, is_down_ref, &ref, (void **)&m, &n,
+	if ((rc = xtc_recv_match_info(0, is_down_ref, &ref, (void **)&m, &n,
 	    &info, ASK_TIMEOUT)) != XTC_OK) {
 		fail("wait for the stuck session", rc);
 		return;
@@ -615,8 +615,8 @@ listener_proc(void *arg)
 	(void)xtc_send(auditor, &stop, sizeof stop);
 	for (i = 0; i < N_SHARDS; i++)
 		(void)xtc_send(shards[i], &stop, sizeof stop);
-	if ((rc = xtc_recv_match(0, is_exit, &auditor, (void **)&m, &n,
-	    &info, ASK_TIMEOUT)) != XTC_OK) {
+	if ((rc = xtc_recv_match_info(0, is_exit, &auditor, (void **)&m,
+	    &n, &info, ASK_TIMEOUT)) != XTC_OK) {
 		fail("wait for the auditor", rc);
 		return;
 	}
