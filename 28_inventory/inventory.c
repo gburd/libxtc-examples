@@ -712,17 +712,16 @@ setup(void)
 	lo.detect_mode = XTC_LOCK_DETECT_NONE;   /* the store drives it */
 	lo.victim = XTC_LOCK_VICTIM_YOUNGEST;
 	co.name = "catalog";
-	co.data_size = sizeof(struct catalog);
 	co.apply_fn = catalog_apply;
 	co.sync_fn = lr_copy;
 	if ((rc = xtc_lockmgr_create(&lo, &g_mgr)) != XTC_OK ||
-	    (rc = xtc_alrlock_create(&co, &g_catalog)) != XTC_OK)
+	    (rc = xtc_alrlock_create(sizeof(struct catalog), &co,
+	    &g_catalog)) != XTC_OK)
 		return rc;
 	to.name = "tax";
-	to.data_size = sizeof(int);
 	to.sync_fn = lr_copy;
 	to.flags = XTC_LRLOCK_COW;               /* one copy while idle */
-	if ((rc = xtc_alrlock_create(&to, &g_tax)) != XTC_OK)
+	if ((rc = xtc_alrlock_create(sizeof(int), &to, &g_tax)) != XTC_OK)
 		return rc;
 	/* Both copies of the catalog start equal: write one, full-sync. */
 	c = xtc_lrlock_write_begin(g_catalog);
