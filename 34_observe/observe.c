@@ -584,7 +584,7 @@ static void
 pool_report(void)
 {
 	xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
-	xtc_par_stats_t st = { .size = sizeof st };
+	xtc_par_stat_t st = { .size = sizeof st };
 	xtc_par_t *p;
 	int i, with_chunks = 0, shown, sorted = 1;
 
