@@ -251,7 +251,7 @@ rw_flush(run_writer_t *w)
 		bm_seal_page(w->bm, w->buf + (size_t)i * w->ps,
 		    BM_PID_MAKE(w->file, w->buf_pg + i));
 	len = w->nbuf * w->ps;
-	if (len > 0 && (xtc_aio_write(w->fd, w->buf, len,
+	if (len > 0 && (xtc_aio_pwrite(w->fd, w->buf, len,
 	    (int64_t)w->buf_pg * w->ps, &n) != XTC_OK || n != len)) {
 		w->dead = 1;
 		return XTC_E_IO;

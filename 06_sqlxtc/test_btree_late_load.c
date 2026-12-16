@@ -17,9 +17,9 @@
 #include <limits.h>
 
 static int delayed_read(int, void *, size_t, int64_t, size_t *);
-#define xtc_aio_read delayed_read
+#define xtc_aio_pread delayed_read
 #include "bufmgr.c"
-#undef xtc_aio_read
+#undef xtc_aio_pread
 
 static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
@@ -45,7 +45,7 @@ capture_leaf(void *user, bm_pid_t pid, const void *image, uint32_t size,
 static int
 delayed_read(int fd, void *buf, size_t len, int64_t off, size_t *out_n)
 {
-	int rc = xtc_aio_read(fd, buf, len, off, out_n);
+	int rc = xtc_aio_pread(fd, buf, len, off, out_n);
 
 	if (delay_read && off == (int64_t)target * (int64_t)len) {
 		/* The old image is now in the loader's private frame. Pause

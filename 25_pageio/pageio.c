@@ -26,7 +26,7 @@
  *            the scan measures pages per second, and the tuner breeds
  *            better depths from what it saw.
  *   scatter  four consecutive pages are read into four frames that are
- *            not next to each other, with one xtc_aio_readv.
+ *            not next to each other, with one xtc_aio_preadv.
  *   backup   the file is copied to an image through xtc_bdev, which
  *            probes the target's sector sizes and capacity, refuses an
  *            image that would not fit, and opens a real block device
@@ -276,7 +276,7 @@ scatter(void)
 		iov[i].iov_base = g_frames + (size_t)(NPAGES - 1 - 2 * i) * PAGE;
 		iov[i].iov_len = PAGE;
 	}
-	rc = xtc_aio_readv(g_fd, iov, 4, (int64_t)first * PAGE, &n);
+	rc = xtc_aio_preadv(g_fd, iov, 4, (int64_t)first * PAGE, &n);
 	if (rc != XTC_OK)
 		return rc;
 	for (i = 0; i < 4; i++)
@@ -351,7 +351,7 @@ backup(void)
 		goto out;
 	/* The first chunk takes the screened call, the rest the queue. */
 	for (off = 0; off < (uint64_t)FILE_BYTES && rc == XTC_OK; off += CHUNK) {
-		if (xtc_aio_read(g_fd, src + off, CHUNK, (int64_t)off, &got) !=
+		if (xtc_aio_pread(g_fd, src + off, CHUNK, (int64_t)off, &got) !=
 		    XTC_OK || got != CHUNK)
 			rc = XTC_E_IO;
 		else if (off == 0)
@@ -369,7 +369,7 @@ backup(void)
 	for (off = 0; off < (uint64_t)FILE_BYTES; off += CHUNK) {
 		n = xtc_bdev_pread(b, img, CHUNK, off);
 		if (n != (ssize_t)CHUNK ||
-		    xtc_aio_read(g_fd, src, CHUNK, (int64_t)off, &got) !=
+		    xtc_aio_pread(g_fd, src, CHUNK, (int64_t)off, &got) !=
 		    XTC_OK || got != CHUNK) {
 			rc = XTC_E_IO;
 			goto out;

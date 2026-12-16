@@ -41,7 +41,7 @@
 #include <stdio.h>      /* snprintf, rename */
 #include <stdlib.h>
 #include <string.h>
-#include <sys/uio.h>    /* struct iovec: xtc_aio_writev */
+#include <sys/uio.h>    /* struct iovec: xtc_aio_pwritev */
 #include <time.h>
 #include <unistd.h>
 #if defined(__GNUC__) && defined(__x86_64__)
@@ -909,7 +909,7 @@ wal_foff(const wal_t *w, uint64_t pos)
 	return (int64_t)(pos - w->seg_base);
 }
 
-/* 1 when one xtc_aio_write put all n bytes at off, else 0: a short
+/* 1 when one xtc_aio_pwrite put all n bytes at off, else 0: a short
  * write is a failed one here, as every log write is (the caller does
  * not retry a tail; the flush fails and the log goes dead). */
 static int
@@ -917,7 +917,7 @@ wal_put(int fd, const void *buf, size_t n, int64_t off)
 {
 	size_t done = 0;
 
-	return xtc_aio_write(fd, buf, n, off, &done) == XTC_OK && done == n;
+	return xtc_aio_pwrite(fd, buf, n, off, &done) == XTC_OK && done == n;
 }
 
 /* Scan an open log fd to its end: *off_out := offset just past the last
@@ -2544,7 +2544,7 @@ wal_write_dio(wal_t *w, uint64_t from, uint64_t upto)
 	}
 	for (i = 0; i < ni; i++)
 		tot += iv[i].iov_len;
-	return xtc_aio_writev(w->fd, iv, ni, wal_foff(w, fa), &done) ==
+	return xtc_aio_pwritev(w->fd, iv, ni, wal_foff(w, fa), &done) ==
 	    XTC_OK && done == tot;
 }
 

@@ -374,8 +374,8 @@ __pread_full(int fd, uint8_t *buf, size_t len, uint64_t pos)
 {
 	size_t got = 0, n;
 	while (got < len) {
-		if (xtc_aio_read(fd, buf + got, len - got, (int64_t)(pos + got),
-		    &n) != XTC_OK)
+		if (xtc_aio_pread(fd, buf + got, len - got,
+		    (int64_t)(pos + got), &n) != XTC_OK)
 			return -1;
 		if (n == 0) break;
 		got += n;
@@ -425,7 +425,7 @@ __flush_wbuf(plog_t *l)
 {
 	size_t done = 0, n;
 	while (done < l->wbuf_len) {
-		if (xtc_aio_write(l->fd, l->wbuf + done, l->wbuf_len - done,
+		if (xtc_aio_pwrite(l->fd, l->wbuf + done, l->wbuf_len - done,
 		    (int64_t)(l->wpos + done), &n) != XTC_OK || n == 0)
 			return -1;
 		done += n;

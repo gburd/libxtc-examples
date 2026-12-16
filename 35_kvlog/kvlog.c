@@ -88,9 +88,9 @@ full_io(int fd, void *buf, int n, int64_t off, int write)
 	int done = 0, rc;
 
 	while (done < n) {
-		rc = write ? xtc_aio_write(fd, (char *)buf + done,
+		rc = write ? xtc_aio_pwrite(fd, (char *)buf + done,
 		                 (size_t)(n - done), off + done, &got) :
-		             xtc_aio_read(fd, (char *)buf + done,
+		             xtc_aio_pread(fd, (char *)buf + done,
 		                 (size_t)(n - done), off + done, &got);
 		if (rc != XTC_OK)
 			return rc;

@@ -10,10 +10,10 @@
 #include <string.h>
 static int probe_read(int, void *, size_t, int64_t, size_t *);
 static void *probe_clear(void *, int, size_t);
-#define xtc_aio_read probe_read
+#define xtc_aio_pread probe_read
 #define memset probe_clear
 #include "bufmgr.c"
-#undef xtc_aio_read
+#undef xtc_aio_pread
 #undef memset
 #include "t_tmp.h"
 
@@ -56,7 +56,7 @@ probe_read(int fd, void *buf, size_t len, int64_t off, size_t *out_n)
 			}
 		}
 	}
-	return xtc_aio_read(fd, buf, len, off, out_n);
+	return xtc_aio_pread(fd, buf, len, off, out_n);
 }
 
 int

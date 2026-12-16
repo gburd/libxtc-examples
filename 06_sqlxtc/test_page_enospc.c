@@ -67,7 +67,7 @@ pwrite(int fd, const void *buf, size_t n, off_t off)
 	return real(fd, buf, n, off);
 }
 
-/* Off a loop xtc_aio_write runs pwrite inline, so every page write of
+/* Off a loop xtc_aio_pwrite runs pwrite inline, so every page write of
  * this test reaches the interposer whatever the I/O backend.  A build
  * whose page writes did not would report 0 hits and fail the test rather
  * than pass vacuously. */

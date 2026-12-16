@@ -27,7 +27,7 @@
  *             xtc_fs_sync_dir makes the removals durable (recovery runs
  *             before the loop, where a blocking call is fine).
  *   producer  a proc delivers MESSAGES messages: xtc_aio_open_fd in tmp/,
- *             xtc_aio_write, xtc_aio_fsync, xtc_aio_rename into new/,
+ *             xtc_aio_pwrite, xtc_aio_fsync, xtc_aio_rename into new/,
  *             then xtc_aio_sync_dir(new/), after which the delivery
  *             counts as acknowledged.
  *   consumer  a proc watches new/ (xtc_fs_watch_open/_wait/_close) and
@@ -161,7 +161,7 @@ deliver(int seq)
 	    &fd);
 	if (rc != XTC_OK)
 		return rc;
-	rc = xtc_aio_write(fd, body, (size_t)n, 0, &moved);
+	rc = xtc_aio_pwrite(fd, body, (size_t)n, 0, &moved);
 	if (rc == XTC_OK)
 		rc = moved == (size_t)n ? xtc_aio_fsync(fd) : XTC_E_IO;
 	(void)xtc_fs_close(fd);
@@ -215,7 +215,7 @@ consume(const char *name)
 	if ((rc = xtc_aio_open_fd(dst, XTC_FS_READ | XTC_FS_NOFOLLOW, &fd)) !=
 	    XTC_OK)
 		return rc;
-	rc = xtc_aio_read(fd, body, sizeof body, 0, &n);
+	rc = xtc_aio_pread(fd, body, sizeof body, 0, &n);
 	(void)xtc_fs_close(fd);
 	if (rc != XTC_OK)
 		return rc;
