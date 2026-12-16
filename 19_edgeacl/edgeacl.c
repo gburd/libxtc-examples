@@ -803,13 +803,11 @@ report(int verbose)
 static int
 setup(void)
 {
-	xtc_barrier_opts_t bo = XTC_BARRIER_OPTS_INIT;
 	int i;
 
-	bo.parties = N_SESSIONS + 1;
 	if (settings_init() != 0 || xtc_rcu_init() != XTC_OK ||
 	    xtc_cskip_create(key_cmp, &table) != XTC_OK ||
-	    xtc_barrier_create(&bo, &barrier) != XTC_OK)
+	    xtc_barrier_create(N_SESSIONS + 1, NULL, &barrier) != XTC_OK)
 		return -1;
 	for (i = 0; i < n_initial; i++)
 		if (table_put(&initial[i]) != XTC_OK)

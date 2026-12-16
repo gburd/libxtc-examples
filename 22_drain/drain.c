@@ -500,7 +500,6 @@ setup(void)
 	/* The operator thread usually reaches the barrier last, microseconds
 	 * before the release, so it polls that long before it sleeps.  It
 	 * waits for its cue for much longer, so that wait never polls. */
-	bo.parties = 3;
 	bo.spin_ns = BARRIER_SPIN_NS;
 	no.spin_ns = 0;
 	if ((rc = xtc_runtime_set_blocking_threads(POOL_THREADS)) != XTC_OK ||
@@ -510,7 +509,7 @@ setup(void)
 	    (rc = xtc_fs_mkstemp(record_path, &fd)) != XTC_OK ||
 	    (rc = xtc_fs_close(fd)) != XTC_OK ||
 	    (rc = xtc_loop_create(&loop)) != XTC_OK ||
-	    (rc = xtc_barrier_create(&bo, &started)) != XTC_OK ||
+	    (rc = xtc_barrier_create(3, &bo, &started)) != XTC_OK ||
 	    (rc = xtc_notify_create(&no, &op_cue)) != XTC_OK ||
 	    (rc = xtc_sem_create(0, &db)) != XTC_OK ||
 	    (rc = xtc_gate_create(&gate)) != XTC_OK ||
