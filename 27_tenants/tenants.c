@@ -613,7 +613,7 @@ run_round(xtc_loop_t *loop, int round)
 static void
 report(void)
 {
-	xtc_slab_stats_t st = XTC_SLAB_STATS_INIT;
+	xtc_slab_stat_t st = XTC_SLAB_STAT_INIT;
 	size_t n = 1, b = 1;
 	int k;
 
