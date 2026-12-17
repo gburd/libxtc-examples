@@ -92,7 +92,9 @@ and builds its tokens as `epoch << 32 | n`, so every token it grants is
 above every token any earlier incarnation granted.
 
 Clients find the queue and the store by name in an `xtc_reg` registry,
-because the queue's pid changes when it restarts.  Every request carries
+because the queue's pid changes when it restarts: each binds its name
+with `xtc_reg_register` when it starts (the queue drops its old
+incarnation's entry first).  Every request carries
 a request id and the client's pid, and a client that hears nothing for
 10 ms retries.  Every request is idempotent, so a retry after a lost
 reply is safe: a second submit of a known job is acknowledged again, and

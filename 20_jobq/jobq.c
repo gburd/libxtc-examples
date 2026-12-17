@@ -335,7 +335,7 @@ queue_recover(void)
 	}
 	g_stats.epochs++;
 	(void)xtc_reg_del(g_reg, "jobq", XTC_PID_NONE);
-	(void)xtc_reg_put(g_reg, "jobq", xtc_self(), NULL, 0);
+	(void)xtc_reg_register(g_reg, "jobq", xtc_self());
 	jq_trace("queue.epoch", 0, epoch);
 }
 
@@ -493,7 +493,7 @@ store_main(void *arg)
 
 	(void)arg;
 	xtc_atomic_pid_store(&g_store_pid, xtc_self());
-	(void)xtc_reg_put(g_reg, "store", xtc_self(), NULL, 0);
+	(void)xtc_reg_register(g_reg, "store", xtc_self());
 	for (;;) {
 		if (recv_msg(&m, -1) != XTC_OK)
 			continue;
