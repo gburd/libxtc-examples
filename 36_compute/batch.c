@@ -28,8 +28,11 @@
  * keep running, the youngest are recomputed.
  *
  * The front end also changes requests while they run, from its own
- * loop: in one all-or-nothing call (xtc_batch_post_change) it takes one
- * request back and grows another into the room that frees; it preempts
+ * loop.  It plans a growth the way a scheduler's planner does: it reads
+ * the device's free units (xtc_batch_get_free_units, from any thread),
+ * and when they do not cover the growth it takes another request back
+ * in the same all-or-nothing call (xtc_batch_post_change), so the growth
+ * uses the room that frees.  It preempts
  * one (xtc_batch_post_preempt) and recharges it smaller
  * (xtc_batch_post_recharge); it cancels one (xtc_batch_post_cancel); and
  * it resumes one a step had BLOCKED waiting for input
@@ -318,6 +321,8 @@ front_proc(void *arg)
 {
 	xtc_batch_change_t vec[2];
 	struct request *a = &req[5], *b = &req[7];
+	uint64_t room;
+	size_t n;
 	int i;
 
 	(void)arg;
@@ -336,14 +341,21 @@ front_proc(void *arg)
 		(void)xtc_batch_post_recharge(dev[req[2].dev].g, req[2].handle,
 		    1);
 	}
-	/* Requests 5 and 7 share a device: in one call, take 5 back and
-	 * give 7 three units, so 7 grows into the room 5 frees. */
+	/* Requests 5 and 7 share a device, and 7 grows to three units.
+	 * When the device's free units do not cover the two more it needs,
+	 * take 5 back in the same call, so 7 grows into the room 5 frees.
+	 * The read is a snapshot: the engine may admit or release a member
+	 * before the call is applied, and a growth that no longer fits is
+	 * reported to charge_refused. */
 	if (await(a, started) && await(b, started)) {
-		vec[0] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_PREEMPT,
-			a->handle, 0 };
-		vec[1] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_RECHARGE,
+		n = 0;
+		if (xtc_batch_get_free_units(dev[b->dev].g, &room) != XTC_OK ||
+		    room < 2)
+			vec[n++] = (xtc_batch_change_t){
+				XTC_BATCH_CHANGE_PREEMPT, a->handle, 0 };
+		vec[n++] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_RECHARGE,
 			b->handle, 3 };
-		(void)xtc_batch_post_change(dev[a->dev].g, vec, 2);
+		(void)xtc_batch_post_change(dev[b->dev].g, vec, n);
 	}
 	/* Request 4's input arrives once it has blocked for it. */
 	if (await(&req[4], is_blocked)) {

@@ -163,12 +163,17 @@ steps, as a decoding sequence's cache does.
   (`xtc_batch_preempt`): its units free at once, it drops its state, and
   it waits first in line to start over with one unit.  The oldest keep
   running and the youngest are recomputed, which is vLLM's policy.
-- The front end changes requests while they run, from its own loop: in
-  one all-or-nothing call (`xtc_batch_post_change`) it takes one request
-  back and grows another into the room that frees; it preempts one and
-  recharges it smaller (`xtc_batch_post_preempt`, `xtc_batch_post_recharge`);
-  it cancels one (`xtc_batch_post_cancel`, outcome `XTC_E_ABORTED`); and it
-  resumes one that a step had BLOCKED waiting for input
+- The front end changes requests while they run, from its own loop.  It
+  plans a growth as a scheduler's planner does: it reads the device's
+  free units (`xtc_batch_get_free_units`, callable from any thread), and
+  when they do not cover the growth it takes another request back in the
+  same all-or-nothing call (`xtc_batch_post_change`), so the growth uses
+  the room that frees.  The read is a snapshot, so a growth that no
+  longer fits when the engine applies it goes to `charge_refused`.  It
+  preempts one and recharges it smaller (`xtc_batch_post_preempt`,
+  `xtc_batch_post_recharge`); it cancels one (`xtc_batch_post_cancel`,
+  outcome `XTC_E_ABORTED`); and it resumes one that a step had BLOCKED
+  waiting for input
   (`xtc_batch_post_resume`).  The engine applies cross-loop changes at its
   next iteration boundary, in the order they were made.  A recharge it
   cannot fit is reported to the group's `charge_refused` callback.
