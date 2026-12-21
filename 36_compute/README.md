@@ -159,17 +159,23 @@ steps, as a decoding sequence's cache does.
   nearest its device; with no device present it answers loop 0, and the
   program keeps one loop per device.
 - When a growth does not fit (`xtc_batch_recharge` returns
-  `XTC_E_AGAIN`), the collect takes back the youngest other member
+  `XTC_E_AGAIN`), the collect takes back the youngest member
   (`xtc_batch_preempt`): its units free at once, it drops its state, and
-  it waits first in line to start over with one unit.  The oldest keep
-  running and the youngest are recomputed, which is vLLM's policy.
+  it waits first in line to start over with one unit.  A growing request
+  that is itself the youngest waits for room instead, since two that
+  could take each other back would recompute each other forever.  The
+  oldest keep running and the youngest are recomputed, which is vLLM's
+  policy.
 - The front end changes requests while they run, from its own loop.  It
-  plans a growth as a scheduler's planner does: it reads the device's
-  free units (`xtc_batch_get_free_units`, callable from any thread), and
-  when they do not cover the growth it takes another request back in the
-  same all-or-nothing call (`xtc_batch_post_change`), so the growth uses
-  the room that frees.  The read is a snapshot, so a growth that no
-  longer fits when the engine applies it goes to `charge_refused`.  It
+  plans growths as a scheduler's planner does: it reads the device's
+  free units once (`xtc_batch_get_free_units`, callable from any thread)
+  and counts them down as it plans, and a growth they do not cover takes
+  another request back in the same all-or-nothing call
+  (`xtc_batch_post_change`), so the growth uses the room that frees.  It
+  grows one request into every free unit, and then by one unit more,
+  which takes the other back: both forms of the call run.  The read is a
+  snapshot, so a growth that no longer fits when the engine applies it
+  goes to `charge_refused`.  It
   preempts one and recharges it smaller (`xtc_batch_post_preempt`,
   `xtc_batch_post_recharge`); it cancels one (`xtc_batch_post_cancel`,
   outcome `XTC_E_ABORTED`); and it resumes one that a step had BLOCKED

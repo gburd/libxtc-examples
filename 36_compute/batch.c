@@ -22,17 +22,20 @@
  * (its charge) grows by a unit every 8 steps, the way a decoding
  * sequence's cache grows.  When a growth does not fit
  * (xtc_batch_recharge returns XTC_E_AGAIN), the collect takes back the
- * youngest other member (xtc_batch_preempt): its units free at once,
- * it drops its state, and it waits, first in line, to start over with
- * one unit.  That is the vLLM recompute policy: the oldest requests
- * keep running, the youngest are recomputed.
+ * youngest member (xtc_batch_preempt): its units free at once, it drops
+ * its state, and it waits, first in line, to start over with one unit.
+ * When the growing request is itself the youngest, it waits for room
+ * instead.  That is the vLLM recompute policy: the oldest requests keep
+ * running, the youngest are recomputed.
  *
  * The front end also changes requests while they run, from its own
- * loop.  It plans a growth the way a scheduler's planner does: it reads
- * the device's free units (xtc_batch_get_free_units, from any thread),
- * and when they do not cover the growth it takes another request back
- * in the same all-or-nothing call (xtc_batch_post_change), so the growth
- * uses the room that frees.  It preempts
+ * loop.  It plans growths the way a scheduler's planner does: it reads
+ * the device's free units once (xtc_batch_get_free_units, from any
+ * thread) and counts them down as it plans, and a growth they do not
+ * cover takes another request back in the same all-or-nothing call
+ * (xtc_batch_post_change), so the growth uses the room that frees.  It
+ * grows one request into every free unit and then by one more, so it
+ * posts both: a lone growth and a take-back with a growth.  It preempts
  * one (xtc_batch_post_preempt) and recharges it smaller
  * (xtc_batch_post_recharge); it cancels one (xtc_batch_post_cancel); and
  * it resumes one a step had BLOCKED waiting for input
@@ -138,16 +141,18 @@ dev_submit(const xtc_batch_item_t *items, size_t n, void *user,
 	return XTC_OK;
 }
 
-/* The youngest GROW member in the vector other than me, or NULL. */
+/* The youngest GROW member in the vector younger than me, or NULL.  A
+ * member that may take back an older one can be taken back by it in
+ * turn, and growing members then recompute each other forever. */
 static struct request *
-youngest_other(const xtc_batch_item_t *items, size_t n, struct request *me)
+victim_of(const xtc_batch_item_t *items, size_t n, struct request *me)
 {
 	struct request *best = NULL, *r;
 	size_t i;
 
 	for (i = 0; i < n; i++) {
 		r = items[i].request;
-		if (r != me && r->kind != FIXED && !r->skip &&
+		if (r->id > me->id && r->kind != FIXED && !r->skip &&
 		    (best == NULL || r->id > best->id))
 			best = r;
 	}
@@ -155,8 +160,9 @@ youngest_other(const xtc_batch_item_t *items, size_t n, struct request *me)
 }
 
 /* Grow r's charge to what its next step needs, taking room from the
- * youngest other member if it does not fit (vLLM's recompute policy:
- * the victim drops its state and starts over).  1 when r may step. */
+ * youngest member if it does not fit and r is not the youngest (vLLM's
+ * recompute policy: the victim drops its state and starts over).  1
+ * when r may step. */
 static int
 grow(struct device *d, const xtc_batch_item_t *items, size_t n,
     struct request *r)
@@ -170,7 +176,7 @@ grow(struct device *d, const xtc_batch_item_t *items, size_t n,
 		r->charge = need;
 		return 1;
 	}
-	if ((v = youngest_other(items, n, r)) == NULL ||
+	if ((v = victim_of(items, n, r)) == NULL ||
 	    xtc_batch_preempt(d->g, v->handle) != XTC_OK)
 		return 0;
 	d->preempts++;
@@ -316,13 +322,40 @@ shutdown_proc(void *arg)
 	(void)xtc_batch_shutdown(d->g, XTC_BATCH_DRAIN);
 }
 
+/*
+ * Plan r's growth to `want` units from *room, the free units the
+ * planner last read less what it has planned since.  When they do not
+ * cover it, take victim back in the same call, so the growth uses the
+ * units that frees.  The read is a snapshot: the engine may admit or
+ * release a member before the call is applied, and a growth that no
+ * longer fits then is reported to charge_refused.
+ */
+static void
+plan_growth(xtc_batch_t *g, struct request *r, uint64_t want,
+    struct request *victim, uint64_t *room)
+{
+	xtc_batch_change_t vec[2];
+	uint64_t need = want - r->charge;
+	size_t n = 0;
+
+	if (*room < need) {
+		vec[n++] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_PREEMPT,
+			victim->handle, 0 };
+		*room += victim->charge;
+	}
+	vec[n++] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_RECHARGE,
+		r->handle, want };
+	*room -= need;
+	r->charge = want;
+	(void)xtc_batch_post_change(g, vec, n);
+}
+
 static void
 front_proc(void *arg)
 {
-	xtc_batch_change_t vec[2];
 	struct request *a = &req[5], *b = &req[7];
+	xtc_batch_t *g;
 	uint64_t room;
-	size_t n;
 	int i;
 
 	(void)arg;
@@ -341,21 +374,17 @@ front_proc(void *arg)
 		(void)xtc_batch_post_recharge(dev[req[2].dev].g, req[2].handle,
 		    1);
 	}
-	/* Requests 5 and 7 share a device, and 7 grows to three units.
-	 * When the device's free units do not cover the two more it needs,
-	 * take 5 back in the same call, so 7 grows into the room 5 frees.
-	 * The read is a snapshot: the engine may admit or release a member
-	 * before the call is applied, and a growth that no longer fits is
-	 * reported to charge_refused. */
-	if (await(a, started) && await(b, started)) {
-		n = 0;
-		if (xtc_batch_get_free_units(dev[b->dev].g, &room) != XTC_OK ||
-		    room < 2)
-			vec[n++] = (xtc_batch_change_t){
-				XTC_BATCH_CHANGE_PREEMPT, a->handle, 0 };
-		vec[n++] = (xtc_batch_change_t){ XTC_BATCH_CHANGE_RECHARGE,
-			b->handle, 3 };
-		(void)xtc_batch_post_change(dev[b->dev].g, vec, n);
+	/* Requests 5 and 7 share a device.  From one read of its free
+	 * units, 7 grows into all of them, which they cover, and then by
+	 * one unit more, which they do not, so that growth takes 5 back
+	 * (unless 7 already holds the whole device: 5 has ended). */
+	g = dev[b->dev].g;
+	if (await(a, started) && await(b, started) &&
+	    xtc_batch_get_free_units(g, &room) == XTC_OK) {
+		if (room > 0)
+			plan_growth(g, b, b->charge + room, a, &room);
+		if (b->charge < UNITS)
+			plan_growth(g, b, b->charge + 1, a, &room);
 	}
 	/* Request 4's input arrives once it has blocked for it. */
 	if (await(&req[4], is_blocked)) {
