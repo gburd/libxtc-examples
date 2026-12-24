@@ -89,8 +89,15 @@ unchanged.
 
 The client finds the engine by the spec's `reg_name` and sends pages with
 `xtc_reg_send_wait`; the body forwards them to the process
-(`forward = 1`), and answers arrive on the inbox proc named `recv_to`, a
-proc that outlives every incarnation.  A smudged page crashes the engine.
+(`forward = 1`), and answers arrive on the router proc named `recv_to`, a
+proc that outlives every incarnation.  The router must know which
+incarnation gave each answer, so that a dead engine's answered pages can
+be told from the ones it took down with it.  An answer's sender names its
+incarnation, but only once it has spoken; with `notify_up` the body sends
+the router each incarnation's pid as it starts (`xtc_xproc_up_info`
+decodes it), and with `notify_down` that pid's DOWN after its last
+answer.  So the router sees start, answers, DOWN, start, and counts
+every answer against the engine that gave it.  A smudged page crashes the engine.
 The client waits for the next incarnation with `xtc_reg_whereis_wait`,
 passing the dead pid so it does not get the old one back, and the last
 page goes through.  Then an operator thread drains the service with

@@ -12,7 +12,10 @@
  * entry name), so the restart policy, the restart budget and the backoff
  * apply to the process unchanged.  The service finds the engine by its
  * registered name, sends it work through the body (forward = 1), and
- * gets answers back on a proc named in the spec (recv_to).
+ * gets answers back on a router proc named in the spec (recv_to).  The
+ * router is told each incarnation's pid as it starts (notify_up) and
+ * each one's end after its last answer (notify_down), so it knows which
+ * engine every answer came from before the engine has said anything.
  *
  * The run: three pages are recognised, the fourth crashes the engine,
  * the supervisor restarts it after its backoff, a client waiting for the
@@ -90,29 +93,75 @@ engine_root(void *arg)
 
 /* ---- the service (the parent) ------------------------------------- */
 
-/* What the inbox proc collects: the answers, by page number. */
+/* What the router collects: the answers, by page number, and per
+ * incarnation of the engine how many answers it gave and whether its end
+ * was reported before the next one started. */
 struct inbox {
 	char text[8][48];
 	int n;
+	int ups;        /* incarnations the router was told of */
+	int answers[4]; /* answers per incarnation */
+	int down[4];    /* 1: its DOWN came after its answers */
+	int strays;     /* answers from a pid no start named */
+	int misorder;   /* a start before the previous one's DOWN */
 };
 
 static struct inbox inbox;
 static xtc_app_t *app;
 static int32_t client_done; /* set by the client, read by the operator */
 
-/* The engine's answers arrive here (the spec's recv_to).  It outlives
- * every incarnation of the engine, as recv_to requires. */
+/*
+ * The engine's answers arrive here (the spec's recv_to).  It outlives
+ * every incarnation of the engine, as recv_to requires.
+ *
+ * It is a router: it must know which incarnation sent each answer, so
+ * that when one dies it can tell the pages that incarnation answered
+ * from those it took down with it.  A frame's sender (xtc_msg_info_t
+ * .from) names the incarnation, but only once it has spoken.  With
+ * notify_up the body sends the router the pid each incarnation will
+ * speak from before that incarnation runs, and with notify_down the
+ * DOWN from that pid after its last answer.  Both are library messages
+ * (XTC_MSG_SYS), which no xtc_send can forge, so the router takes every
+ * message with xtc_recv_match_info and checks the flag before it
+ * decodes one.
+ */
 static void
 inbox_proc(void *arg)
 {
 	struct page *pg;
 	size_t len;
+	xtc_pid_t engine = XTC_PID_NONE; /* the incarnation speaking now */
+	int cur = -1;                    /* and its number, from 0 */
 
 	(void)arg;
-	while (xtc_recv((void **)&pg, &len, XTC_FOREVER) == XTC_OK) {
-		if (len == sizeof *pg && pg->no >= 0 && pg->no < 8) {
+	for (;;) {
+		xtc_msg_info_t mi = XTC_MSG_INFO_INIT;
+		xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+		xtc_pid_t from = XTC_PID_NONE;
+
+		if (xtc_recv_match_info(0, NULL, NULL, (void **)&pg, &len, &mi,
+			XTC_FOREVER) != XTC_OK)
+			break;
+		if ((mi.flags & XTC_MSG_SYS) != 0 &&
+		    xtc_xproc_up_info(pg, len, &from) == XTC_OK) {
+			/* A new incarnation: the previous one must be over. */
+			if (cur >= 0 && !inbox.down[cur])
+				inbox.misorder++;
+			engine = from;
+			cur = inbox.ups < 4 ? inbox.ups : 3;
+			inbox.ups++;
+		} else if ((mi.flags & XTC_MSG_SYS) != 0 &&
+		    xtc_down_info(pg, len, &di) == XTC_OK) {
+			/* Every answer of this incarnation is in hand. */
+			if (cur >= 0 && xtc_pid_eq(mi.from, engine))
+				inbox.down[cur] = 1;
+			engine = XTC_PID_NONE;
+		} else if (!xtc_pid_eq(mi.from, engine) || cur < 0) {
+			inbox.strays++;
+		} else if (len == sizeof *pg && pg->no >= 0 && pg->no < 8) {
 			memcpy(inbox.text[pg->no], pg->text, sizeof pg->text);
 			inbox.n++;
+			inbox.answers[cur]++;
 		}
 		xtc_free(pg);
 	}
@@ -249,6 +298,8 @@ main(int argc, char **argv)
 	xs.name = "ocr";
 	xs.recv_to = inbox_pid;
 	xs.forward = 1;
+	xs.notify_up = 1;   /* the router learns each engine's pid first */
+	xs.notify_down = 1; /* and its end, after its last answer */
 	kids[1].name = ENGINE;
 	kids[1].fn = xtc_xproc_child_body;
 	kids[1].arg = &xs;
@@ -267,6 +318,14 @@ main(int argc, char **argv)
 		printf("page %d: %s\n", i,
 		    inbox.text[i][0] != '\0' ? inbox.text[i] : "(no answer)");
 	check(inbox.n == 4, "four pages answered, the smudged one not");
+	printf("router: %d engine incarnations; the first gave %d answer(s) "
+	       "and ended%s, the second gave %d\n",
+	    inbox.ups, inbox.answers[0],
+	    inbox.down[0] ? " before the second started" : " unreported",
+	    inbox.answers[1]);
+	check(inbox.ups == 2 && inbox.down[0] && inbox.misorder == 0,
+	    "each engine was named before it spoke, the first ended first");
+	check(inbox.strays == 0, "every answer came from a named engine");
 	xtc_app_destroy(app);
 	printf("%s\n", failures == 0 ? "OK" : "FAIL");
 	return failures == 0 ? 0 : 1;

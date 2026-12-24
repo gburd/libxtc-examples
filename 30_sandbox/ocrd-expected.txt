@@ -6,4 +6,5 @@ page 1: NET 30
 page 2: TOTAL
 page 3: (no answer)
 page 4: THANK YOU
+router: 2 engine incarnations; the first gave 3 answer(s) and ended before the second started, the second gave 1
 OK
