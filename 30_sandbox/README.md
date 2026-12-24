@@ -67,7 +67,14 @@ the proc the service named with `xtc_xproc_recv_from`.  A received
 descriptor belongs to the receiver only when it takes the message with
 `xtc_recv_match_info` and a full `xtc_msg_info_t`; otherwise the library
 closes it.  The monitor's DOWN (`xtc_xproc_monitor`) comes after the last
-result, because both come from one sender.
+result, because both come from one sender.  The child installs the crash
+handler (`xtc_crash_handler_install`) and the service asks for an end
+notice (`xtc_xproc_notify_end`, decoded with `xtc_xproc_end_info`), which
+comes between the last result and the DOWN.  Its point is a crash: the
+kernel holds a dying process's descriptors open until its core is
+written, so the DOWN of a large child that crashes can come minutes
+late, while the handler closes the child's side of the channel at once
+and the notice tells the service to send it nothing more.
 
 **A renderer that lives as long as its session (`xtc_xproc_spawn` +
 `xtc_xproc_link`).**  A preview session forks its renderer
@@ -96,8 +103,10 @@ be told from the ones it took down with it.  An answer's sender names its
 incarnation, but only once it has spoken; with `notify_up` the body sends
 the router each incarnation's pid as it starts (`xtc_xproc_up_info`
 decodes it), and with `notify_down` that pid's DOWN after its last
-answer.  So the router sees start, answers, DOWN, start, and counts
-every answer against the engine that gave it.  A smudged page crashes the engine.
+answer.  With `notify_end` it is also told, between the two, that the
+engine has stopped answering, which for a crashing engine comes before
+its core is written.  So the router sees start, answers, end, DOWN,
+start, and counts every answer against the engine that gave it.  A smudged page crashes the engine.
 The client waits for the next incarnation with `xtc_reg_whereis_wait`,
 passing the dead pid so it does not get the old one back, and the last
 page goes through.  Then an operator thread drains the service with

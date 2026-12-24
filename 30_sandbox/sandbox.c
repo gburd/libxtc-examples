@@ -51,7 +51,11 @@
  * opened once, in the parent, and never named to the child), and the
  * child returns the thumbnail the same way (xtc_xproc_parent_send_fd).
  * A monitor (xtc_xproc_monitor) reports the child's end as an ordinary
- * DOWN, after every message it sent.
+ * DOWN, after every message it sent.  The child installs the crash
+ * handler (xtc_crash_handler_install) and the service asks for an end
+ * notice (xtc_xproc_notify_end), which comes after the last result and
+ * before the DOWN; were the child to crash, the notice would come as it
+ * crashed, before its core is written, and the DOWN after the core.
  *
  * Part 4, a preview renderer that lives as long as its session
  * (xtc_xproc_spawn + xtc_xproc_link).  An interactive preview keeps a
@@ -494,6 +498,9 @@ thumb_root(void *arg)
 	int out, i;
 
 	(void)arg;
+	/* A crash here then ends the service's view of this child at once,
+	 * not once its core is written. */
+	(void)xtc_crash_handler_install();
 	for (;;) {
 		info.fd = -1;
 		if (xtc_recv_match_info(0, any_msg, NULL, (void **)&m, &len,
@@ -696,7 +703,7 @@ thumbs(xtc_loop_t *loop)
 	xtc_pid_t from = XTC_PID_NONE;
 	uint64_t ref = 0;
 	size_t len;
-	int i, fd, got = 0, rc;
+	int i, fd, got = 0, ended = -1, rc;
 
 	rc = xtc_xproc_spawn_entry(loop, "thumbs", "thumb_root", NULL, 0,
 	    &child);
@@ -705,9 +712,11 @@ thumbs(xtc_loop_t *loop)
 		failures++;
 		return;
 	}
-	/* Results come to this proc; then watch the child.  In that order:
-	 * the relay's target is fixed once the monitor starts it. */
-	if ((rc = xtc_xproc_recv_from(child, XTC_PID_NONE, &from)) != XTC_OK ||
+	/* Ask to be told when the child stops sending, then have results
+	 * come to this proc, then watch the child.  In that order: the
+	 * relay's target is fixed once the monitor starts it. */
+	if ((rc = xtc_xproc_notify_end(child)) != XTC_OK ||
+	    (rc = xtc_xproc_recv_from(child, XTC_PID_NONE, &from)) != XTC_OK ||
 	    (rc = xtc_xproc_monitor(child, &ref)) != XTC_OK) {
 		printf("thumbnailer: %s\n", xtc_strerror(rc));
 		failures++;
@@ -730,7 +739,9 @@ thumbs(xtc_loop_t *loop)
 	job.op = 'Q';
 	(void)xtc_xproc_send(child, &job, sizeof job);
 
-	/* Results, then the DOWN: one sender, so the DOWN comes last. */
+	/* Results, then the end notice, then the DOWN: one sender, so they
+	 * come in that order.  A service would stop sending this child work
+	 * at the notice; this one has sent its last job already. */
 	for (;;) {
 		info.fd = -1;
 		if (xtc_recv_match_info(0, any_msg, NULL, (void **)&r, &len,
@@ -740,6 +751,12 @@ thumbs(xtc_loop_t *loop)
 		    xtc_down_info(r, len, &down) == XTC_OK) {
 			xtc_free(r);
 			break;
+		}
+		if ((info.flags & XTC_MSG_SYS) != 0 &&
+		    xtc_xproc_end_info(r, len, NULL) == XTC_OK) {
+			ended = got;
+			xtc_free(r);
+			continue;
 		}
 		if (len == sizeof *r && r->op == 'R' && info.fd >= 0 &&
 		    xtc_pid_eq(info.from, from) &&
@@ -752,9 +769,11 @@ thumbs(xtc_loop_t *loop)
 			(void)xtc_fs_close(info.fd);
 		xtc_free(r);
 	}
-	printf("thumbnailer ended: %s\n",
-	    down.kind == XTC_DOWN_KIND_CLEAN ? "clean exit" : "abnormal");
+	printf("thumbnailer ended: %s, after %d result(s)\n",
+	    down.kind == XTC_DOWN_KIND_CLEAN ? "clean exit" : "abnormal",
+	    ended);
 	check(got == 3, "three thumbnails, each by descriptor");
+	check(ended == 3, "the end notice after the last result");
 	check(down.kind == XTC_DOWN_KIND_CLEAN && down.ref == ref,
 	    "the monitor's DOWN after the last result");
 	xtc_xproc_destroy(child);

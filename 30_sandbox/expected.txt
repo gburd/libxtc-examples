@@ -13,7 +13,7 @@ thumbnailer started (a process of its own: yes)
 thumbnail 1: 100 bytes, first byte 0
 thumbnail 2: 256 bytes, first byte 0
 thumbnail 3: 10 bytes, first byte 0
-thumbnailer ended: clean exit
+thumbnailer ended: clean exit, after 3 result(s)
 session: rendered frame 1
 session: renderer died (SIGABRT), session reports the error
 session: rendered frame 1

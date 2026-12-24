@@ -13,9 +13,10 @@
  * apply to the process unchanged.  The service finds the engine by its
  * registered name, sends it work through the body (forward = 1), and
  * gets answers back on a router proc named in the spec (recv_to).  The
- * router is told each incarnation's pid as it starts (notify_up) and
- * each one's end after its last answer (notify_down), so it knows which
- * engine every answer came from before the engine has said anything.
+ * router is told each incarnation's pid as it starts (notify_up), that
+ * it has stopped answering (notify_end) and its end after its last
+ * answer (notify_down), so it knows which engine every answer came from
+ * before the engine has said anything.
  *
  * The run: three pages are recognised, the fourth crashes the engine,
  * the supervisor restarts it after its backoff, a client waiting for the
@@ -101,6 +102,7 @@ struct inbox {
 	int n;
 	int ups;        /* incarnations the router was told of */
 	int answers[4]; /* answers per incarnation */
+	int ended[4];   /* 1: its end notice came before its DOWN */
 	int down[4];    /* 1: its DOWN came after its answers */
 	int strays;     /* answers from a pid no start named */
 	int misorder;   /* a start before the previous one's DOWN */
@@ -151,9 +153,18 @@ inbox_proc(void *arg)
 			cur = inbox.ups < 4 ? inbox.ups : 3;
 			inbox.ups++;
 		} else if ((mi.flags & XTC_MSG_SYS) != 0 &&
+		    xtc_xproc_end_info(pg, len, &from) == XTC_OK) {
+			/* The engine will answer nothing more: a router stops
+			 * routing to it here.  An engine that installed the
+			 * crash handler sends this as it crashes, before its
+			 * core is written; its DOWN waits for the core. */
+			if (cur >= 0 && xtc_pid_eq(from, engine))
+				inbox.ended[cur] = 1;
+		} else if ((mi.flags & XTC_MSG_SYS) != 0 &&
 		    xtc_down_info(pg, len, &di) == XTC_OK) {
 			/* Every answer of this incarnation is in hand. */
-			if (cur >= 0 && xtc_pid_eq(mi.from, engine))
+			if (cur >= 0 && xtc_pid_eq(mi.from, engine) &&
+			    inbox.ended[cur])
 				inbox.down[cur] = 1;
 			engine = XTC_PID_NONE;
 		} else if (!xtc_pid_eq(mi.from, engine) || cur < 0) {
@@ -299,6 +310,7 @@ main(int argc, char **argv)
 	xs.recv_to = inbox_pid;
 	xs.forward = 1;
 	xs.notify_up = 1;   /* the router learns each engine's pid first */
+	xs.notify_end = 1;  /* that it has stopped answering, at once */
 	xs.notify_down = 1; /* and its end, after its last answer */
 	kids[1].name = ENGINE;
 	kids[1].fn = xtc_xproc_child_body;
