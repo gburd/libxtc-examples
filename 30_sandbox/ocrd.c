@@ -64,7 +64,10 @@ struct page {
 /*
  * The engine's root proc in the child: "recognise" a page (upper-case
  * it), answer the parent, repeat.  XTC_APP_SHUTDOWN_MSG, forwarded by
- * the body during a drain, ends it cleanly.
+ * the body during a drain, ends it cleanly.  The crash handler writes a
+ * dump to stderr when the engine crashes, and first ends its channel,
+ * so the router hears that the engine has stopped (notify_end) before
+ * the dump and any core are written.
  */
 static void
 engine_root(void *arg)
@@ -73,6 +76,7 @@ engine_root(void *arg)
 	size_t len, i;
 
 	(void)arg;
+	(void)xtc_crash_handler_install();
 	while (xtc_recv((void **)&pg, &len, XTC_FOREVER) == XTC_OK) {
 		if (xtc_app_is_shutdown_msg(pg, len)) {
 			xtc_free(pg);

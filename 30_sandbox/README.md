@@ -104,17 +104,20 @@ incarnation, but only once it has spoken; with `notify_up` the body sends
 the router each incarnation's pid as it starts (`xtc_xproc_up_info`
 decodes it), and with `notify_down` that pid's DOWN after its last
 answer.  With `notify_end` it is also told, between the two, that the
-engine has stopped answering, which for a crashing engine comes before
-its core is written.  So the router sees start, answers, end, DOWN,
-start, and counts every answer against the engine that gave it.  A smudged page crashes the engine.
-The client waits for the next incarnation with `xtc_reg_whereis_wait`,
-passing the dead pid so it does not get the old one back, and the last
-page goes through.  Then an operator thread drains the service with
-`xtc_app_shutdown`: the body forwards `XTC_APP_SHUTDOWN_MSG` to the
-engine, the engine returns, and the drain report shows nothing forced and
-nothing surviving.  The supervisor's counters come from
-`xtc_app_supervisor` (`xtc_sup_n_children`, `_n_alive`, `_n_restarts`,
-`_alive`, `_child_restarts`).
+engine has stopped answering.  The engine installs the crash handler
+(`xtc_crash_handler_install`), so when it crashes that notice comes
+before its dump and any core are written; the dump goes to the engine's
+stderr.  So the router sees start, answers, end, DOWN, start, and counts
+every answer against the engine that gave it.  A smudged page crashes
+the engine (`abort()`), which writes a core wherever the core limit
+allows one.  The client waits for the next incarnation with
+`xtc_reg_whereis_wait`, passing the dead pid so it does not get the old
+one back, and the last page goes through.  Then an operator thread
+drains the service with `xtc_app_shutdown`: the body forwards
+`XTC_APP_SHUTDOWN_MSG` to the engine, the engine returns, and the drain
+report shows nothing forced and nothing surviving.  The supervisor's
+counters come from `xtc_app_supervisor` (`xtc_sup_n_children`,
+`_n_alive`, `_n_restarts`, `_alive`, `_child_restarts`).
 
 ## Design choices
 
