@@ -347,6 +347,67 @@ test_index_and_fetch(void)
 	printf("  ok   index_and_fetch (2858 random cold reads, wire fetch)\n");
 }
 
+/* The record CRC is the standard CRC-32 (IEEE 802.3), whatever the
+ * record's length: segment files written by one build of the broker are
+ * read by the next.  Records of every length from 16 to 96 bytes (the
+ * CRC folds eight bytes at a time and finishes the rest one by one) are
+ * checked against a bit-at-a-time CRC, and one against a constant. */
+static uint32_t
+crc_bitwise(const uint8_t *p, size_t n)
+{
+	uint32_t c = 0xffffffffu;
+	int k;
+	while (n-- > 0) {
+		c ^= *p++;
+		for (k = 0; k < 8; k++)
+			c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+	}
+	return c ^ 0xffffffffu;
+}
+
+static void
+test_crc_format(void)
+{
+	char dir[256], path[300];
+	uint8_t v[80], file[8192];
+	plog_t *l;
+	kaka_record_t r;
+	size_t at = 0, n;
+	FILE *f;
+	int i;
+
+	snprintf(dir, sizeof dir, "/tmp/kaka-crc-test-%d", (int)getpid());
+	(void)mkdir(dir, 0700);
+	ASSERT(plog_create_ex(dir, 0, &l) == 0);
+	r = mkrec("k", "hello");
+	ASSERT(plog_append(l, &r) == 0);
+	for (i = 0; i <= 80; i++) {
+		memset(v, i + 1, sizeof v);
+		r.key = NULL; r.key_len = 0;
+		r.value = v; r.value_len = (uint32_t)i;
+		ASSERT(plog_append(l, &r) == i + 1);
+	}
+	ASSERT(plog_sync(l) == 0);
+	plog_destroy(l);
+
+	snprintf(path, sizeof path, "%s/%020d.log", dir, 0);
+	ASSERT((f = fopen(path, "rb")) != NULL);
+	n = fread(file, 1, sizeof file, f);
+	fclose(f);
+	ASSERT(kaka_get_u32(file) == 0xa99eef85u);    /* zlib.crc32 */
+	for (i = 0; i < 82; i++) {
+		size_t body = 16 + kaka_get_u32(file + at + 12) +
+		    kaka_get_u32(file + at + 16);
+		ASSERT(at + 4 + body <= n);
+		ASSERT(kaka_get_u32(file + at) ==
+		    crc_bitwise(file + at + 4, body));
+		at += 4 + body;
+	}
+	ASSERT(at == n);
+	rmdir_all(dir);
+	printf("  ok   crc_format (82 records, 16..96 bytes, CRC-32)\n");
+}
+
 /* Size-based retention deletes the oldest closed segments; reads below
  * the retained start return 0; a reopen sees the same range. */
 static void
@@ -391,6 +452,7 @@ main(void)
 	test_bounded_memory();
 	test_sync_and_torn_tail();
 	test_index_and_fetch();
+	test_crc_format();
 	test_retention();
 	printf("All kaka partition tests passed.\n");
 	return 0;

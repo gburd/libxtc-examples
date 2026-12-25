@@ -143,9 +143,18 @@ __data_sync(int fd)
 	return g_sync_fn != NULL ? g_sync_fn(fd) : xtc_aio_fdatasync(fd);
 }
 
-/* ---- CRC32 (IEEE 802.3), same table as the rexis Bitcask ---- */
+/* ---- CRC32 (IEEE 802.3), the polynomial of the rexis Bitcask ---- */
 
-static uint32_t __crc_table[256];
+/*
+ * Slicing-by-8.  Table 0 is the classic one: the CRC of one byte.
+ * Table k is the CRC of that byte followed by k zero bytes, so eight
+ * input bytes are folded in one step with eight lookups that do not
+ * depend on each other, where a one-table loop chains eight (each
+ * lookup waits for the one before it).  The result is the same CRC.
+ * Every record appended and every record read back cold is summed, so
+ * the cost per byte here is on the path of every PRODUCE and FETCH.
+ */
+static uint32_t __crc_table[8][256];
 static int      __crc_inited;
 
 static void
@@ -157,8 +166,13 @@ crc_init(void)
 		c = i;
 		for (j = 0; j < 8; j++)
 			c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-		__crc_table[i] = c;
+		__crc_table[0][i] = c;
 	}
+	for (j = 1; j < 8; j++)
+		for (i = 0; i < 256; i++) {
+			c = __crc_table[j - 1][i];
+			__crc_table[j][i] = __crc_table[0][c & 0xffu] ^ (c >> 8);
+		}
 	__crc_inited = 1;
 }
 
@@ -167,10 +181,19 @@ crc32(const void *data, size_t len, uint32_t init)
 {
 	const uint8_t *p = data;
 	uint32_t c = init ^ 0xffffffffu;
-	size_t i;
 	if (!__crc_inited) crc_init();
-	for (i = 0; i < len; i++)
-		c = __crc_table[(c ^ p[i]) & 0xffu] ^ (c >> 8);
+	for (; len >= 8; p += 8, len -= 8) {
+		c ^= (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+		    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+		c = __crc_table[7][c & 0xffu] ^
+		    __crc_table[6][(c >> 8) & 0xffu] ^
+		    __crc_table[5][(c >> 16) & 0xffu] ^
+		    __crc_table[4][c >> 24] ^
+		    __crc_table[3][p[4]] ^ __crc_table[2][p[5]] ^
+		    __crc_table[1][p[6]] ^ __crc_table[0][p[7]];
+	}
+	for (; len > 0; p++, len--)
+		c = __crc_table[0][(c ^ *p) & 0xffu] ^ (c >> 8);
 	return c ^ 0xffffffffu;
 }
 
