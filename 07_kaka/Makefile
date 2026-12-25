@@ -68,9 +68,10 @@ test_broker: test_broker.c broker.c frame.c partition.c metrics.c group.c broker
 test_group: test_group.c group.c group.h partition.c frame.c
 	$(CC) $(CFLAGS) -o $@ test_group.c group.c partition.c frame.c $(LDFLAGS)
 
-# Produce/consume load driver (a plain socket client, no libxtc).
+# Load driver: produce, consume, tail and commit rates and latencies (a
+# plain socket client, no libxtc; only the header-only xtc_atomic.h).
 kaka_load: kaka_load.c
-	$(CC) -O2 -g -std=c11 -Wall -Wextra -o $@ kaka_load.c
+	$(CC) -O2 -g -std=c11 -Wall -Wextra -I$(XTC_INC) -o $@ kaka_load.c -lpthread
 
 # Concurrent produce + consume soak (a plain socket client, no libxtc;
 # only the header-only xtc_atomic.h).
