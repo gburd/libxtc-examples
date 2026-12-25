@@ -91,6 +91,7 @@ limit_new(lob_book_t *b, int price, bool buy)
 	l->price = price;
 	l->size = 0;
 	l->total_volume = 0;
+	l->height = 1;
 	l->buy = buy;
 	l->parent = l->left = l->right = NULL;
 	l->head = l->tail = NULL;
@@ -256,14 +257,29 @@ limit_splice_out(lob_limit_t *node)
 
 /* ---- tree height / balance (AVL) ----------------------------------- */
 
+/*
+ * Each node caches the height of its subtree, so a height is one load
+ * and a rebalance costs O(1) per node on the path to the root.  (The
+ * C++ original recomputes it by walking the whole subtree, which makes
+ * every added or removed price level cost O(levels).)  A node's cached
+ * height is stale after one of its subtrees changes shape:
+ * update_height() refreshes it from its children, and every path that
+ * changes a subtree calls balance() on each ancestor, bottom up, which
+ * does that first.
+ */
 int
 lob_limit_height(const lob_limit_t *l)
 {
-	if (l == NULL)
-		return 0;
+	return l == NULL ? 0 : l->height;
+}
+
+static void
+update_height(lob_limit_t *l)
+{
 	int lh = lob_limit_height(l->left);
 	int rh = lob_limit_height(l->right);
-	return (lh > rh ? lh : rh) + 1;
+
+	l->height = (lh > rh ? lh : rh) + 1;
 }
 
 static int
@@ -304,6 +320,8 @@ rr_rotate(lob_limit_t *parent, lob_limit_t **tree_slot)
 	np->parent = gp;
 	parent->parent = np;
 	relink_child(gp, parent, np, tree_slot);
+	update_height(parent);	/* now np's child: the lower one first */
+	update_height(np);
 	return np;
 }
 
@@ -319,6 +337,8 @@ ll_rotate(lob_limit_t *parent, lob_limit_t **tree_slot)
 	np->parent = gp;
 	parent->parent = np;
 	relink_child(gp, parent, np, tree_slot);
+	update_height(parent);
+	update_height(np);
 	return np;
 }
 
@@ -336,10 +356,17 @@ rl_rotate(lob_limit_t *parent, lob_limit_t **tree_slot)
 	return rr_rotate(parent, tree_slot);
 }
 
+/*
+ * Refresh l's height from its children and rotate if it is out of
+ * balance.  Returns the root of the subtree, which a rotation changes.
+ */
 static lob_limit_t *
 balance(lob_book_t *b, lob_limit_t *l, lob_limit_t **tree_slot)
 {
-	int bf = height_diff(l);
+	int bf;
+
+	update_height(l);
+	bf = height_diff(l);
 	if (bf > 1) {
 		if (height_diff(l->left) >= 0)
 			l = ll_rotate(l, tree_slot);

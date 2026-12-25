@@ -264,10 +264,26 @@ test simply skips a stop that would land on an opposite-side stop
 level.  This is a
 faithful limitation, not a lorb bug.
 
-**Known ceiling.**  The AVL height query (`lob_limit_height`) is
-recursive, exactly as in the original; on the shallow AVL trees here
-that is fine, but a combined ASan+UBSan build's inflated stack frames
-can overflow on it (ASan-only and UBSan-only are fine).  A production
-engine would cache subtree heights on the node instead of recomputing.
-(`lorb:` cache heights on the node if you build under combined
-sanitizers or push M into the millions.)
+**Cached subtree heights (a second divergence).**  The original's
+height query walks the whole subtree, and its rebalance asks for the
+heights of both children of every node on the path to the root, so each
+price level added or removed costs O(M), not the O(log M) the structure
+promises.  With a few hundred levels that hides in the noise; with
+thousands it is the whole run.  lorb keeps each node's height on the
+node (`lob_limit_t.height`), refreshed by the rotations and by
+`balance()` on the way up, so a height is one load.
+`test_avl_heights_under_churn` checks every cached height against the
+tree after levels have come and gone at random.  Measured 2026-12 on a
+2-socket 112-core x86-64 Linux host, turbo off, one pinned core, the
+driver's default mix over 11,000 seeded orders, interleaved runs
+(medians of 10; the spread of the prices sets the number of levels):
+
+| price levels (bid + ask + stop) | recomputed heights | cached heights |
+|---|---|---|
+| 716 (`price_sd` 50, 1M orders) | 2.44 M orders/s, p99 0.77 us, p999 3.7 us | 2.47 M orders/s, p99 0.76 us, p999 1.1 us |
+| 5,795 (`price_sd` 500, 1M orders) | 1.38 M orders/s, p99 15.4 us, p999 25.1 us | 2.27 M orders/s, p99 0.92 us, p999 1.35 us |
+| 17,613 (`price_sd` 5000, 200k orders) | 39.0 k orders/s, p99 129 us, p999 170 us | 1.53 M orders/s, p99 1.43 us, p999 1.88 us |
+
+The same engine on that host, default run (`./lorb`: 1M orders, 727
+levels): 2.48 M orders/s in the engine, p50 312 ns, p99 737 ns, p999
+1.14 us.

@@ -66,6 +66,7 @@ struct lob_limit {
 	int             price;
 	int             size;        /* number of orders */
 	int             total_volume;/* sum of order shares */
+	int             height;      /* of the subtree rooted here; leaf = 1 */
 	bool            buy;
 	lob_limit_t    *parent;
 	lob_limit_t    *left;

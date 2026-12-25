@@ -600,6 +600,78 @@ test_steady_allocation(lob_book_t *b)
 	ASSERT(last <= first + 20u * 4u);
 }
 
+/*
+ * Walk a price tree and check what the engine's rebalancing relies on:
+ * BST order, parent links, every node's cached height equal to the
+ * height of its subtree, and the AVL balance bound.  Returns the height.
+ */
+static int
+check_avl(const lob_limit_t *l, const lob_limit_t *parent, int lo, int hi)
+{
+	int lh, rh;
+
+	if (l == NULL)
+		return 0;
+	ASSERT(l->parent == parent);
+	ASSERT(l->price > lo && l->price < hi);
+	lh = check_avl(l->left, l, lo, l->price);
+	rh = check_avl(l->right, l, l->price, hi);
+	ASSERT(l->height == (lh > rh ? lh : rh) + 1);
+	ASSERT(lh - rh >= -1 && lh - rh <= 1);
+	return l->height;
+}
+
+/*
+ * Many price levels coming and going: one order per level, added at a
+ * random price or cancelled, so levels are inserted into and deleted
+ * from every part of both trees (leaves, one child, two children, the
+ * root), and stops do the same to the stop trees.
+ */
+static void
+test_avl_heights_under_churn(lob_book_t *b)
+{
+	enum { PRICES = 3000, OPS = 40000 };
+	static int id_at[2][PRICES + 1], stop_at[PRICES + 1];
+	unsigned long long rs = 88172645463325252ULL;
+	int i, id = 1, peak = 0;
+
+	memset(id_at, 0, sizeof id_at);
+	memset(stop_at, 0, sizeof stop_at);
+	for (i = 0; i < OPS; i++) {
+		int px, buy, h;
+
+		rs ^= rs << 13;
+		rs ^= rs >> 7;
+		rs ^= rs << 17;
+		px = 1 + (int)(rs % PRICES);
+		buy = px <= PRICES / 2;	/* bids below asks: nothing trades */
+		if ((rs >> 40) % 4 == 0) {
+			/* A stop that no trade elects (there are none). */
+			if (stop_at[px] != 0) {
+				lob_cancel_stop_order(b, stop_at[px]);
+				stop_at[px] = 0;
+			} else {
+				lob_add_stop_order(b, id, !buy, 1, px);
+				stop_at[px] = id++;
+			}
+		} else if (id_at[buy][px] != 0) {
+			lob_cancel_limit_order(b, id_at[buy][px]);
+			id_at[buy][px] = 0;
+		} else {
+			lob_add_limit_order(b, id, buy, 1, px);
+			id_at[buy][px] = id++;
+		}
+		if (i % 97 != 0 && i != OPS - 1)
+			continue;
+		h = check_avl(b->buy_tree, NULL, 0, PRICES + 1);
+		peak = h > peak ? h : peak;
+		(void)check_avl(b->sell_tree, NULL, 0, PRICES + 1);
+		(void)check_avl(b->stop_buy_tree, NULL, 0, PRICES + 1);
+		(void)check_avl(b->stop_sell_tree, NULL, 0, PRICES + 1);
+	}
+	ASSERT(peak >= 8);	/* the trees grew well past a few levels */
+}
+
 static void
 run(const char *name, case_fn fn)
 {
@@ -628,6 +700,7 @@ main(void)
 	RUN(test_emptying_a_tree);
 	RUN(test_remove_root_two_children);
 	RUN(test_avl_rr_rotate);
+	RUN(test_avl_heights_under_churn);
 	RUN(test_market_single_fill);
 	RUN(test_market_multi_fill);
 	RUN(test_market_into_next_limit);
