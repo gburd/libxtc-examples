@@ -48,6 +48,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "xtc.h"
@@ -243,7 +244,7 @@ parse(void *v, void *user)
 	struct shard *s = user;
 	struct hit *h = &s->hit;
 	const char *p = v, *f[6];
-	unsigned long long req_id;
+	char *end;
 	size_t n[6];
 	int i;
 
@@ -251,11 +252,17 @@ parse(void *v, void *user)
 	for (i = 0; i < 6; i++)
 		if ((f[i] = field(&p, &n[i])) == NULL)
 			return h;
-	if (*p != '\0' || n[0] != 16 || n[4] != 3 ||
-	    sscanf(f[0], "%16llx", &req_id) != 1 ||
-	    sscanf(f[4], "%3d", &h->status) != 1)
+	if (*p != '\0' || n[0] != 16 || n[4] != 3)
 		return h;
-	h->req_id = req_id;
+	/* strtoull and strtol rather than sscanf, which builds a stream and
+	 * interprets its format on every call: several times the cost of
+	 * the conversion, paid twice per line. */
+	h->req_id = strtoull(f[0], &end, 16);
+	if (end != f[0] + 16)
+		return h;
+	h->status = (int)strtol(f[4], &end, 10);
+	if (end != f[4] + 3)
+		return h;
 	h->human = n[5] == 3 && memcmp(f[5], "web", 3) == 0;
 	if (!h->human && !(n[5] == 3 && memcmp(f[5], "bot", 3) == 0) &&
 	    !(n[5] == 2 && memcmp(f[5], "lb", 2) == 0))
