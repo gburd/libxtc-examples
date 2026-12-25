@@ -28,9 +28,9 @@ xtc-sim` gives its link line.  In a libxtc build tree, `make check` runs
 both halves (`check-jobq`; a native build makes its own simulation
 library in `jobq-sim/` the first time), and `make check-jobq-sweep
 JOBQ_SEEDS=100000` runs a longer sweep.  20,000 seeds (four shards of
-5,000 from bases 0, 5000, 10000 and 15000) pass, with 92,688 injected
-crashes and 32,194 network cuts (libxtc 2.3 development, 2026-11-22;
-the counts move when the library's own buggify sites change).
+5,000 from bases 0, 5000, 10000 and 15000) pass, with 92,693 injected
+crashes and 32,255 network cuts (libxtc v2026.12.25, 2026-12-25; the
+counts move when the library's own buggify sites change).
 
 ## What deterministic simulation testing is
 
@@ -49,9 +49,9 @@ seed that fails fails the same way every time, on any machine, so you
 can rerun it, add a print, and watch it fail again.
 
 Because a run takes no real time, a seed costs milliseconds: this
-harness runs 300 seeds of a four-loop service, each twice, with 1,421
-injected crashes and 467 network cuts per pass, in about a second.  Hours of simulated failure fit in a
-`make check`.  FoundationDB built its database this way; TigerBeetle
+harness runs 300 seeds of a four-loop service, each twice, with 1,408
+injected crashes and 466 network cuts per pass, in about a second.
+Hours of simulated failure fit in a `make check`.  FoundationDB built its database this way; TigerBeetle
 built its ledger this way.  libxtc runs its own test suite this way
 (`make check-dst`), and `xtc_sim.h` lets you do it to your program.
 
@@ -170,9 +170,9 @@ reached the dangerous states proves little:
 
 ```
 OK: 300 seeds, each run twice and replayed identically
-  nemesis: 654 queue kills, 767 worker kills, 467 network cuts
-  seeds where the queue restarted 207, a lease was granted again 257, the store fenced a stale write 174
-  buggify jq.worker.pause_before_write reached in   452 runs, on in   182
+  nemesis: 639 queue kills, 769 worker kills, 466 network cuts
+  seeds where the queue restarted 208, a lease was granted again 258, the store fenced a stale write 173
+  buggify jq.worker.pause_before_write reached in   452 runs, on in   174
   ...
 ```
 

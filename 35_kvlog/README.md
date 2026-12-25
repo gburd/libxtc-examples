@@ -128,7 +128,7 @@ Two planted bugs prove the harness finds what it is for, the AGENTS.md
 "bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
 without its fsync; `XTC_DST_BUG(2)` creates the log without fsyncing its
 directory.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n`
-and requires a failing seed; both fail at seed 2.
+and requires a failing seed; both fail at seed 1.
 
 ```sh
 make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test
