@@ -115,8 +115,11 @@ found both; they are fixed.
   * `driver.c` -- a self-contained generate-and-process benchmark:
     seeds a resting book, replays a mixed order stream (same order-type
     mix and normal price distribution as the C++ generator), times
-    every order with `xtc_clock_mono`, and reports throughput plus
-    p50/p99/p999 latency from a sorted latency sample.
+    each engine call with `xtc_clock_mono`, and reports throughput plus
+    p50/p99/p999 latency, for the stream and for each kind of order.
+    Only the engine call is timed: the generator draws its random
+    numbers and probes the book for an order to cancel or modify
+    before the clock starts.
   * `test_lob.c` -- unit tests ported from the C++ GoogleTest suite:
     add/cancel/modify, BST + AVL structure, market/limit matching with
     partial fills, and each stop / stop-limit order type; plus targeted
@@ -142,14 +145,27 @@ nix develop --command bash -c 'cd examples/11_lorb && make'
 make test                       # build + run the unit + differential tests
 ./lorb                          # 1,000,000 orders, 11,000 resting, seed 12345
 ./lorb 2000000 11000 42         # n_orders  n_initial  seed
+./lorb 1000000 11000 42 5000    # ... price_sd: about 35,000 price levels
 ```
 
-The driver prints throughput and the latency percentiles:
+The fourth argument is the spread of the generated prices in ticks (the
+standard deviation around the centre; default 50), which sets how many
+price levels the book has: about seven times it.
+
+The driver prints the engine's throughput, the book it ended with, and
+the latency percentiles of the stream and of each kind of order:
 
 ```
-processed 2000000 orders in ... s
+processed 1000000 orders: ... s in the engine, ... s with the generator
+(... more cancels and modifies found no resting order and were not sent)
 throughput: ... orders/s (... M TPS)
-latency ns: mean=...  p50=...  p99=...  p999=...  max=...
+book at the end: ... orders on ... bid, ... ask, and ... stop price levels
+
+latency ns            orders    mean     p50     p99    p999        max
+all                  1000000     ...     ...     ...     ...        ...
+market                   ...     ...     ...     ...     ...        ...
+limit add                ...
+...
 ```
 
 Measured 2026-10 on libxtc 1.55.0-5 (`dac18b60`): ~1.8-2.0 M orders/s
