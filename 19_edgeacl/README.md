@@ -9,7 +9,8 @@ what the gateway does with the answer, and each session can override them.
 
 ```sh
 make 19_edgeacl && ./19_edgeacl            # from a libxtc build tree
-./19_edgeacl -v                            # also: lookups per session
+./19_edgeacl -v                            # also: lookups per session, and the rate
+./19_edgeacl -v 16 200000                  # 16 loops, 200000 lookups per update
 make XTC_BUILD=../../build_unix test       # from this directory
 ```
 
@@ -147,3 +148,27 @@ no lock: libxtc's KNOWN_ISSUES entry "an RCU read-side on a fiber took
 a global lock" (fixed in 2.2) measured an empty bracket at 9.4-10.4 ns
 on one to eight fibers, against 1.9-2.1 us on eight fibers before the
 fix.
+
+To time the lookups, give the program more loops (1 to 16; past four it
+runs two sessions per loop) and more lookups per session per feed
+update (at least 64); `-v` then prints the rate.  Every lookup is still
+checked against the snapshots, so this is the rate of checked lookups:
+the floor lookup in its RCU read-side is about 70% of each one, the
+check and the address generator the rest.
+
+Measured 2026-12-25 on a 2-socket 112-core x86-64 Linux host, turbo
+off, libxtc 2026.12.25, `./edgeacl -v LOOPS 200000` with a core per
+loop, ten runs per point (median; the runs differ by under 0.5%):
+
+| loops | sessions | million checked lookups a second | per loop |
+|---|---|---|---|
+| 1 | 8 | 7.85 | 7.85 |
+| 2 | 8 | 15.7 | 7.83 |
+| 4 | 8 | 31.5 | 7.88 |
+| 8 | 16 | 63.1 | 7.88 |
+| 12 | 24 | 94.6 | 7.88 |
+| 16 | 32 | 126.0 | 7.88 |
+
+The read side scales with the loops, 16.05 times the work on 16, while
+the feed applies its 46 updates and reclaims what it retired: a lookup
+takes no lock, so the loops do not wait on each other or on the feed.

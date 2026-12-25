@@ -54,6 +54,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "xtc.h"
@@ -64,8 +65,10 @@
 #include "xtc_rcu.h"
 #include "xtc_sync.h"
 
-#define N_LOOPS 4
-#define N_SESSIONS 8
+#define N_LOOPS 4    /* the default; argv may ask for 1..MAX_LOOPS */
+#define N_SESSIONS 8 /* at least; two per loop past four loops */
+#define MAX_LOOPS 16
+#define MAX_SESSIONS (2 * MAX_LOOPS)
 #define N_PARTNER 2 /* the last two sessions */
 #define N_BLOCKS 48 /* the address plan: 10.0/16 .. 10.47/16 */
 #define N_FEED 48   /* at most this many feed updates */
@@ -484,7 +487,10 @@ struct session {
 	int mode_after_lower;
 };
 
-static struct session sessions[N_SESSIONS];
+static struct session sessions[MAX_SESSIONS];
+static int n_loops = N_LOOPS, n_sessions = N_SESSIONS;
+static long overlap = OVERLAP; /* argv may raise it, to time the lookups */
+static int64_t feed_ns;        /* how long the feed ran */
 static xtc_barrier_t *barrier;
 static uint32_t v_started, v_done; /* feed versions, xtc_atomic */
 static int feed_done;              /* xtc_atomic */
@@ -598,18 +604,18 @@ session_proc(void *arg)
 static void
 feed_wait_for_readers(void)
 {
-	int64_t mark[N_SESSIONS];
+	int64_t mark[MAX_SESSIONS];
 	int i, behind;
 
-	for (i = 0; i < N_SESSIONS; i++)
+	for (i = 0; i < n_sessions; i++)
 		mark[i] =
 		    xtc_atomic_load_i64(&sessions[i].progress, xtc_mo_acquire);
 	do {
 		(void)xtc_proc_sleep(FEED_POLL_NS);
 		behind = 0;
-		for (i = 0; i < N_SESSIONS; i++)
+		for (i = 0; i < n_sessions; i++)
 			if (xtc_atomic_load_i64(&sessions[i].progress,
-			        xtc_mo_acquire) < mark[i] + OVERLAP)
+			        xtc_mo_acquire) < mark[i] + overlap)
 				behind = 1;
 	} while (behind);
 }
@@ -626,10 +632,12 @@ static void
 feed_proc(void *arg)
 {
 	struct range r = { ip4(10, 1, 0, 0), ip4(10, 1, 255, 255), "DE", DENY };
+	int64_t t0;
 	int i;
 
 	(void)arg;
 	(void)xtc_barrier_wait(barrier); /* 1 */
+	t0 = xtc_clock_mono();
 	for (i = 0; i < n_feed; i++) {
 		xtc_atomic_store_u32(&v_started, (uint32_t)i + 1,
 		    xtc_mo_release);
@@ -640,6 +648,7 @@ feed_proc(void *arg)
 			xtc_rcu_synchronize();
 		feed_wait_for_readers();
 	}
+	feed_ns = xtc_clock_mono() - t0;
 	xtc_atomic_store_i32(&feed_done, 1, xtc_mo_release);
 	(void)xtc_barrier_wait(barrier); /* 2 */
 	(void)xtc_barrier_wait(barrier); /* 3 */
@@ -718,7 +727,7 @@ static void
 report_batch(int b, const struct snap *frozen)
 {
 	const struct session *pub = &sessions[0];
-	const struct session *par = &sessions[N_SESSIONS - 1];
+	const struct session *par = &sessions[n_sessions - 1];
 	char ip[16], what[48];
 	int i, j;
 
@@ -728,7 +737,7 @@ report_batch(int b, const struct snap *frozen)
 		printf("  %-13s in %-22s public: %-5s  partner: %s\n",
 		    ipstr(ip, sizeof ip, script_ip[i]), what,
 		    verdict_name[pub->v[b][i]], verdict_name[par->v[b][i]]);
-		for (j = 0; j < N_SESSIONS; j++) {
+		for (j = 0; j < n_sessions; j++) {
 			const struct session *s = &sessions[j];
 			check(answer_eq(&s->a[b][i], &want),
 			    "scripted lookup matches the frozen table");
@@ -747,22 +756,28 @@ report(int verbose)
 	struct snap after_ops = snaps[n_feed];
 	struct op deny = { OP_SET,
 		{ ip4(10, 1, 0, 0), ip4(10, 1, 255, 255), "DE", DENY } };
-	long bad = 0;
+	long bad = 0, during = 0;
 	int i;
 
 	snap_apply(&after_ops, &deny);
 	printf("edgeacl: %d loops, %d sessions (%d partner), %d ranges, "
 	       "a feed of %d updates\n",
-	    N_LOOPS, N_SESSIONS, N_PARTNER, n_initial, n_feed);
-	for (i = 0; i < N_SESSIONS; i++) {
+	    n_loops, n_sessions, N_PARTNER, n_initial, n_feed);
+	for (i = 0; i < n_sessions; i++) {
 		bad += sessions[i].bad;
-		check(sessions[i].during_feed >= (long)(n_feed - 1) * OVERLAP,
+		during += sessions[i].during_feed;
+		check(sessions[i].during_feed >= (long)(n_feed - 1) * overlap,
 		    "lookups overlapped every feed update");
 		if (verbose)
 			printf("  session %d: %ld live lookups, %ld during the "
 			       "feed\n",
 			    i, sessions[i].live, sessions[i].during_feed);
 	}
+	if (verbose)
+		printf("  %ld checked lookups in %.1f ms of feed: %.2f million "
+		       "a second\n",
+		    during, (double)feed_ns / 1e6,
+		    (double)during * 1e3 / (double)feed_ns);
 	printf("live feed: %d updates applied while the sessions looked up "
 	       "addresses; %ld inconsistent answers\n",
 	    n_feed, bad);
@@ -789,11 +804,11 @@ report(int verbose)
 	    "SET LOCAL rolled back");
 	printf("partner: edge.mode=enforce from source user: rc %d, mode "
 	       "stays %s (source %s)\n",
-	    sessions[N_SESSIONS - 1].lower_rc,
-	    mode_labels[sessions[N_SESSIONS - 1].mode_after_lower],
-	    sessions[N_SESSIONS - 1].mode_src == XTC_CFG_SRC_CLIENT ? "client" :
+	    sessions[n_sessions - 1].lower_rc,
+	    mode_labels[sessions[n_sessions - 1].mode_after_lower],
+	    sessions[n_sessions - 1].mode_src == XTC_CFG_SRC_CLIENT ? "client" :
 	                                                              "other");
-	for (i = N_SESSIONS - N_PARTNER; i < N_SESSIONS; i++)
+	for (i = n_sessions - N_PARTNER; i < n_sessions; i++)
 		check(sessions[i].mode_after_lower == MODE_AUDIT &&
 		        sessions[i].mode_src == XTC_CFG_SRC_CLIENT,
 		    "lower-ranked source ignored");
@@ -807,15 +822,15 @@ setup(void)
 
 	if (settings_init() != 0 || xtc_rcu_init() != XTC_OK ||
 	    xtc_cskip_create(key_cmp, &table) != XTC_OK ||
-	    xtc_barrier_create(N_SESSIONS + 1, NULL, &barrier) != XTC_OK)
+	    xtc_barrier_create(n_sessions + 1, NULL, &barrier) != XTC_OK)
 		return -1;
 	for (i = 0; i < n_initial; i++)
 		if (table_put(&initial[i]) != XTC_OK)
 			return -1;
-	for (i = 0; i < N_SESSIONS; i++) {
+	for (i = 0; i < n_sessions; i++) {
 		struct session *s = &sessions[i];
 		s->id = i;
-		s->partner = i >= N_SESSIONS - N_PARTNER;
+		s->partner = i >= n_sessions - N_PARTNER;
 		s->rng = 0xac10000ULL + (uint64_t)i;
 		if (xtc_cfg_session_create(&s->cfg) != XTC_OK)
 			return -1;
@@ -832,7 +847,7 @@ teardown(void)
 {
 	int i;
 
-	for (i = 0; i < N_SESSIONS; i++)
+	for (i = 0; i < n_sessions; i++)
 		xtc_cfg_session_destroy(sessions[i].cfg);
 	table_free();
 	xtc_rcu_fini(); /* runs every retired record's free */
@@ -845,30 +860,42 @@ int
 main(int argc, char **argv)
 {
 	xtc_exec_t *exec = NULL;
-	int i, verbose = 0;
+	int i, verbose = 0, arg = 1;
 
-	if (argc > 1 && strcmp(argv[1], "-v") == 0) {
+	if (argc > arg && strcmp(argv[arg], "-v") == 0) {
 		verbose = 1;
-	} else if (argc > 1) {
+		arg++;
+	}
+	/* To time the lookups: more loops, and more lookups per update. */
+	if (argc > arg && atoi(argv[arg]) >= 1 && atoi(argv[arg]) <= MAX_LOOPS)
+		n_loops = atoi(argv[arg++]);
+	if (argc > arg && atol(argv[arg]) >= OVERLAP)
+		overlap = atol(argv[arg++]);
+	if (argc > arg) {
 		printf(
-		    "usage: %s [-v]\n"
+		    "usage: %s [-v] [LOOPS [LOOKUPS]]\n"
 		    "Serves IP access lookups from %d sessions on %d loops while "
 		    "a feed rewrites the range table (xtc_cskip + xtc_rcu), "
 		    "with per-session settings (xtc_cfg); exits 0 iff every "
-		    "answer matches the table.  -v prints lookup counts.\n",
-		    argv[0], N_SESSIONS, N_LOOPS);
-		return strcmp(argv[1], "--help") == 0 ? 0 : 2;
+		    "answer matches the table.  -v prints lookup counts and "
+		    "the rate.  LOOPS is 1..%d (two sessions per loop past "
+		    "four); LOOKUPS, at least %d, is how many each session "
+		    "makes per feed update.\n",
+		    argv[0], N_SESSIONS, N_LOOPS, MAX_LOOPS, OVERLAP);
+		return strcmp(argv[arg], "--help") == 0 ? 0 : 2;
 	}
+	if (n_loops > N_LOOPS)
+		n_sessions = 2 * n_loops;
 
 	build_script();
 	script_init();
 	if (setup() != 0 || xtc_exec_create(&(xtc_exec_opts_t){
-	    .size = sizeof(xtc_exec_opts_t), .n_loops = N_LOOPS }, &exec) != XTC_OK) {
+	    .size = sizeof(xtc_exec_opts_t), .n_loops = n_loops }, &exec) != XTC_OK) {
 		fprintf(stderr, "edgeacl: setup failed\n");
 		return 1;
 	}
-	for (i = 0; i < N_SESSIONS; i++)
-		if (xtc_proc_spawn(xtc_exec_loop(exec, i % N_LOOPS),
+	for (i = 0; i < n_sessions; i++)
+		if (xtc_proc_spawn(xtc_exec_loop(exec, i % n_loops),
 		        session_proc, &sessions[i], NULL, NULL) != XTC_OK)
 			return 1;
 	if (xtc_proc_spawn(xtc_exec_loop(exec, 0), feed_proc, NULL, NULL,

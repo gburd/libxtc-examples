@@ -19,6 +19,12 @@ test: edgeacl
 	./edgeacl > edgeacl.out
 	diff -u expected.txt edgeacl.out
 	./edgeacl --help >/dev/null
+	./edgeacl 1 >/dev/null
+	./edgeacl -v 6 640 > edgeacl.out
+	grep -q '^edgeacl: 6 loops, 12 sessions' edgeacl.out
+	grep -q 'million a second' edgeacl.out
+	@if ./edgeacl 17 >/dev/null 2>&1; then exit 1; fi
+	@if ./edgeacl 4 63 >/dev/null 2>&1; then exit 1; fi
 	@rm -f edgeacl.out
 
 clean:
