@@ -238,19 +238,18 @@ read_typed(backend_state_t *st, uint8_t *out_type,
 	return 0;
 }
 
-/* Write a typed message: [type][int32 len = 4 + plen][payload]. */
-static int
-write_typed(backend_state_t *st, uint8_t type,
-            const void *payload, uint32_t plen)
+/* Append a typed message, [type][int32 len = 4 + plen][payload], to the
+ * reply being built at `p`, and return the byte after it.  A reply is
+ * several messages and goes out in one write_full: a send per header
+ * and per payload would be eight system calls for one query, and with
+ * TCP_NODELAY eight segments. */
+static uint8_t *
+put_typed(uint8_t *p, uint8_t type, const void *payload, uint32_t plen)
 {
-	uint8_t hdr[5];
-	hdr[0] = type;
-	put_u32(hdr + 1, plen + 4);
-	if (write_full(st, hdr, sizeof hdr) < 0)
-		return -1;
-	if (plen > 0 && write_full(st, payload, plen) < 0)
-		return -1;
-	return 0;
+	*p++ = type;
+	put_u32(p, plen + 4);
+	memcpy(p + 4, payload, plen);
+	return p + 4 + plen;
 }
 
 /* -------------------------------------------------------------------
@@ -262,6 +261,7 @@ write_typed(backend_state_t *st, uint8_t type,
 static int
 send_startup_reply(backend_state_t *st)
 {
+	uint8_t out[128], *p = out;   /* the reply is 87 bytes */
 	uint8_t auth[4];
 	uint8_t keydata[8];
 	uint8_t rfq = 'I';   /* idle, not in a transaction */
@@ -270,24 +270,18 @@ send_startup_reply(backend_state_t *st)
 	static const char ps_enc[] = "client_encoding\0UTF8";
 
 	put_u32(auth, 0);   /* AuthenticationOk */
-	if (write_typed(st, 'R', auth, sizeof auth) < 0)
-		return -1;
-
-	if (write_typed(st, 'S', ps_ver, (uint32_t)sizeof ps_ver) < 0)
-		return -1;
-	if (write_typed(st, 'S', ps_enc, (uint32_t)sizeof ps_enc) < 0)
-		return -1;
+	p = put_typed(p, 'R', auth, sizeof auth);
+	p = put_typed(p, 'S', ps_ver, (uint32_t)sizeof ps_ver);
+	p = put_typed(p, 'S', ps_enc, (uint32_t)sizeof ps_enc);
 
 	/* BackendKeyData: int32 pid + int32 secret key.  Values are
 	 * cosmetic in the mock. */
 	put_u32(keydata, 4242);
 	put_u32(keydata + 4, 0xC0FFEEu);
-	if (write_typed(st, 'K', keydata, sizeof keydata) < 0)
-		return -1;
+	p = put_typed(p, 'K', keydata, sizeof keydata);
 
-	if (write_typed(st, 'Z', &rfq, 1) < 0)
-		return -1;
-	return 0;
+	p = put_typed(p, 'Z', &rfq, 1);
+	return write_full(st, out, (size_t)(p - out));
 }
 
 /* Respond to any Query with a single-column, single-row "1":
@@ -299,7 +293,8 @@ send_startup_reply(backend_state_t *st)
 static int
 send_select_1(backend_state_t *st)
 {
-	uint8_t buf[128];
+	uint8_t out[128], *p = out;   /* the reply is 66 bytes */
+	uint8_t buf[64];
 	size_t off;
 	uint8_t rfq = 'I';
 
@@ -318,8 +313,7 @@ send_select_1(backend_state_t *st)
 	put_u16(buf + off, 4); off += 2;      /* typlen */
 	put_u32(buf + off, 0xffffffffu); off += 4;  /* typmod = -1 */
 	put_u16(buf + off, 0); off += 2;      /* format: text */
-	if (write_typed(st, 'T', buf, (uint32_t)off) < 0)
-		return -1;
+	p = put_typed(p, 'T', buf, (uint32_t)off);
 
 	/* --- DataRow (D) ---
 	 * int16 column count = 1, then per column:
@@ -328,16 +322,13 @@ send_select_1(backend_state_t *st)
 	put_u16(buf + off, 1); off += 2;
 	put_u32(buf + off, 1); off += 4;      /* one byte of value */
 	buf[off++] = '1';
-	if (write_typed(st, 'D', buf, (uint32_t)off) < 0)
-		return -1;
+	p = put_typed(p, 'D', buf, (uint32_t)off);
 
 	/* --- CommandComplete (C) --- tag string, NUL-terminated. */
-	if (write_typed(st, 'C', "SELECT 1", (uint32_t)sizeof "SELECT 1") < 0)
-		return -1;
+	p = put_typed(p, 'C', "SELECT 1", (uint32_t)sizeof "SELECT 1");
 
-	if (write_typed(st, 'Z', &rfq, 1) < 0)
-		return -1;
-	return 0;
+	p = put_typed(p, 'Z', &rfq, 1);
+	return write_full(st, out, (size_t)(p - out));
 }
 
 /* -------------------------------------------------------------------
