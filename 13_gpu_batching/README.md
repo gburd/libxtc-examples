@@ -74,7 +74,10 @@ feeds both concurrently -- both GPUs busy at once.
 - `--tiles=N` tiles per axis, 1..16, NxN total (default 4).  A tile
   (width/tiles by height/tiles) holds at most 4096 pixels (64x64), so a
   512x512 image needs at least `--tiles=8`.
-- `--maxiter=N` escape-iteration cap, at least 1 (default 256)
+- `--maxiter=N` escape-iteration cap, 1..1024 (default 256).  Each pass
+  recomputes its pixels from zero, so run time grows with the square of
+  the cap: the default image takes about a second at 1024 on the fake
+  backend.
 - `--self-test` deterministic fake-backend checks, no GPU required
 - `--help`
 

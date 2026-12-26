@@ -80,6 +80,13 @@ struct tile {
  * Smaller => more passes for deep tiles => more continuous-batching churn. */
 #define PASS_ITERS 32
 
+/* The largest --maxiter.  A pass recomputes its pixels from zero (see
+ * fake_compute_pass), so a run's time grows with the square of maxiter.
+ * At this cap the fake backend takes about a second for the default
+ * image and sixteen times that for the largest one (16x16 tiles of
+ * 64x64 pixels). */
+#define MAXITER_MAX 1024
+
 /* ---------------------------------------------------------------------- */
 /* Scalar reference Mandelbrot (ground truth for the self-test checksum).  */
 /* ---------------------------------------------------------------------- */
@@ -1026,7 +1033,9 @@ main(int argc, char **argv)
 "  --width=N --height=N    image size in pixels (default 256x256)\n"
 "  --tiles=N               tiles per axis, 1..16 (NxN tiles total; default\n"
 "                          4); a tile is at most 4096 pixels (64x64)\n"
-"  --maxiter=N             escape-iteration cap, at least 1 (default 256)\n"
+"  --maxiter=N             escape-iteration cap, 1..1024 (default 256); run\n"
+"                          time grows with its square, and the default\n"
+"                          image takes about a second at 1024 (fake)\n"
 "  --self-test             deterministic fake-backend checks, no GPU\n"
 "  --help                  this message\n"
 "Build the opencl backend with XTC_WITH_OPENCL=1 (links -lOpenCL).\n"
@@ -1064,10 +1073,11 @@ main(int argc, char **argv)
 	/* The tile table and each tile's pixel buffer are fixed arrays.
 	 * Written as divisions so a huge argument cannot overflow. */
 	if (tiles < 1 || tiles > MAX_TILES / tiles || w < tiles || h < tiles ||
-	    w / tiles > TILE_PX_MAX / (h / tiles) || maxiter < 1) {
+	    w / tiles > TILE_PX_MAX / (h / tiles) || maxiter < 1 ||
+	    maxiter > MAXITER_MAX) {
 		fprintf(stderr, "--tiles must be 1..16, a tile (width/tiles by "
-		    "height/tiles) 1..%d pixels, --maxiter at least 1\n",
-		    TILE_PX_MAX);
+		    "height/tiles) 1..%d pixels, --maxiter 1..%d\n",
+		    TILE_PX_MAX, MAXITER_MAX);
 		return 2;
 	}
 	d = demo_new(continuous, devices, w, h, tiles, maxiter);

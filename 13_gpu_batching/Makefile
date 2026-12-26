@@ -28,8 +28,8 @@ test: mandel
 	./mandel --help >/dev/null
 	@if ./mandel --backend=bogus >/dev/null 2>&1; then exit 1; fi
 	@if ./mandel --devices=9 >/dev/null 2>&1; then exit 1; fi
-	@for a in --tiles=17 --tiles=0 --tiles=x --maxiter=0 --width=0 \
-	    '--width=512 --height=512'; do \
+	@for a in --tiles=17 --tiles=0 --tiles=x --maxiter=0 --maxiter=1025 \
+	    --width=0 --height=0 '--width=512 --height=512'; do \
 		./mandel $$a >/dev/null 2>&1; \
 		[ $$? = 2 ] || { echo "mandel $$a: not refused"; exit 1; }; \
 	done
