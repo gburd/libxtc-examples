@@ -1091,14 +1091,25 @@ cmd_lookup(const char *name, size_t len)
 	return NULL;
 }
 
+/*
+ * The latency histogram (INFO cmd_latency_p50_ns / _p99_ns, the metrics
+ * log line) is fed by a sample: one command in CMD_TIME_EVERY.  Timing
+ * a command takes two clock reads and a histogram update, 7% of the
+ * server's CPU when a client pipelines, and the quantiles need no more
+ * than a sample.  The period is odd so that it does not fall in step
+ * with a client that repeats a pipeline of 2, 4, 8, ... commands.
+ */
+#define CMD_TIME_EVERY 17
+static XTC_THREAD_LOCAL unsigned cmd_seq;
+
 int
 cmd_execute(cmd_ctx_t *ctx)
 {
 	const cmd_entry_t *e;
 	const char *name;
 	size_t len;
-	int64_t t0;
-	int rc;
+	int64_t t0 = 0;
+	int rc, timed;
 
 	if (ctx->argc < 1) {
 		resp_write_error(ctx->out, "empty command");
@@ -1127,11 +1138,15 @@ cmd_execute(cmd_ctx_t *ctx)
 		return -1;
 	}
 
-	t0 = xtc_now_ns();
+	/* Count every command, time one in CMD_TIME_EVERY (per thread). */
+	timed = rexis_stat_cmd_latency != NULL &&
+	    cmd_seq++ % CMD_TIME_EVERY == 0;
+	if (timed)
+		t0 = xtc_now_ns();
 	rc = e->handler(ctx);
 	if (rexis_stat_cmd_total != NULL)
 		xtc_counter_inc(rexis_stat_cmd_total);
-	if (rexis_stat_cmd_latency != NULL)
+	if (timed)
 		xtc_hist_record(rexis_stat_cmd_latency, xtc_now_ns() - t0);
 	return rc;
 }

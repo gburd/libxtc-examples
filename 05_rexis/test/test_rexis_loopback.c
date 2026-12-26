@@ -335,11 +335,19 @@ test_info(const MunitParameter p[], void *d)
 {
 	int fd;
 	char cmd[128], resp[2048];
-	int n;
+	const char *stat;
+	int n, i;
 	(void)p; (void)d;
 
 	fd = connect_server();
 	munit_assert_int(fd, >=, 0);
+
+	/* Commands for INFO's Commandstats to report. */
+	for (i = 0; i < 100; i++) {
+		n = build_cmd(cmd, sizeof cmd, 3, "SET", "info:key", "value");
+		munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp,
+		    sizeof resp), >, 0);
+	}
 
 	n = build_cmd(cmd, sizeof cmd, 1, "INFO");
 	munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp, sizeof resp), >, 0);
@@ -347,6 +355,14 @@ test_info(const MunitParameter p[], void *d)
 	/* Should return a bulk string with server info */
 	munit_assert_true(resp[0] == '$');
 	munit_assert_ptr_not_null(strstr(resp, "redis_version"));
+
+	/* Every command is counted.  The latency quantiles come from a
+	 * sample of them (cmd.c CMD_TIME_EVERY), and 100 commands are
+	 * enough for the sample to hold some. */
+	munit_assert_ptr_not_null(strstr(resp, "\r\ncmd_total:100\r\n"));
+	stat = strstr(resp, "cmd_latency_p50_ns:");
+	munit_assert_ptr_not_null(stat);
+	munit_assert_long(atol(strchr(stat, ':') + 1), >, 0);
 
 	close(fd);
 	return MUNIT_OK;
