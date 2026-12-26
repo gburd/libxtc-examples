@@ -8,21 +8,30 @@
  *
  *	One coordinator proc owns the whole committed-offset table.
  *	All commits and fetches arrive as mailbox messages and are
- *	handled one at a time, so the table is touched by a single
+ *	handled in arrival order, so the table is touched by a single
  *	thread of control and needs no lock.  COMMIT upserts the offset
  *	for a (group, topic, partition) key; FETCH returns it (or
  *	reports that none is committed yet).
+ *
+ *	Commits are group-committed, as a partition's produces are: the
+ *	COMMITs queued behind the one in hand are appended with it, ONE
+ *	fdatasync makes them all durable, and only then are they made
+ *	visible and acked.
  */
 
 #include "group.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
+#include "xtc_atomic.h"
 #include "xtc_proc.h"
 #include "partition.h"        /* plog_* for durable offset commits */
 
 #define GRP_MAX_ENTRIES  1024
+#define GRP_BATCH        64     /* commits per fdatasync */
 
 /* On-disk key layout for a committed offset: fixed group/topic name
  * fields plus the partition, so replay reconstructs the entry exactly
@@ -103,10 +112,10 @@ grp_count(const struct grp_entry *tab)
 	return n;
 }
 
-/* Append one committed offset to the durable log and fdatasync it.
- * Returns 0, or -1 if it could not be made durable. */
+/* Append one committed offset to the durable log.  Returns 0, or -1 if
+ * the log refused it.  Not durable until the log is synced. */
 static int
-grp_persist(plog_t *log, const struct grp_req *req)
+grp_append(plog_t *log, const struct grp_req *req)
 {
 	uint8_t key[GRP_KEY_LEN];
 	uint8_t val[GRP_VAL_LEN];
@@ -131,9 +140,7 @@ grp_persist(plog_t *log, const struct grp_req *req)
 		val[i] = (uint8_t)((o >> (8 * i)) & 0xff);
 	rec.key = key; rec.key_len = GRP_KEY_LEN;
 	rec.value = val; rec.value_len = GRP_VAL_LEN;
-	if (plog_append(log, &rec) < 0)
-		return -1;
-	return plog_sync(log);
+	return plog_append(log, &rec) < 0 ? -1 : 0;
 }
 
 /* Replay the durable log into the in-memory table (commit order =
@@ -176,15 +183,34 @@ grp_replay(plog_t *log, struct grp_entry *tab)
 	}
 }
 
+/* Take the next request from the mailbox, waiting up to timeout_ns
+ * (-1: for ever).  Returns 1, or 0 when none came. */
+static int
+grp_recv(struct grp_req *req, int64_t timeout_ns)
+{
+	void *msg;
+	size_t mlen;
+
+	for (;;) {
+		if (xtc_recv(&msg, &mlen, timeout_ns) != XTC_OK || msg == NULL)
+			return 0;
+		if (mlen >= sizeof *req) {
+			memcpy(req, msg, sizeof *req);
+			xtc_free(msg);
+			return 1;
+		}
+		xtc_free(msg);                  /* not a request: skip it */
+	}
+}
+
 static void
 coordinator_proc(void *arg)
 {
 	struct coord_arg *ca = arg;
+	struct grp_req reqs[GRP_BATCH];
 	struct grp_entry *tab;
 	plog_t *log = NULL;
-	void *msg;
-	size_t mlen;
-	int has_dir;
+	int has_dir, held = 0;
 
 	tab = calloc(GRP_MAX_ENTRIES, sizeof *tab);
 	if (tab == NULL) {
@@ -201,52 +227,75 @@ coordinator_proc(void *arg)
 	free(ca);
 
 	for (;;) {
-		struct grp_req req;
 		struct grp_reply rep;
+		int nb = 1, room, i, ok;
 
-		if (xtc_recv(&msg, &mlen, -1) != XTC_OK || msg == NULL)
+		/* reqs[0] is the next request: the one the last batch read
+		 * past its end, or a new one. */
+		if (!held && !grp_recv(&reqs[0], -1))
 			break;
-		if (mlen < sizeof req) { xtc_free(msg); continue; }
-		memcpy(&req, msg, sizeof req);
-		xtc_free(msg);
+		held = 0;
+		memset(&rep, 0, sizeof rep);
+		rep.tag = reqs[0].tag;
 
-		if (req.op == GRP_SHUTDOWN) {
-			memset(&rep, 0, sizeof rep);
-			rep.tag = req.tag; rep.ok = 1;
-			(void)xtc_send(req.reply, &rep, sizeof rep);
+		if (reqs[0].op == GRP_SHUTDOWN) {
+			rep.ok = 1;
+			(void)xtc_send(reqs[0].reply, &rep, sizeof rep);
 			break;
 		}
-
-		memset(&rep, 0, sizeof rep);
-		rep.tag = req.tag;
-
-		if (req.op == GRP_COMMIT) {
-			/* Durable first, then visible; the ack follows both. */
-			if ((has_dir && log == NULL) ||
-			    (!grp_find(tab, req.group, req.topic,
-			    req.partition, NULL) &&
-			    grp_count(tab) == GRP_MAX_ENTRIES) ||
-			    grp_persist(log, &req) != 0 ||
-			    grp_upsert(tab, req.group, req.topic,
-			    req.partition, req.offset) != 0) {
-				rep.ok = 0;          /* full or not durable */
-				(void)xtc_send(req.reply, &rep, sizeof rep);
-				continue;
-			}
-			rep.ok = 1;
-			rep.offset = req.offset;
-			(void)xtc_send(req.reply, &rep, sizeof rep);
-		} else if (req.op == GRP_FETCH) {
+		if (reqs[0].op == GRP_FETCH) {
 			uint64_t off = 0;
 			rep.ok = 1;
-			rep.found = grp_find(tab, req.group, req.topic,
-			    req.partition, &off);
+			rep.found = grp_find(tab, reqs[0].group, reqs[0].topic,
+			    reqs[0].partition, &off);
 			rep.offset = rep.found ? off : 0;
-			(void)xtc_send(req.reply, &rep, sizeof rep);
-		} else {
-			rep.ok = 0;
-			(void)xtc_send(req.reply, &rep, sizeof rep);
+			(void)xtc_send(reqs[0].reply, &rep, sizeof rep);
+			continue;
 		}
+		if (reqs[0].op != GRP_COMMIT) {
+			(void)xtc_send(reqs[0].reply, &rep, sizeof rep);
+			continue;
+		}
+
+		/* Gather the COMMITs already queued behind this one, stopping
+		 * at the first request of another kind (it is answered after
+		 * the batch, in its turn) and never taking more than the
+		 * table has room for, so that no commit of a batch can be
+		 * refused for a full table after it was made durable.
+		 * shortcut: every commit counts as a new key, so a table
+		 * within GRP_BATCH of full syncs smaller groups (each commit
+		 * by itself when full); count the new keys, or batch only
+		 * known ones, if a nearly full table must stay fast. */
+		room = GRP_MAX_ENTRIES - grp_count(tab);
+		while (nb < GRP_BATCH && nb < room && grp_recv(&reqs[nb], 0)) {
+			if (reqs[nb].op != GRP_COMMIT) {
+				held = 1;
+				break;
+			}
+			nb++;
+		}
+
+		/* Durable first, then visible; the acks follow both.  A lone
+		 * commit of a new key is refused when the table is full. */
+		ok = !(has_dir && log == NULL) && !(room == 0 &&
+		    !grp_find(tab, reqs[0].group, reqs[0].topic,
+		    reqs[0].partition, NULL));
+		for (i = 0; ok && i < nb; i++)
+			ok = grp_append(log, &reqs[i]) == 0;
+		if (ok && log != NULL)
+			ok = plog_sync(log) == 0;
+		for (i = 0; i < nb; i++) {
+			memset(&rep, 0, sizeof rep);
+			rep.tag = reqs[i].tag;
+			rep.ok = ok && grp_upsert(tab, reqs[i].group,
+			    reqs[i].topic, reqs[i].partition,
+			    reqs[i].offset) == 0;
+			if (rep.ok)
+				rep.offset = reqs[i].offset;
+			(void)xtc_send(reqs[i].reply, &rep, sizeof rep);
+		}
+		if (held)
+			reqs[0] = reqs[nb];
 	}
 
 	if (log != NULL)
@@ -286,6 +335,7 @@ group_coordinator_spawn_ex(xtc_loop_t *loop, const char *dir, xtc_pid_t *out)
 struct grp_test_state {
 	int        result;
 	xtc_pid_t  coord;
+	int        acked;        /* commits acked (group_batch_selftest) */
 };
 
 static int
@@ -478,4 +528,218 @@ group_persist_selftest(const char *dir)
 		return rc;
 	/* A fresh coordinator over the same dir must replay the offsets. */
 	return grp_persist_phase(dir, 1);
+}
+
+/* ---- group-commit self-test ---- */
+
+#define GRP_BATCH_N  32
+
+static int g_grp_syncs;
+
+/* Stands in for the data sync: it gives up the loop, as a sync does,
+ * and counts once it is back, so a client that holds an ack can tell
+ * whether the sync behind it is over.  No real fdatasync: the test
+ * commits a thousand keys one at a time to fill the table. */
+static int
+grp_count_sync(int fd)
+{
+	(void)fd;
+	xtc_yield();
+	xtc_atomic_fetch_add_i32(&g_grp_syncs, 1, xtc_mo_seq_cst);
+	return 0;
+}
+
+/* Queue one COMMIT of (group, partition 0) = offset, tagged `tag`. */
+static int
+grp_queue(xtc_pid_t coord, const char *group, uint32_t tag, uint64_t offset)
+{
+	struct grp_req req;
+
+	memset(&req, 0, sizeof req);
+	req.op = GRP_COMMIT;
+	req.reply = xtc_self();
+	req.tag = tag;
+	req.offset = offset;
+	strcpy(req.topic, "t");
+	strncpy(req.group, group, sizeof req.group - 1);
+	return xtc_send(coord, &req, sizeof req) == XTC_OK ? 0 : -1;
+}
+
+/* Wait for the reply carrying `tag` (replies arrive in request order)
+ * and check that the commit was acked (want 1) or refused (want 0). */
+static int
+grp_await(struct grp_test_state *st, uint32_t tag, int want)
+{
+	struct grp_reply rep;
+	void *msg;
+	size_t mlen;
+
+	memset(&rep, 0, sizeof rep);
+	if (xtc_recv(&msg, &mlen, 2000LL * 1000000) != XTC_OK || msg == NULL)
+		return -1;
+	if (mlen >= sizeof rep)
+		memcpy(&rep, msg, sizeof rep);
+	xtc_free(msg);
+	if (mlen < sizeof rep || rep.tag != tag || rep.ok != want)
+		return -1;
+	st->acked += rep.ok;
+	return 0;
+}
+
+static void
+grp_batch_client(void *arg)
+{
+	struct grp_test_state *st = arg;
+	struct grp_req req;
+	struct grp_reply rep;
+	char name[KAKA_GROUP_NAME_MAX];
+	void *msg;
+	size_t mlen;
+	int i, s0, free_keys = GRP_MAX_ENTRIES - GRP_BATCH_N - 1;
+
+	memset(&req, 0, sizeof req);
+	req.reply = xtc_self();
+	strcpy(req.topic, "t");
+
+	/* 1. The first commit of GRP_BATCH_N keys, one at a time. */
+	for (i = 0; i < GRP_BATCH_N; i++) {
+		snprintf(name, sizeof name, "g%d", i);
+		if (grp_queue(st->coord, name, 1, 1) != 0 ||
+		    grp_await(st, 1, 1) != 0) { st->result = 1; goto done; }
+	}
+
+	/* 2. A commit of each of them, queued together before the
+	 *    coordinator runs: all are acked, none before a sync has
+	 *    returned, and they share syncs.  A FETCH round trip first:
+	 *    its reply follows everything the coordinator did for the
+	 *    commits above, so the sync count read after it is settled. */
+	req.op = GRP_FETCH;
+	strcpy(req.group, "g0");
+	req.tag = 2;
+	if (grp_call(st->coord, &req, &rep) != 0 || !rep.found) {
+		st->result = 2; goto done;
+	}
+	s0 = xtc_atomic_load_i32(&g_grp_syncs, xtc_mo_seq_cst);
+	for (i = 0; i < GRP_BATCH_N; i++) {
+		snprintf(name, sizeof name, "g%d", i);
+		if (grp_queue(st->coord, name, 10 + (uint32_t)i,
+		    1000 + (uint64_t)i) != 0) { st->result = 2; goto done; }
+	}
+	for (i = 0; i < GRP_BATCH_N; i++) {
+		if (grp_await(st, 10 + (uint32_t)i, 1) != 0) {
+			st->result = 2; goto done;
+		}
+		if (xtc_atomic_load_i32(&g_grp_syncs, xtc_mo_seq_cst) == s0) {
+			st->result = 9; goto done;      /* acked, not synced */
+		}
+	}
+	if (xtc_atomic_load_i32(&g_grp_syncs, xtc_mo_seq_cst) - s0 > 2) {
+		st->result = 3; goto done;
+	}
+
+	/* 3. Each offset is the one its own commit carried. */
+	req.op = GRP_FETCH;
+	for (i = 0; i < GRP_BATCH_N; i++) {
+		snprintf(req.group, sizeof req.group, "g%d", i);
+		req.tag = 100 + (uint32_t)i;
+		if (grp_call(st->coord, &req, &rep) != 0 || !rep.found ||
+		    rep.offset != 1000 + (uint64_t)i) {
+			st->result = 4; goto done;
+		}
+	}
+
+	/* 4. Arrival order holds across a batch: COMMIT 5, FETCH, COMMIT 9
+	 *    queued together; the FETCH sees 5, a later one sees 9. */
+	memset(req.group, 0, sizeof req.group);
+	strcpy(req.group, "order");
+	req.tag = 202;
+	if (grp_queue(st->coord, "order", 201, 5) != 0 ||
+	    xtc_send(st->coord, &req, sizeof req) != XTC_OK ||
+	    grp_queue(st->coord, "order", 203, 9) != 0 ||
+	    grp_await(st, 201, 1) != 0) { st->result = 5; goto done; }
+	if (xtc_recv(&msg, &mlen, 2000LL * 1000000) != XTC_OK || msg == NULL ||
+	    mlen < sizeof rep) { st->result = 6; goto done; }
+	memcpy(&rep, msg, sizeof rep);
+	xtc_free(msg);
+	if (rep.tag != 202 || !rep.found || rep.offset != 5) {
+		st->result = 6; goto done;
+	}
+	if (grp_await(st, 203, 1) != 0) { st->result = 7; goto done; }
+	req.tag = 204;
+	if (grp_call(st->coord, &req, &rep) != 0 || rep.offset != 9) {
+		st->result = 8; goto done;
+	}
+
+	/* 5. Fill the table: of commits for more new keys than it has room
+	 *    for, queued together, exactly the ones that fit are acked. */
+	for (i = 0; i < free_keys + 3; i++) {
+		snprintf(name, sizeof name, "f%d", i);
+		if (grp_queue(st->coord, name, 1000 + (uint32_t)i, 1) != 0) {
+			st->result = 10; goto done;
+		}
+	}
+	for (i = 0; i < free_keys + 3; i++)
+		if (grp_await(st, 1000 + (uint32_t)i, i < free_keys) != 0) {
+			st->result = 11; goto done;
+		}
+
+	/* 6. On the full table, a new key, eight known keys and another
+	 *    new key queued together: the new ones are refused, the known
+	 *    ones acked. */
+	if (grp_queue(st->coord, "x1", 300, 1) != 0) {
+		st->result = 12; goto done;
+	}
+	for (i = 0; i < 8; i++) {
+		snprintf(name, sizeof name, "g%d", i);
+		if (grp_queue(st->coord, name, 301 + (uint32_t)i, 7) != 0) {
+			st->result = 12; goto done;
+		}
+	}
+	if (grp_queue(st->coord, "x2", 309, 1) != 0 ||
+	    grp_await(st, 300, 0) != 0) { st->result = 12; goto done; }
+	for (i = 0; i < 8; i++)
+		if (grp_await(st, 301 + (uint32_t)i, 1) != 0) {
+			st->result = 13; goto done;
+		}
+	if (grp_await(st, 309, 0) != 0) { st->result = 14; goto done; }
+	st->result = 0;
+done:
+	memset(&req, 0, sizeof req);
+	req.op = GRP_SHUTDOWN; req.reply = xtc_self(); req.tag = 999;
+	(void)grp_call(st->coord, &req, &rep);
+}
+
+int
+group_batch_selftest(const char *dir, int *syncs)
+{
+	xtc_loop_t *loop = NULL;
+	struct grp_test_state st;
+	xtc_proc_opts_t opts = XTC_PROC_OPTS_INIT;
+	xtc_pid_t client;
+	struct stat sb;
+	char path[300];
+	int rc = -1;
+
+	memset(&st, 0, sizeof st);
+	xtc_atomic_store_i32(&g_grp_syncs, 0, xtc_mo_seq_cst);
+	plog_set_sync_hook(grp_count_sync);
+	opts.name = "group-batch-client";
+	if (xtc_loop_create(&loop) == XTC_OK &&
+	    group_coordinator_spawn_ex(loop, dir, &st.coord) == XTC_OK &&
+	    xtc_proc_spawn(loop, grp_batch_client, &st, &opts, &client) ==
+	    XTC_OK && xtc_loop_run(loop) == XTC_OK)
+		rc = st.result;
+	plog_set_sync_hook(NULL);
+	if (syncs != NULL)
+		*syncs = xtc_atomic_load_i32(&g_grp_syncs, xtc_mo_seq_cst);
+	if (rc != 0)
+		return rc;
+	/* The log holds every acked commit and no refused one: a record
+	 * is a 20-byte header, the key and the value (partition.c), and
+	 * this many fit the first segment. */
+	snprintf(path, sizeof path, "%s/%020d.log", dir, 0);
+	if (stat(path, &sb) != 0 || sb.st_size !=
+	    (off_t)st.acked * (20 + GRP_KEY_LEN + GRP_VAL_LEN))
+		return 15;
+	return 0;
 }

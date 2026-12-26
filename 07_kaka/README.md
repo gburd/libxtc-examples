@@ -30,11 +30,12 @@ In scope:
     record/CRC discipline from the rexis example.
   * Bounded memory under a producer flood -- records in closed (rolled)
     segments are evicted from RAM and cold reads go to the segment
-    files through an offset index, so resident memory stays bounded
-    (~2 segments) no matter how many messages are appended.  Combined
-    with one request in flight per connection (TCP holds back the
-    rest), this is the property that is the real test of an actor
-    runtime.
+    files through an offset index, so the records a partition holds in
+    RAM stay bounded (~2 segments) no matter how many messages are
+    appended.  (The index itself grows with the log kept on disk: see
+    Memory footprint.)  Combined with one request in flight per
+    connection (TCP holds back the rest), this is the property that is
+    the real test of an actor runtime.
 
 Out of scope (documented, not built):
 
@@ -62,7 +63,7 @@ primitive, chosen deliberately.
 | Segmented log + index    | Bitcask-style records (from rexis)   | Reuses the CRC-framed append log; segments roll at a size threshold |
 | Offset / high-water mark | partition proc state                 | The partition proc is the sole writer and reader; FETCH asks it |
 | Consumer group state     | (not built)                          | Partition assignment / rebalancing is not implemented; consumers pick their partitions |
-| Offset commit store      | coordinator proc + segmented log     | COMMIT / OFFSETS requests; each commit is fdatasync'ed before its ack and replayed on restart |
+| Offset commit store      | coordinator proc + segmented log     | COMMIT / OFFSETS requests; each commit is fdatasync'ed before its ack (commits queued together share the sync) and replayed on restart |
 | FETCH reply on the wire  | `xtc_net_send_zc` from 1 MiB, a copying send below | The network card reads the records frame itself; below 1 MiB a zero-copy send costs as much CPU as a copy and runs slower (measured in xtc_net(3)) |
 | Per-topic metrics        | `xtc_stats` counters + histograms    | Produce/consume rates, append latency p50/p99 |
 | Resource budget          | `xtc_res`                            | `--max-memory` caps record bytes held in RAM; `--max-clients` caps connections |
@@ -112,13 +113,20 @@ benchmark, and the one Kafka itself spends the most engineering on.
 WINDOW of recent records in RAM (partition.c: the in-memory slot vector).
 When a segment rolls closed its records are durable on disk, so they are
 EVICTED from RAM; a read of an evicted offset is served from the segment
-file through the segment's sparse offset index (`plog_fetch`).  Resident memory therefore stays bounded (~2
-segments) regardless of how many messages have been appended -- verified
-by test_partition's `bounded_memory` case (20,000 appends, RAM peak ~1300
-records, evicted reads still correct).  So the broker is bounded in BOTH
-in-flight work and cumulative resident memory.  Recovery does not load
-records into RAM: it scans the segments to rebuild the index (CRC-checking
-the newest one), and the RAM window starts empty.
+file through the segment's sparse offset index (`plog_fetch`).  The
+records held in RAM therefore stay bounded (~2 segments a partition)
+regardless of how many messages have been appended -- verified by
+test_partition's `bounded_memory` case (20,000 appends, RAM peak ~1300
+records, evicted reads still correct).  Recovery does not load records
+into RAM: it scans the segments to rebuild the index (CRC-checking the
+newest one), and the RAM window starts empty.
+
+What is NOT bounded by that window is the offset index: 16 bytes for
+every 4 KiB of log a partition keeps on disk, which is 4 MiB of RAM per
+GiB of log.  Measured (see Performance): a broker restarted on one
+partition of 0.1, 1, 3.8, and 15.4 GiB sits at 8, 11, 23, and 70 MiB.
+`--retention-bytes` bounds the log, and so the index; without it the
+index grows with everything ever appended.
 
 ## On-disk layout
 
@@ -200,6 +208,94 @@ directly comparable to a system (Kafka) that operators already have
 strong intuitions about, which makes its resource behaviour easy to
 judge.
 
+## Performance
+
+Measured 2026-12-26 on a 2-socket 112-core x86-64 Linux host, turbo
+off, with `kaka_load` (this directory): the broker on 8 cores and the
+load generator on 11 others of one socket, over loopback TCP, data on
+an NVMe drive whose flush takes about 0.83 ms (about 1,200 fdatasyncs a
+second) under a copy-on-write file system.  Each figure is the median
+of 5 runs (6 for the commit rates, 3 for the largest restart); a
+produce or commit run is 30 s.  Other work was running on the rest of
+the socket, and two identical runs differed by up to 6%, so read a
+difference smaller than that as none.  Latency is one PRODUCE to its
+ack.  These are one host's numbers on one file system: the durable
+figures follow the drive's flush rate, and the cost of partitions
+below was not measured on any other file system.
+
+Durable acks (the default), 100-byte records, one record a request,
+one partition:
+
+| producers | records/s | p50 | p99 | requests per fdatasync |
+|-----------|-----------|-----|-----|------------------------|
+| 1         | 1,180     | 0.82 ms | 0.93 ms | 1   |
+| 4         | 4,630     | 0.84 ms | 0.95 ms | 4   |
+| 16        | 15,500    | 0.98 ms | 1.80 ms | 16  |
+| 64        | 40,600    | 1.48 ms | 2.62 ms | 63  |
+| 256       | 54,800    | 4.59 ms | 8.13 ms | 134 |
+
+One producer gets what the drive's flush allows; group commit then
+shares each flush among the producers present, so the rate grows with
+them while the latency barely moves, up to 64.  Past that the loop's
+time per request (about 10 us) shows: a partition waits only a
+quarter of its last sync for the rest of its producers, and at 256 a
+sync carries about 134 of them.  (Waiting longer was measured: it
+gained 16% here and lost 9% for producers that pause 2 ms between
+requests, so the wait stayed.)
+
+Partitions do not add throughput on one loop and one drive, they
+divide the flushes.  64 producers over 1, 4, 16, and 64 partitions:
+40,600, 39,000, 27,900, and 17,800 records/s.  Each partition syncs
+its own file, and at 64 partitions the broker issues 17,500 fdatasyncs
+a second and spends 3.3 cores in them, most of it contending inside
+the file system's fsync.
+
+What a request carries matters more than how many there are:
+
+| durable, 16 producers, 1 partition | records/s | MiB/s | p50 |
+|------------------------------------|-----------|-------|-----|
+| batch of 1                         | 15,500    | 1.6   | 0.98 ms |
+| batch of 10                        | 149,000   | 15    | 1.00 ms |
+| batch of 100                       | 857,000   | 88    | 1.34 ms |
+| batch of 1000                      | 1,670,000 | 172   | 9.44 ms |
+
+64 producers over 16 partitions carry 2.9 MiB/s in 100-byte records,
+25 MiB/s in 1 kB records, and 323 MiB/s in 16 kB records.
+
+With `--fsync-interval-ms=100` the ack follows write(2) and the drive
+is out of the way; what is left is the one loop.  One producer:
+33,000 records/s at a p50 of 29 us.  16 to 256 producers: about 80,000
+requests/s whatever their number and the partitions, the loop thread
+at 0.7 of a core.  In batches of 100: 2.64 million records/s
+(272 MiB/s); in 16 kB records: 487 MiB/s.
+
+Reading back a full log (files still in the page cache, so this is
+the broker's read path and not the drive): 6 to 8 million 108-byte
+records a second, 620 to 810 MiB/s, for 1 consumer on 1 partition
+(7.0 million) as for 64 consumers on 16 (7.9 million).  Consumers
+share the loop; they do not add to it.  A consumer tailing a live
+partition receives a record about 0.1 ms after its producer's ack
+(the medians differ by 0 to 115 us over five points, which is about
+what the load generator's 3% histogram buckets can resolve).
+
+Consumer-group offset commits are fdatasync'ed before their ack, and
+commits queued together share the sync: 1, 4, 16, 64, and 256 clients
+commit 1,210, 2,440, 9,070, 28,700, and 44,200 offsets a second, at a
+p50 of 0.8, 1.6, 1.7, 2.2, and 5.6 ms.  (One sync per commit gave
+about 1,220 a second whatever the clients.)
+
+Restart: the broker listens at once, and a partition is opened by the
+first request that names it, which waits for the scan of that
+partition's segments: 29 ms for 0.1 GiB of log, 172 ms for 1 GiB,
+638 ms for 3.8 GiB, 2.5 s for 15.4 GiB (about 165 ms per GiB).  A
+`kill -9` costs no more than a SIGTERM, and every acked record was
+there after both.
+
+The broker runs every connection and every partition on one event
+loop, and wherever the drive is not the limit that loop is.  A
+partition is already a proc with a mailbox, so spreading partitions
+over an executor's loops is the next step; it is not built.
+
 ## Status
 
 Built and tested (`make test`, in-process, no daemon):
@@ -217,7 +313,10 @@ Built and tested (`make test`, in-process, no daemon):
     the budget tracking live RAM rather than lifetime bytes, and a
     request that outlives its connection's timeout (it owns its payload).
   * `group.c` -- the offset coordinator; `test_group` covers commit /
-    fetch, isolation, and replay after a restart.
+    fetch, isolation, replay after a restart, and group commit (queued
+    commits share an fdatasync, none is acked before it, a full table
+    refuses a new key without making it durable and still takes the
+    known ones).
 
 The networked paths (accept back-off under fd exhaustion, SIGTERM drain
 of a loaded broker, COMMIT/OFFSETS across a kill -9, kill -9 crash

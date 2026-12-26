@@ -69,4 +69,14 @@ int group_selftest(void);
  * Returns 0 on pass. */
 int group_persist_selftest(const char *dir);
 
+/* In-process group-commit self-test: commits of 32 known keys queued
+ * together are all acked, none before an fdatasync has returned, on at
+ * most 2 of them; each offset is its own; a FETCH queued between two
+ * commits of one key sees the first; a table filled past its capacity
+ * acks exactly the keys that fit, and then still acks known keys queued
+ * among refused new ones; and the log holds every acked commit and no
+ * refused one.  *syncs (if non-NULL) gets the fdatasyncs
+ * the whole test took.  Returns 0 on pass. */
+int group_batch_selftest(const char *dir, int *syncs);
+
 #endif /* KAKA_GROUP_H */
