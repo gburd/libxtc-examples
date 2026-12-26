@@ -1,7 +1,7 @@
 # examples/05_rexis -- rexis (Redis-protocol-compatible) server built on xtc
 
 A drop-in replacement for a meaningful subset of `redis-server`, implemented
-in about 7,900 lines of C (tests not counted) using xtc primitives.  Demonstrates how to build a
+in about 8,100 lines of C (tests not counted) using xtc primitives.  Demonstrates how to build a
 production-shaped network service with hard resource budgets.
 
 ## Quick start
@@ -111,6 +111,17 @@ with an error and the connection is closed (the rest of the stream
 cannot be trusted).  Under fd exhaustion (EMFILE) the listener backs off
 10 ms per failed accept instead of spinning, and recovers when fds free.
 
+Hash flooding: the keyspace table and the persistence index pick a
+bucket with SipHash-1-3 under a random key drawn at startup from
+`/dev/urandom` (`lhash.h`), so a client cannot choose keys that share a
+bucket.  A server that cannot read it does not start: a key made up
+some other way could be guessed.  With the unkeyed FNV-1a both used
+until 2026-12, 65,536 chosen keys of 112 bytes (16 birthday searches
+build them) made every command on one of them walk the whole chain:
+2,600 SETs a second down one connection where random keys of the same
+length ran at 1.4M (a development host), and one loop serves every
+client.  With the keyed hash the same keys run at 1.3M.
+
 Verified by MEASUREMENT in `test/test_rexis_budgets.c`: server RSS
 growth while offered 4x the memory cap and while 100 clients each hold a
 990 KB partial command, the server's CPU affinity mask, connections
@@ -165,23 +176,23 @@ xtc primitives used:
 
 | File | Lines | Purpose |
 |---|---|---|
-| `main.c` | 851 | Entry point, arg parsing, app bringup |
-| `proto.c` | 500 | RESP2/RESP3 parser + response builder |
+| `main.c` | 855 | Entry point, arg parsing, app bringup |
+| `proto.c` | 501 | RESP2/RESP3 parser + response builder |
 | `proto.h` | 176 | Protocol type definitions |
-| `db.c` | 1,773 | Database (linear-hash table + lrlock) |
-| `lhash.h` | 169 | Linear hashing: the growing table under db.c and the bitcask index |
-| `db.h` | 286 | Database API |
-| `cmd.c` | 1,115 | Command dispatch + 37 handlers |
+| `db.c` | 1,764 | Database (linear-hash table + lrlock) |
+| `lhash.h` | 250 | Linear hashing: the growing table under db.c and the bitcask index, and their keyed hash |
+| `db.h` | 288 | Database API |
+| `cmd.c` | 1,183 | Command dispatch + 37 handlers |
 | `cmd.h` | 81 | Command type definitions |
 | `conn.c` | 1,101 | Per-connection xtc_proc |
 | `conn.h` | 111 | Connection API |
 | `expire.c` | 75 | TTL expiration timer |
-| `metrics.c` | 137 | Periodic res-stats logging |
-| `bitcask.c` | 1,386 | The `--persist` append-only store |
+| `metrics.c` | 141 | Periodic res-stats logging |
+| `bitcask.c` | 1,383 | The `--persist` append-only store |
 | `bitcask.h` | 160 | Its API |
 | `Makefile` | 94 | Build glue |
 
-Total: about 7,900 lines of C, about 5,700 of them code (tokei over the
+Total: about 8,100 lines of C, about 5,800 of them code (tokei over the
 Makefile's SRCS and the server headers listed above; the Makefile and the
 tests not counted).
 
@@ -191,8 +202,8 @@ In `test/`:
 
 | Test | Cases | Coverage |
 |---|---|---|
-| `test_resp_parser.c` | 39 | RESP2/RESP3 framing, inline commands, malformed input, integer overflow |
-| `test_rexis_loopback.c` | 19 | End-to-end round-trips, replies larger than any buffer, slow readers, uncapped LRANGE/KEYS/HGETALL, zero-copy GET |
+| `test_resp_parser.c` | 40 | RESP2/RESP3 framing, inline commands, malformed input, integer overflow |
+| `test_rexis_loopback.c` | 21 | End-to-end round-trips, replies larger than any buffer, slow readers, uncapped LRANGE/KEYS/HGETALL, zero-copy GET, the latency sample against a pipeline of its own period |
 | `test_rexis_budgets.c` | 17 | Every `--max-*` cap, measured; request/output limits, client-buffer memory, idle timeout, idle wakeups, EMFILE; clean SIGTERM |
 | `test_rexis_pbt.c` | 6 | properties (atomicity, idempotence, FIFO, pipelined overwrite) |
 | `test_rexis_restart.c` | 8 | `--persist` across a real restart, per command class; each case under SIGTERM and SIGKILL, and a kill in the middle of a command |
@@ -205,7 +216,21 @@ examples job).  Loopback, budget, PBT and restart tests spawn a real
 
 ## Bench
 
-In libxtc's `bench/rexis_compat/`:
+Any RESP load generator drives it.  The numbers below were taken with
+`memtier_benchmark`, a prefill and then a timed run:
+
+```sh
+./rexis-server-xtc --port=16379 &
+memtier_benchmark -p 16379 -t 4 -c 5 --pipeline=64 -d 32 \
+    --key-pattern=P:P --ratio=1:0 -n allkeys \
+    --key-minimum=1 --key-maximum=1000000 --hide-histogram
+memtier_benchmark -p 16379 -t 5 -c 10 --pipeline=16 -d 32 \
+    --key-pattern=R:R --ratio=1:10 --distinct-client-seed \
+    --key-minimum=1 --key-maximum=1000000 --test-time=30
+```
+
+libxtc's `bench/rexis_compat/` has a small client of its own (a thread
+per connection, alternating SET and GET, no pipelining):
 
 ```sh
 cd bench/rexis_compat
@@ -213,9 +238,118 @@ make
 ./bench --host=127.0.0.1 --port=16379 --clients=1 --requests=100000
 ```
 
-Reports ops/sec and p50/p99/p999 in the M17 conformance format.
+It reports ops/sec and p50/p99/p999 in the M17 conformance format, and
 `--compare` also benchmarks a `redis-server` already listening on port
-6379.
+6379.  On the host below, one client: 54,100 ops/s, p50 17.8 us, p99
+24.5 us, p999 38.0 us; 50 clients: 111,500 ops/s, p50 438 us, p99 526
+us, p999 796 us.
+
+### Measured
+
+2026-12, libxtc `6432432d`, examples `8e7d34d`, on a 2-socket 112-core
+x86-64 Linux host, turbo off (SMT off, the performance governor, idle
+states off on the cores used), loopback, the io_uring backend.  The
+server had one core (N for `--loops=N`) and memtier_benchmark 2.2.2
+eight other cores of the same socket (ten for the `--loops` table).
+GET:SET 10:1, 32-byte values, 1M keys prefilled, 30 s runs after a 3 s
+warm-up, median of 5 repetitions [range]; a repetition starts a fresh
+server, prefills it, and runs its points one after another.  Other
+work ran on the host's other cores at the time, so read the numbers
+with their noise: two runs of the same binary differed by up to 3%
+without pipelining and up to 8% with it, the median of six such pairs
+by as much as 0.8% and 2.3%, and the pipeline 16 median moved between
+822k and 902k from one session to the next.  The latency sampler has
+since been changed to draw its gap at random (3.5 instructions a
+command more); the numbers have not been taken again with it.
+
+One loop on one core:
+
+| connections | pipeline | ops/s | p50 / p99 / p999 ms |
+|---:|---:|---:|---|
+| 1 | 1 | 45.8k [45.6-47.5] | 0.023 / 0.031 / 0.047 |
+| 8 | 1 | 107.4k [106.3-109.3] | 0.071 / 0.143 / 0.143 |
+| 32 | 1 | 110.7k [109.5-113.1] | 0.279 / 0.367 / 0.375 |
+| 128 | 1 | 105.8k [103.7-110.9] | 1.19 / 1.28 / 1.53 |
+| 512 | 1 | 101.1k [100.7-102.4] | 5.06 / 5.38 / 10.4 |
+| 2000 | 1 | 100.1k [97.9-102.7] | 20.0 / 36.9 / 51.2 |
+| 50 | 4 | 345.9k [337.7-361.6] | 0.559 / 0.671 / 0.727 |
+| 50 | 16 | 854.5k [827.1-908.0] | 0.903 / 1.09 / 1.16 |
+| 50 | 64 | 1,380k [1,274k-1,428k] | 2.21 / 2.69 / 3.04 |
+
+Without pipelining the core is full from 8 connections up, near 110k
+requests a second: each request is a `recvfrom` and a `sendto`, and
+the kernel's network path (TCP, and this host's packet filter) is four
+fifths of the core.  More connections add queueing, not throughput.
+Pipelining shares the two system calls among the commands of a batch,
+and then rexis's own code is half the core (the table lookup is the
+largest part of it).
+
+A reply of many small elements is mostly number lines (`$1`, `*2000`),
+and those are written by hand, not with `snprintf`.  On this load,
+one such line a reply, that was worth little; on LRANGE of a list of
+2,000 one-byte items (one connection, a development host, 5
+interleaved pairs) it took the rate from 7,700 a second [7,550-7,740]
+to 17,600 [17,100-17,800].
+
+Valkey 9.1.3 (`--io-threads 1`) on the same core with the same client,
+as a reference point, interleaved with the rexis runs: 114.8k at 32
+connections (p99 0.535 ms), 112.0k at 512, 745.6k at pipeline 16 (p99
+1.99 ms), 1,051k at pipeline 64 (p99 3.65 ms).  Without pipelining
+rexis is 3% [2, 5] behind at 32 connections and 9% [9, 10] at 512:
+Valkey's loop takes every ready socket from one `epoll_wait` (500 a
+call at 512 connections), where rexis parks and wakes a fiber per
+request.  Pipelined, rexis is ahead by 16% [12, 22] at 16, with about
+half the p99, and by 35% [21, 36] at 64.  On the epoll backend rexis
+is 13% slower than on io_uring at 32 connections and 15% at 512 (95.2k
+and 85.2k).
+
+Table size and value size, one loop (ops/s):
+
+| keys, 32 B values | 100k | 1M | 5M | 20M |
+|---|---:|---:|---:|---:|
+| 50 connections, pipeline 16 | 990k | 902k | 755k | 709k |
+| 32 connections, no pipelining | 113.7k | 110.7k | 110.7k | 108.3k |
+| server RSS | 21 MiB | 152 MiB | 732 MiB | 2.84 GiB |
+
+| value size, 100k keys | 32 B | 1 kB | 16 kB |
+|---|---:|---:|---:|
+| 50 connections, pipeline 16 | 990k | 559k | 159k |
+| 32 connections, no pipelining | 113.7k | 106.1k | 72.3k |
+
+A large table costs: from 100k to 20M keys the pipelined rate falls
+28%.  The table is chained, and a GET reads the bucket head, the
+entry, the key (the entry's header fills a cache line, so the key
+starts in the next one), and the value (its own allocation): four
+lines far apart, each a cache miss once the table outgrows the cache
+and a TLB miss as well.  Valkey 9, which keeps key and value in one
+allocation and prefetches the keys of a pipelined batch, loses 7% over
+the same range (774k to 719k; measured in an earlier session, beside
+rexis as it was before the three changes of 2026-12), so the lead
+rexis has at 100k keys is gone at 20M.
+
+About a quarter of that loss is TLB reach, and one environment
+variable gets it back with no code:
+`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` makes glibc's malloc ask for
+transparent huge pages for its heap (the host's
+`/sys/kernel/mm/transparent_hugepage/enabled` must be `madvise` or
+`always`).  At 20M keys, 5 interleaved pairs: 709k -> 773k pipelined
+(+11% [+3, +16]), and about +2% without pipelining.
+
+`--loops=N`, 80 connections, the server on N cores:
+
+| `--loops` | 1 | 2 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|
+| ops/s, no pipelining | 112.6k | 217.9k | 422.7k | 676.3k | 864.9k |
+| ops/s, pipeline 16 | 883k | 1.57M | 2.78M | 4.24M | 5.45M |
+| p99 ms, pipeline 16 | 1.59 | 1.35 | 1.36 | 0.86 | 0.62 |
+
+Eight loops give 7.7 times one loop without pipelining (where the
+client, 9.5 of its 10 cores busy, is close to its own limit) and 6.2
+times at pipeline 16.  Most of what the pipelined run loses is the
+shard latch: every command, a GET included, takes its key's shard
+latch (`xtc_arwlock`), and the latch's internal mutex is 11% of the
+eight cores' samples.  The table for 1 to 32 loops on a larger host is under
+[Known limitations](#known-limitations).
 
 ## Gaps in xtc surfaced by this example
 
@@ -329,6 +463,19 @@ acknowledged.  A log that cannot be reloaded in full
 malformed record) stops the server at startup rather than serving part
 of it.
 
+**Cost.**  Measured 2026-12 on the host and with the method of
+[Measured](#measured), the log on a SATA SSD stripe (XFS), 5
+interleaved pairs with and without `--persist`.  GET:SET 10:1: about
+2% slower without pipelining, 16% [10, 20] at pipeline 16.  SET only: 17%
+slower without pipelining (107.4k -> 88.5k), and 57% at pipeline 16
+(750k -> 309k), where the `pwritev` per SET is most of the work.  The
+log's in-memory index adds 120 bytes a key (RSS at 1M keys: 152 MiB
+without, 266 MiB with).  A restart replays the log, about 4 us a key
+with the log in the page cache (3 runs each): 0.6 s for 100k keys (a
+7 MB log), 3.6 s for 1M (70 MB), 19.5 s for 5M (354 MB), 85 s for 20M
+(1.43 GB).  The replay reads each record with two `pread` calls and
+each live value with a third.
+
 **Damage.**  Every record's header carries its own checksum, over the
 timestamp and the two length fields, and the lengths are believed only
 when it matches.  The rule at startup: a crash or kill -9 leaves a torn
@@ -434,6 +581,10 @@ its conversion, and fails the damage search's allocation and read
   is synchronous on the loop thread (a pwrite per write command, no
   fsync); `examples/06_sqlxtc/wal.c` shows the `xtc_aio_*` alternative.
 * `KEYS pattern` is O(n) like real Redis -- documented, not a bug.
+* The fields of one hash are a list, searched from the head by every
+  HSET, HGET, and HDEL: 65,536 HSETs of distinct fields on one key take
+  6 s (the same count of SETs: 0.03 s; a development host, 2026-12).
+  The keyed table hash protects keys, not the fields inside one.
 * `--loops=N` spreads connections, and with N > 1 the keyspace is cut
   into 64 shards by key hash.  The lrlock guards only a table header;
   both copies share the buckets and entries, and writers free entries
@@ -484,10 +635,25 @@ its conversion, and fails the damage search's allocation and read
   once the socket buffers fill (backpressure, above); Redis instead
   buffers replies without limit for normal clients by default.
 * `INFO` output is hand-rolled and approximate; real Redis has
-  hundreds of metrics; we expose ~30.
+  hundreds of metrics; we expose ~30.  `cmd_total` counts every command;
+  `cmd_latency_p50_ns` and `cmd_latency_p99_ns` come from a sample, one
+  command in 17 on average (timing every command cost a tenth of the
+  pipelined throughput), and `cmd_latency_samples` says how many
+  commands that is.  The gap between two timed commands is drawn at
+  random, so a client's pipeline cannot fall in step with it.
 * `CLUSTER NODES` returns a single-node response unconditionally.
 
 ## Comparison vs Valkey and DragonFly
+
+The one-loop rows have a newer measurement under
+[Measured](#measured), on another host, and it does not agree with
+this table without pipelining: there rexis is 3% to 9% behind Valkey,
+here 2% to 3% ahead.  The two differ in CPU, kernel, packet filter,
+Valkey version (9.0.6 and 9.1.3), libxtc version, and where the client
+ran (the other NUMA node there, the server's own socket here), and
+which of those moves the result has not been measured.
+Pipelined, both have rexis ahead.  The table below is the one with
+DragonFly and with 32 threads.
 
 Measured 2026-11 on libxtc 2.1.1-37 (`a2134a08`, examples `7748ab9`), a
 two-socket 64-core x86-64 bare-metal host (128 threads),
