@@ -532,20 +532,25 @@ group_persist_selftest(const char *dir)
 
 /* ---- group-commit self-test ---- */
 
-#define GRP_BATCH_N  32
+#define GRP_BATCH_N     32
+#define GRP_ORDER_LAST  12      /* the last offset committed for "order" */
 
 static int g_grp_syncs;
+static int g_grp_sync_fail;     /* 1: the next sync fails (once) */
 
 /* Stands in for the data sync: it gives up the loop, as a sync does,
  * and counts once it is back, so a client that holds an ack can tell
  * whether the sync behind it is over.  No real fdatasync: the test
- * commits a thousand keys one at a time to fill the table. */
+ * commits a thousand keys one at a time to fill the table.  It fails,
+ * once, when g_grp_sync_fail is set. */
 static int
 grp_count_sync(int fd)
 {
 	(void)fd;
 	xtc_yield();
 	xtc_atomic_fetch_add_i32(&g_grp_syncs, 1, xtc_mo_seq_cst);
+	if (xtc_atomic_exchange_i32(&g_grp_sync_fail, 0, xtc_mo_seq_cst))
+		return -5;              /* -EIO */
 	return 0;
 }
 
@@ -670,6 +675,18 @@ grp_batch_client(void *arg)
 		st->result = 8; goto done;
 	}
 
+	/* Two commits of one key in ONE batch (nothing between them): the
+	 * later one wins, now and after a restart, which replays the log
+	 * in the order it was written. */
+	if (grp_queue(st->coord, "order", 205, 11) != 0 ||
+	    grp_queue(st->coord, "order", 206, GRP_ORDER_LAST) != 0 ||
+	    grp_await(st, 205, 1) != 0 || grp_await(st, 206, 1) != 0) {
+		st->result = 16; goto done;
+	}
+	req.tag = 207;
+	if (grp_call(st->coord, &req, &rep) != 0 ||
+	    rep.offset != GRP_ORDER_LAST) { st->result = 16; goto done; }
+
 	/* 5. Fill the table: of commits for more new keys than it has room
 	 *    for, queued together, exactly the ones that fit are acked. */
 	for (i = 0; i < free_keys + 3; i++) {
@@ -709,37 +726,170 @@ done:
 	(void)grp_call(st->coord, &req, &rep);
 }
 
+/* A restarted coordinator replays the log: every key must hold the
+ * offset of its last acked commit, and a refused key must not be there.
+ * (The live table cannot show what the log holds: the coordinator
+ * updates it from the requests, not from what it appended.) */
+static void
+grp_reread_client(void *arg)
+{
+	struct grp_test_state *st = arg;
+	struct grp_req req;
+	struct grp_reply rep;
+	int i, free_keys = GRP_MAX_ENTRIES - GRP_BATCH_N - 1;
+
+	memset(&req, 0, sizeof req);
+	req.op = GRP_FETCH;
+	req.reply = xtc_self();
+	strcpy(req.topic, "t");
+	/* The 32 keys of the batch: the first eight were committed again
+	 * on the full table. */
+	st->result = 17;
+	for (i = 0; i < GRP_BATCH_N; i++) {
+		snprintf(req.group, sizeof req.group, "g%d", i);
+		if (grp_call(st->coord, &req, &rep) != 0 || !rep.found ||
+		    rep.offset != (i < 8 ? 7 : 1000 + (uint64_t)i))
+			goto done;
+	}
+	/* The key committed twice in one batch. */
+	st->result = 18;
+	strcpy(req.group, "order");
+	if (grp_call(st->coord, &req, &rep) != 0 || !rep.found ||
+	    rep.offset != GRP_ORDER_LAST)
+		goto done;
+	/* The keys that filled the table, and the ones it refused. */
+	st->result = 19;
+	for (i = 0; i < free_keys + 3; i++) {
+		snprintf(req.group, sizeof req.group, "f%d", i);
+		if (grp_call(st->coord, &req, &rep) != 0 ||
+		    rep.found != (i < free_keys) ||
+		    (rep.found && rep.offset != 1))
+			goto done;
+	}
+	strcpy(req.group, "x1");
+	if (grp_call(st->coord, &req, &rep) != 0 || rep.found)
+		goto done;
+	st->result = 0;
+done:
+	memset(&req, 0, sizeof req);
+	req.op = GRP_SHUTDOWN; req.reply = xtc_self(); req.tag = 999;
+	(void)grp_call(st->coord, &req, &rep);
+}
+
+/* A failed sync under a batch: no commit of the batch is acked, none
+ * becomes visible, and (the log is fail-stop after it) a later commit
+ * is refused too.  What a RESTART then serves is not checked: the
+ * refused commits were written before the sync that failed, so they
+ * may be in the file and be replayed (as PROTOCOL.md says of a STORAGE
+ * error: "may be partly on disk; it is not acked"). */
+static void
+grp_syncfail_client(void *arg)
+{
+	struct grp_test_state *st = arg;
+	struct grp_req req;
+	struct grp_reply rep;
+	char name[KAKA_GROUP_NAME_MAX];
+	int i;
+
+	memset(&req, 0, sizeof req);
+	req.op = GRP_FETCH;
+	req.reply = xtc_self();
+	strcpy(req.topic, "t");
+
+	/* Four keys, committed and synced, one at a time. */
+	for (i = 0; i < 4; i++) {
+		snprintf(name, sizeof name, "s%d", i);
+		if (grp_queue(st->coord, name, 1, 10) != 0 ||
+		    grp_await(st, 1, 1) != 0) { st->result = 20; goto done; }
+	}
+	/* A commit of each, queued together; their sync fails. */
+	xtc_atomic_store_i32(&g_grp_sync_fail, 1, xtc_mo_seq_cst);
+	for (i = 0; i < 4; i++) {
+		snprintf(name, sizeof name, "s%d", i);
+		if (grp_queue(st->coord, name, 30 + (uint32_t)i, 20) != 0) {
+			st->result = 20; goto done;
+		}
+	}
+	for (i = 0; i < 4; i++)
+		if (grp_await(st, 30 + (uint32_t)i, 0) != 0) {
+			st->result = 21; goto done;
+		}
+	if (xtc_atomic_load_i32(&g_grp_sync_fail, xtc_mo_seq_cst)) {
+		st->result = 22; goto done;             /* no sync ran */
+	}
+	/* The sync works again, the log does not: still refused. */
+	if (grp_queue(st->coord, "s0", 40, 30) != 0 ||
+	    grp_await(st, 40, 0) != 0) { st->result = 23; goto done; }
+	/* Every key still shows its last ACKED offset. */
+	for (i = 0; i < 4; i++) {
+		snprintf(req.group, sizeof req.group, "s%d", i);
+		if (grp_call(st->coord, &req, &rep) != 0 || !rep.found ||
+		    rep.offset != 10) { st->result = 24; goto done; }
+	}
+	st->result = 0;
+done:
+	memset(&req, 0, sizeof req);
+	req.op = GRP_SHUTDOWN; req.reply = xtc_self(); req.tag = 999;
+	(void)grp_call(st->coord, &req, &rep);
+}
+
+/* Run `client` against a new coordinator on `dir` until both are done;
+ * returns the client's result, or -1. */
+static int
+grp_run(const char *dir, xtc_proc_fn client, struct grp_test_state *st)
+{
+	xtc_loop_t *loop = NULL;
+	xtc_proc_opts_t opts = XTC_PROC_OPTS_INIT;
+	xtc_pid_t pid;
+
+	opts.name = "group-batch-client";
+	if (xtc_loop_create(&loop) != XTC_OK ||
+	    group_coordinator_spawn_ex(loop, dir, &st->coord) != XTC_OK ||
+	    xtc_proc_spawn(loop, client, st, &opts, &pid) != XTC_OK ||
+	    xtc_loop_run(loop) != XTC_OK)
+		return -1;
+	return st->result;
+}
+
 int
 group_batch_selftest(const char *dir, int *syncs)
 {
-	xtc_loop_t *loop = NULL;
 	struct grp_test_state st;
-	xtc_proc_opts_t opts = XTC_PROC_OPTS_INIT;
-	xtc_pid_t client;
 	struct stat sb;
 	char path[300];
-	int rc = -1;
+	int rc;
 
 	memset(&st, 0, sizeof st);
 	xtc_atomic_store_i32(&g_grp_syncs, 0, xtc_mo_seq_cst);
 	plog_set_sync_hook(grp_count_sync);
-	opts.name = "group-batch-client";
-	if (xtc_loop_create(&loop) == XTC_OK &&
-	    group_coordinator_spawn_ex(loop, dir, &st.coord) == XTC_OK &&
-	    xtc_proc_spawn(loop, grp_batch_client, &st, &opts, &client) ==
-	    XTC_OK && xtc_loop_run(loop) == XTC_OK)
-		rc = st.result;
+	rc = grp_run(dir, grp_batch_client, &st);
 	plog_set_sync_hook(NULL);
 	if (syncs != NULL)
 		*syncs = xtc_atomic_load_i32(&g_grp_syncs, xtc_mo_seq_cst);
 	if (rc != 0)
 		return rc;
-	/* The log holds every acked commit and no refused one: a record
-	 * is a 20-byte header, the key and the value (partition.c), and
-	 * this many fit the first segment. */
+	/* The log holds no refused commit: its size is that of the acked
+	 * ones.  A record is a 20-byte header, the key and the value
+	 * (partition.c), and this many fit the first segment. */
 	snprintf(path, sizeof path, "%s/%020d.log", dir, 0);
 	if (stat(path, &sb) != 0 || sb.st_size !=
 	    (off_t)st.acked * (20 + GRP_KEY_LEN + GRP_VAL_LEN))
 		return 15;
-	return 0;
+	/* And it holds every acked one, in order: a coordinator started
+	 * on it serves what was acked. */
+	return grp_run(dir, grp_reread_client, &st);
+}
+
+int
+group_syncfail_selftest(const char *dir)
+{
+	struct grp_test_state st;
+	int rc;
+
+	memset(&st, 0, sizeof st);
+	plog_set_sync_hook(grp_count_sync);
+	rc = grp_run(dir, grp_syncfail_client, &st);
+	xtc_atomic_store_i32(&g_grp_sync_fail, 0, xtc_mo_seq_cst);
+	plog_set_sync_hook(NULL);
+	return rc;
 }

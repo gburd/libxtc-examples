@@ -69,12 +69,35 @@ main(void)
 		brc = group_batch_selftest(dir, &syncs);
 		if (brc == 0) {
 			printf("  ok   group_batch_selftest (queued commits "
-			       "share fdatasyncs; a full table; %d syncs)\n",
-			    syncs);
+			       "share fdatasyncs; a full table; a restart "
+			       "serves what was acked; %d syncs)\n", syncs);
 		} else {
 			fprintf(stderr, "FAIL: group_batch_selftest step %d\n",
 			    brc);
 			rc = rc ? rc : brc;
+		}
+		snprintf(cmd, sizeof cmd, "find '%s' -type f -delete "
+		    "2>/dev/null; rmdir '%s' 2>/dev/null", dir, dir);
+		if (system(cmd) != 0) { /* best effort */ }
+	}
+
+	/* A failed fdatasync fails every commit that was waiting on it. */
+	{
+		char dir[] = "/tmp/kaka-group-XXXXXX";
+		char cmd[256];
+		int src;
+		if (mkdtemp(dir) == NULL) {
+			perror("mkdtemp");
+			return 2;
+		}
+		src = group_syncfail_selftest(dir);
+		if (src == 0) {
+			printf("  ok   group_syncfail_selftest (a failed "
+			       "fdatasync refuses its whole batch; fail-stop)\n");
+		} else {
+			fprintf(stderr, "FAIL: group_syncfail_selftest step %d\n",
+			    src);
+			rc = rc ? rc : src;
 		}
 		snprintf(cmd, sizeof cmd, "find '%s' -type f -delete "
 		    "2>/dev/null; rmdir '%s' 2>/dev/null", dir, dir);
