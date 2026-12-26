@@ -181,21 +181,21 @@ Against [intrepidkarthi/orderbook](https://github.com/intrepidkarthi/orderbook),
 the engine this one takes its feature set from, on the same host
 (COMPARISON.md has the method and every number):
 
-- **Same tape, same checksum.** On their cross-engine tape (50,000
-  commands) all five engines produce the same OBDG digest. Median replay
-  time: l2book 5.09 ms, CppTrader 7.34, geseq 15.05, theirs 21.73,
-  OrderBook-rs 96.4.
-- **Their latency scenarios, ported operation for operation.** l2book's
-  medians are 1.8x-4.8x lower. Its p99.9 is 0.19-0.61 us across the
+- **Same tape, same checksum.**  On their cross-engine tape (50,000
+  commands) all five engines produce the same OBDG digest.  Median
+  replay time: l2book 5.09 ms, CppTrader 7.34, geseq 15.05, theirs
+  21.73, OrderBook-rs 96.4.
+- **Their latency scenarios, ported operation for operation.**  l2book's
+  medians are 1.8x-4.8x lower.  Its p99.9 is 0.19-0.61 us across the
   scenarios; theirs is 2.4-12 us in all but one.
-- **End to end over loopback TCP, one closed-loop client.** l2book's
+- **End to end over loopback TCP, one closed-loop client.**  l2book's
   p50 is 19.5 us (49k round trips/s); with 8 fiber loops and 16 clients
   it carries 445k round trips/s at a 35 us p50 (with the comparison's
   client; the client of the tables above reads 467k for the same
-  venue, and the two differ by 3% to 6% either way). Their gateway as
+  venue, and the two differ by 3% to 6% either way).  Their gateway as
   shipped is 2.1 ms (500 round trips/s), because it polls each
-  session's outbound stream every 2 ms. With that poll set to 20 us it
-  is 107 us. The two venues do not do the same work per order; see
+  session's outbound stream every 2 ms.  With that poll set to 20 us it
+  is 107 us.  The two venues do not do the same work per order; see
   COMPARISON.md.
 
 ## Run it

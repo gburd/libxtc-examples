@@ -128,7 +128,10 @@ found both; they are fixed.
     reference matcher take the same random stream of limit / market /
     cancel / modify / stop / stop-limit operations (1000 seeds x 2000
     ops by default), and the two books (orders, FIFO positions, level
-    totals, book edges) must be identical after every operation.
+    totals, book edges) must be identical after every operation.  Its
+    prices span a few dozen ticks, so its trees stay a few levels high:
+    it checks matching, not balance.  `test_lob.c`'s
+    `test_avl_heights_under_churn` is the test of deep trees.
   * `t_assert.h` -- the pass/fail-by-exit-code check macro.
 
 ## Build and run
@@ -187,10 +190,12 @@ the whole of it; what it scales with is the book:
 | `price_sd` 5000 | 194k orders, 37,596 levels | 1.67 M | 386 ns | 1.45 us | 2.16 us |
 | `price_sd` 50000 | 194k orders, 90,502 levels | 1.13 M | 654 ns | 1.89 us | 4.31 us |
 
-By kind of order, on the default run: an add, a cancel, or a market
-order is 323-339 ns at the median, a modify 243-263 ns, and the p999 of
-every kind is between 0.80 and 1.50 us.  The book grows through a run (the mix adds
-more than it removes), so the run's length is part of the workload.
+Each latency includes one read of the clock (`xtc_clock_mono`; a bare
+`clock_gettime` takes 29 ns on this host).  By kind of order, on the
+default run: an add, a cancel, or a market order is 323-339 ns at the
+median, a modify 243-263 ns, and the p999 of every kind is between 0.80
+and 1.50 us.  The book grows through a run (the mix adds more than it
+removes), so the run's length is part of the workload.
 
 A profile of the default run finds no one hot spot in the engine.  Its
 time is spread over the order map's insert and remove (each allocates
@@ -322,4 +327,5 @@ driver's default mix over 11,000 seeded orders, interleaved runs
 
 The same engine on that host, default run (`./lorb`: 1M orders, 727
 levels): 2.48 M orders/s in the engine, p50 312 ns, p99 737 ns, p999
-1.14 us.
+1.14 us (the 10 runs of this comparison; the table under "Build and
+run" is from 5 others and reads 742 ns for the p99).

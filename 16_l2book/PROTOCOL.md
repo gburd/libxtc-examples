@@ -35,6 +35,11 @@ Venue to client (the events of book.h, for this account only):
 Order ids: the venue keeps (account, client_id) -> venue id per symbol;
 a client never names another account's order.
 
+The venue does not read `expire_ns`: an order with tif GTD is rejected
+(`J`, reason 12, expired), whatever deadline it carries.  The engine
+(`book.h`) takes GTD orders and expires them; the wire does not carry
+the deadline to it yet.
+
 ## Market data (TCP, port 9001, and SSE on the web port)
 
 Binary feed, framed as above, venue to subscriber:
