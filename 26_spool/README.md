@@ -15,8 +15,10 @@ make XTC_BUILD=../../build_unix test   # from this directory
 ```
 
 One loop runs two processes: a producer that delivers twelve messages,
-and a consumer that wakes when one arrives.  Every message carries its
-sequence number and a checksum, and the consumer checks both.
+four at a time, and a consumer that wakes when one arrives.  Every
+message carries its sequence number and a checksum, and the consumer
+checks both.  The producer ends with one delivery the disk refuses,
+which must fail.
 
 ## Setup and recovery
 
@@ -34,21 +36,79 @@ symlink is removed itself, never its target.
 ## A delivery that survives a crash
 
 ```c
-/* tmp/NAME: write, sync, then give it its name in new/ */
-xtc_aio_open_fd(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL, &fd);
-xtc_aio_pwrite(fd, body, n, 0, &moved);
-xtc_aio_fsync(fd);
-xtc_fs_close(fd);
+/* each file of the group: tmp/NAME, its write linked to its fsync */
+xtc_aio_req_t w = XTC_AIO_REQ_INIT, f = XTC_AIO_REQ_INIT;
+
+xtc_aio_open_fd(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL, &fd[i]);
+w.fd = f.fd = fd[i];
+w.op = XTC_AIO_OP_WRITE;
+w.buf = body[i];
+w.len = (size_t)msg_build(body[i], BODY_MAX, first + i);
+w.flags = XTC_AIO_LINK;          /* the fsync runs only after it */
+f.op = XTC_AIO_OP_FSYNC;
+req[2 * i] = w;
+req[2 * i + 1] = f;
+
+/* the whole group: one submit, every write and fsync in flight */
+xtc_aio_submitn(req, 2 * n, 0);
+/* a file counts only if its own fsync's res is 0; then each file gets
+ * its name in new/, and the names one sync */
 xtc_aio_rename(tmp, dst);        /* atomic: whole or absent */
-xtc_aio_sync_dir(new_dir);       /* the new name is durable */
+xtc_aio_sync_dir(dir);           /* the new names are durable */
 ```
 
-The order is the point.  The file's data is durable before the rename,
+The order is the point.  A file's data is durable before its rename,
 so `new/` never holds a partial message.  The rename is atomic, but it
 is durable only once the directory that holds the new name is synced:
 a crash after `xtc_aio_rename` returns and before the directory reaches
-disk can bring the file back under its `tmp/` name.  So the delivery
+disk can bring the file back under its `tmp/` name.  So a delivery
 counts as acknowledged only after `xtc_aio_sync_dir(new/)`.
+
+What a delivery costs is its syncs, so the producer delivers in groups
+of four and the group shares them.  `xtc_aio_submitn` issues every
+file's write and fsync together; `XTC_AIO_LINK` on a write makes its
+fsync start only after the write moved every byte, and a write that
+falls short cancels the fsync, whose result then says so.  The fsyncs
+overlap, so the file system commits them with fewer device flushes than
+one after another, and one `xtc_aio_sync_dir` covers all four names.
+
+Measured with this `deliver()` and 1024 deliveries (XFS on a SATA SSD
+stripe that completes about 1,150 flushes a second, a 2-socket 112-core
+x86-64 Linux host, turbo off, 2026-12):
+
+| producers | one delivery at a time | groups of four |
+|---|---|---|
+| 1 | 226 deliveries/s, 4.4 ms each | 597 deliveries/s, 6.7 ms each |
+| 2 | 267 | 693 |
+| 4 | 486 | 778 |
+| 8 to 64 | 735 to 820 | 725 to 775 |
+
+One producer delivering one at a time pays two syncs per message and
+nothing shares them.  With eight or more producers on the loop the file
+system is already committing their syncs together, the device's flush
+rate is the limit either way, and grouping in the program adds nothing
+there.  The price of a group is latency: a message is acknowledged
+when its group is, 6.7 ms against 4.4 ms for one producer.
+
+## A delivery the disk refuses
+
+The other half of "acknowledged means durable" is that a delivery
+which did not reach the disk is not acknowledged.  After its twelve
+messages the producer makes one more delivery with the process's
+file-size limit at zero (`setrlimit(RLIMIT_FSIZE)`), so the kernel
+fails the write with `EFBIG`, as a full disk fails one with `ENOSPC`.
+The fsync linked to that write is cancelled, `deliver()` sees that the
+fsync's result is not 0, takes the write's own error from its request,
+renames nothing, and returns `XTC_E_SYS(EFBIG)`.  The program checks
+that code, that the message has no name in `new/`, and that its file
+is still in `tmp/`, where the next start's recovery would remove it.
+
+Take any of those steps out and the check fails: without `XTC_AIO_LINK`
+the fsync of the empty file succeeds and the delivery is acknowledged;
+so it is when the fsync's result is ignored, or when the renames run
+after a failure.  The check cannot make an fsync fail after a write
+that succeeded; that needs a faulty device, or the simulator, where
+`35_kvlog` does it.
 
 The `xtc_aio_*` namespace calls (open, stat, rename, unlink, and the
 directory read) park only the calling fiber.  On io_uring the first four
@@ -83,9 +143,9 @@ after the stat makes the open fail instead of following it.
 ## Why choose this, and what not
 
 - **A rename-based spool** gives crash safety with no log and no lock:
-  the file system's atomic rename is the commit.  It costs a file per
-  item and three syncs per delivery; for many small items a log
-  (`07_kaka`) is cheaper.
+  the file system's atomic rename is the commit.  It costs a file and
+  an fsync per item and a directory sync per group; for many small
+  items a log (`07_kaka`) is cheaper.
 - **`xtc_fs_watch`** replaces a polling loop.  It is not a queue: it
   coalesces, so the consumer must rescan after each wake.
 - **The `xtc_aio` namespace calls** are for a fiber that must not block

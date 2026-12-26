@@ -26,10 +26,13 @@
  *             following a link, every leftover is removed, and
  *             xtc_fs_sync_dir makes the removals durable (recovery runs
  *             before the loop, where a blocking call is fine).
- *   producer  a proc delivers MESSAGES messages: xtc_aio_open_fd in tmp/,
- *             xtc_aio_pwrite, xtc_aio_fsync, xtc_aio_rename into new/,
- *             then xtc_aio_sync_dir(new/), after which the delivery
- *             counts as acknowledged.
+ *   producer  a proc delivers MESSAGES messages, GROUP at a time:
+ *             xtc_aio_open_fd in tmp/, one xtc_aio_submitn of every
+ *             file's write linked to its fsync, xtc_aio_rename into
+ *             new/, then one xtc_aio_sync_dir(new/), after which the
+ *             group counts as acknowledged.  Then one delivery whose
+ *             write the disk refuses, which must fail and stay out of
+ *             new/.
  *   consumer  a proc watches new/ (xtc_fs_watch_open/_wait/_close) and
  *             on each wake lists it with xtc_aio_dir_read.  It asks
  *             xtc_aio_stat with XTC_FS_NOFOLLOW what each entry is,
@@ -43,19 +46,24 @@
  * every check holds.
  *
  * Uses only the public xtc_* API, plus symlink(2) to plant the hostile
- * entry (this is a consumer program).
+ * entry and setrlimit(2) to make one write fail (this is a consumer
+ * program).
  */
 
-#define _POSIX_C_SOURCE 200809L /* symlink */
+#define _XOPEN_SOURCE 700 /* symlink, SIGXFSZ */
 
+#include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 #include "xtc.h"
 
 #define MESSAGES 12
+#define GROUP 4                 /* deliveries acknowledged together */
 #define BODY_MAX 256
 #define WAKE_TIMEOUT_NS (5000LL * 1000000) /* a stuck consumer gives up */
 
@@ -73,6 +81,9 @@ static struct {
 	int corrupt;                /* messages that failed their check */
 	int refused;                /* non-regular entries removed from new/ */
 	int wakes;                  /* watch wakes the consumer took */
+	int refused_rc;             /* what the refused delivery returned */
+	int refused_named;          /* 1 if it got a name in new/ anyway */
+	int refused_kept;           /* 1 if its file was still in tmp/ */
 	int err;                    /* first error, 0 if none */
 } g;
 
@@ -140,51 +151,121 @@ msg_check(const char *buf, size_t n)
 }
 
 /*
- * One delivery.  The file is complete and synced before it gets its
- * name in new/, so a consumer never sees a partial message, and the
- * delivery is acknowledged only after new/ is synced, so a crash cannot
- * take back a message the producer reported as delivered.
+ * Deliver messages [first, first + n) as one group, n <= GROUP.  Each
+ * file is complete and synced before it gets its name in new/, so a
+ * consumer never sees a partial message, and the group is acknowledged
+ * only after new/ is synced, so a crash cannot take back a message the
+ * producer reported as delivered.
+ *
+ * A group shares its syncs, which are what a delivery costs.  The n
+ * writes, each linked to its file's fsync, go out in one
+ * xtc_aio_submitn and are in flight together, so the file system
+ * commits them with a few device flushes instead of two each; and one
+ * sync of new/ covers all n names.
  */
 static int
-deliver(int seq)
+deliver(int first, int n)
 {
-	char name[32], tmp[1100], dst[1100], dir[1100], body[BODY_MAX];
-	size_t moved = 0;
-	int fd, n, rc;
+	xtc_aio_req_t req[2 * GROUP];
+	char body[GROUP][BODY_MAX], name[32], tmp[1100], dst[1100], dir[1100];
+	int fd[GROUP], i, opened, rc = XTC_OK;
 
-	snprintf(name, sizeof name, "%04d.msg", seq);
-	spool_path(tmp, sizeof tmp, "tmp", name);
-	spool_path(dst, sizeof dst, "new", name);
-	spool_path(dir, sizeof dir, "new", NULL);
-	n = msg_build(body, sizeof body, seq);
-	rc = xtc_aio_open_fd(tmp, XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL,
-	    &fd);
-	if (rc != XTC_OK)
-		return rc;
-	rc = xtc_aio_pwrite(fd, body, (size_t)n, 0, &moved);
+	for (i = 0; i < n; i++) {
+		xtc_aio_req_t w = XTC_AIO_REQ_INIT, f = XTC_AIO_REQ_INIT;
+
+		snprintf(name, sizeof name, "%04d.msg", first + i);
+		spool_path(tmp, sizeof tmp, "tmp", name);
+		if ((rc = xtc_aio_open_fd(tmp, XTC_FS_WRITE | XTC_FS_CREATE |
+		    XTC_FS_EXCL, &fd[i])) != XTC_OK)
+			break;
+		w.fd = f.fd = fd[i];
+		w.op = XTC_AIO_OP_WRITE;
+		w.buf = body[i];
+		w.len = (size_t)msg_build(body[i], BODY_MAX, first + i);
+		w.flags = XTC_AIO_LINK;  /* the fsync runs only after it */
+		f.op = XTC_AIO_OP_FSYNC;
+		req[2 * i] = w;
+		req[2 * i + 1] = f;
+	}
+	opened = i;
 	if (rc == XTC_OK)
-		rc = moved == (size_t)n ? xtc_aio_fsync(fd) : XTC_E_IO;
-	(void)xtc_fs_close(fd);
-	if (rc < 0 || (rc = xtc_aio_rename(tmp, dst)) != 0)
-		return rc < 0 ? rc : XTC_E_IO;
-	return xtc_aio_sync_dir(dir);
+		rc = xtc_aio_submitn(req, 2 * n, 0);
+	for (i = 0; i < opened; i++) {
+		const xtc_aio_req_t *w = &req[2 * i], *f = &req[2 * i + 1];
+
+		(void)xtc_fs_close(fd[i]);
+		/* A file counts only if its own fsync reported 0.  A write
+		 * that failed or fell short cancels the fsync linked to it,
+		 * so the fsync's result covers the write too. */
+		if (rc != XTC_OK || f->res == 0)
+			continue;
+		if (w->res < 0)
+			rc = (int)w->res;       /* the write's own error */
+		else if (w->res != (int64_t)w->len)
+			rc = XTC_E_IO;          /* a short write */
+		else
+			rc = (int)f->res;       /* the fsync's */
+	}
+	for (i = 0; i < n && rc == XTC_OK; i++) {
+		snprintf(name, sizeof name, "%04d.msg", first + i);
+		spool_path(tmp, sizeof tmp, "tmp", name);
+		spool_path(dst, sizeof dst, "new", name);
+		rc = xtc_aio_rename(tmp, dst);
+	}
+	spool_path(dir, sizeof dir, "new", NULL);
+	return rc == XTC_OK ? xtc_aio_sync_dir(dir) : rc;
+}
+
+/*
+ * One more delivery, which the disk refuses: it must not be acknowledged
+ * and must leave nothing in new/.  With the process's file-size limit at
+ * zero the kernel fails the write (EFBIG), as a full disk fails one
+ * (ENOSPC).  deliver() must report that error, which it can only learn
+ * from the fsync the write was linked to.  The file stays in tmp/, where
+ * the next start's recovery would find it; this run removes it.
+ */
+static void
+refused_delivery(void)
+{
+	xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+	struct rlimit lim, zero;
+	char name[32], p[1100];
+
+	if (getrlimit(RLIMIT_FSIZE, &lim) != 0) {
+		fail(XTC_E_SYS(errno), "getrlimit");
+		return;
+	}
+	zero = lim;
+	zero.rlim_cur = 0;
+	(void)signal(SIGXFSZ, SIG_IGN);  /* take the error, not the signal */
+	(void)setrlimit(RLIMIT_FSIZE, &zero);
+	g.refused_rc = deliver(MESSAGES + 1, 1);
+	(void)setrlimit(RLIMIT_FSIZE, &lim);
+
+	snprintf(name, sizeof name, "%04d.msg", MESSAGES + 1);
+	spool_path(p, sizeof p, "new", name);
+	g.refused_named = xtc_aio_stat(p, XTC_FS_NOFOLLOW, &st) == 0;
+	spool_path(p, sizeof p, "tmp", name);
+	g.refused_kept = xtc_aio_unlink(p) == 0;
 }
 
 static void
 producer(void *arg)
 {
-	int seq, rc;
+	int seq, n, rc;
 
 	(void)arg;
-	for (seq = 1; seq <= MESSAGES; seq++) {
-		if ((rc = deliver(seq)) != XTC_OK) {
+	for (seq = 1; seq <= MESSAGES; seq += n) {
+		n = MESSAGES - seq + 1 < GROUP ? MESSAGES - seq + 1 : GROUP;
+		if ((rc = deliver(seq, n)) != XTC_OK) {
 			fail(rc, "delivery");
 			return;
 		}
-		g.delivered++;
-		/* Space the deliveries so the consumer sees several wakes. */
+		g.delivered += n;
+		/* Space the groups so the consumer sees several wakes. */
 		(void)xtc_proc_sleep(2000000);
 	}
+	refused_delivery();
 }
 
 /*
@@ -437,6 +518,10 @@ main(int argc, char **argv)
 	    g.stale_removed, g.stale_removed == 1 ? "" : "s");
 	printf("producer: %d messages delivered, each synced and its name "
 	    "made durable\n", g.delivered);
+	printf("producer: a delivery the disk refused was %s\n",
+	    g.refused_rc == XTC_OK ? "ACKNOWLEDGED" : g.refused_named ?
+	    "not acknowledged BUT NAMED IN new/" :
+	    "not acknowledged and never reached new/");
 	printf("consumer: %d consumed %s, %d corrupt\n", g.consumed,
 	    g.in_order ? "in order" : "OUT OF ORDER", g.corrupt);
 	printf("consumer: refused %d entr%s that %s not a regular file\n",
@@ -448,6 +533,9 @@ main(int argc, char **argv)
 	check(g.stale_removed == 1, "recovery removed the partial delivery");
 	check(g.delivered == MESSAGES && g.consumed == MESSAGES &&
 	    g.in_order && g.corrupt == 0, "every message arrived, in order");
+	check(g.refused_rc == XTC_E_SYS(EFBIG) && !g.refused_named &&
+	    g.refused_kept,
+	    "the refused delivery failed with the write's error, in tmp/");
 	check(g.refused == 1, "the planted symlink was refused");
 	check(xtc_fs_exists(g_outside), "the symlink's target is untouched");
 	teardown();
