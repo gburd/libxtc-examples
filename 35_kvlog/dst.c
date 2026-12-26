@@ -152,7 +152,7 @@ writer_proc(void *arg)
 {
 	struct writer *me = arg;
 	struct kv kv;
-	int i, key;
+	int i, key, acked_on_fd = 0;
 	uint64_t val;
 
 	if (kv_open(&kv, me->path) != XTC_OK)
@@ -168,6 +168,7 @@ writer_proc(void *arg)
 		if (kv_put(&kv, key, val) != XTC_OK)
 			break; /* fail-stop: the store refuses until reopened */
 		me->acked++;
+		acked_on_fd = 1;
 		/* Now and then the writer closes its log and opens it again,
 		 * so a replay runs mid-workload, under the same faults, and
 		 * the store must come back with every put so far.  A fresh
@@ -194,18 +195,20 @@ writer_proc(void *arg)
 				return;
 			}
 			me->reopens++;
+			acked_on_fd = 0;
 			if (kv.seq != (uint64_t)me->acked)
 				break; /* a torn record ended the log: stop */
 		}
 	}
 	/* The simulator's view of what an fsync covered on this fd must
-	 * reach every acknowledged record.  Its frontier counts from this
-	 * fd's open, so the bytes are the ones acknowledged since then (a
-	 * mid-run reopen starts a new fd); a torn write can leave the
-	 * record whole in the writer's mind and short on disk, so those
-	 * seeds skip it. */
+	 * reach every acknowledged record.  The frontier belongs to the
+	 * descriptor, and a mid-run reopen starts a new one, through which
+	 * nothing has been synced until a put is acknowledged on it: before
+	 * that it has no frontier of this log's to compare, so the check
+	 * waits for one.  A torn write can leave the record whole in the
+	 * writer's mind and short on disk, so those seeds skip it too. */
 	me->durable = xtc_sim_io_durable_end(kv.fd);
-	me->synced_bytes = f.torn ? 0 : (int)kv.end;
+	me->synced_bytes = f.torn || !acked_on_fd ? 0 : (int)kv.end;
 	(void)kv_close(&kv);
 }
 

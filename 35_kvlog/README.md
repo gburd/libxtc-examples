@@ -100,7 +100,10 @@ Each run must end clean: `xtc_sim_check` holds, and in count mode
 (`xtc_sim_strict(0)`) `xtc_sim_nondeterminism_count` is 0, so nothing
 the run did read the real clock or the environment.  Each writer
 compares the simulator's fsync frontier for its fd
-(`xtc_sim_io_durable_end`) with the bytes it acknowledged.  Every seed
+(`xtc_sim_io_durable_end`) with the bytes it acknowledged, once a put
+has been acknowledged on that descriptor: a log reopened mid-run has a
+new descriptor, through which nothing has been synced until then.
+Every seed
 runs twice, and the two runs must agree on what was acknowledged and
 what was recovered.  A failing seed prints the command that replays
 it.  After the sweep the harness prints what the fault classes did
