@@ -95,7 +95,8 @@ separate rule the venue turns on.
 
 Measured 2026-12 on libxtc 2026.12.25 (`6432432d`), on a 2-socket
 112-core x86-64 Linux host, turbo off (every core at 1.9 GHz), all of it
-on one socket.  Medians of 10 runs (`bench_book`) and of 5 (the rest).
+on one socket.  Medians of 10 runs (`bench_book`) and of 5 (the venue
+tables), except where a row or COMPARISON.md gives its own count.
 
 **The bare engine**, one pinned core, `-O3`: `./bench_book 2000000 DEPTH`
 holds the book at DEPTH resting orders (`make bench` is the 20,000 rows).
