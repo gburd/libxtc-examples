@@ -124,13 +124,14 @@ timer tick (COMPARISON.md).  The 200,000 rows depend on what else is
 using the socket's cache: two sessions hours apart differed by up to 8%.
 
 **The venue**, `l2book --bench 300000` (4 client threads in the venue's
-own process, 2 shards, 2 fiber loops, the whole process on 12 cores):
+own process, 2 shards, 2 fiber loops, the whole process on 12 cores;
+medians of 8 runs):
 
 | what | how | result |
 |---|---|---|
-| round trip | 4 TCP clients, order + cancel, loopback | 160k round trips/s, p50 24.6 us, p99 31.2 us, p999 38.4 us |
-| book handler | the Isolate's `book_*` call | p50 128 ns, p99 220 ns, p999 350 ns |
-| session -> book hop | ingress timestamp to handler start | p50 1.03 us, p99 1.38 us (spinning shard); p50 4.3 us, p99 7.4 us with `--spin-us 0` (parked shard) |
+| round trip | 4 TCP clients, order + cancel, loopback | 161k round trips/s, p50 24.1 us, p99 30.2 us, p999 35.8 us |
+| book handler | the Isolate's `book_*` call | p50 128 ns, p99 213 ns, p999 335 ns |
+| session -> book hop | ingress timestamp to handler start | p50 1.03 us, p99 1.39 us (spinning shard); p50 4.2 us, p99 6.8 us with `--spin-us 0` (parked shard) |
 
 **The venue against an outside client**, on its own cores (the venue on
 12, a closed-loop client on 6 others, 16 symbols, 30 s runs).  With 4
