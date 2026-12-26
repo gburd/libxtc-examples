@@ -85,10 +85,11 @@ main(void)
 	bt_t *bt = NULL;
 	bm_opts_t bo = BM_OPTS_DEFAULT;
 	sx_db *a = NULL, *b = NULL;
-	char path[64] = "/tmp/sqlxtc-isolation-XXXXXX";
+	char path[256];
 	int fd;
 
 	g_fail = 0;
+	t_tmpl(path, sizeof path, "sqlxtc-isolation");
 	fd = mkstemp(path);
 	if (fd < 0) { perror("mkstemp"); return 1; }
 	(void)close(fd);

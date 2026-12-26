@@ -81,11 +81,12 @@ main(void)
 	bt_t *bt = NULL;
 	bm_opts_t bo = BM_OPTS_DEFAULT;
 	sx_db *db = NULL;
-	char path[64] = "/tmp/sqlxtc-savepoint-XXXXXX";
+	char path[256];
 	int fd;
 
 	g_fail = 0;
 	if (sx_init() != SX_OK) { fprintf(stderr, "FAIL: sx_init\n"); return 1; }
+	t_tmpl(path, sizeof path, "sqlxtc-savepoint");
 	fd = mkstemp(path);
 	if (fd < 0) { perror("mkstemp"); return 1; }
 	(void)close(fd);

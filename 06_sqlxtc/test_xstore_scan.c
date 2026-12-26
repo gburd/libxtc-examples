@@ -26,8 +26,12 @@
 #include "bufmgr.h"
 #include "btree.h"
 #include "xstore.h"
+#include "t_tmp.h"
 
 static int g_fail;
+#ifdef CK
+#undef CK
+#endif
 #define CK(c, msg) do { if (!(c)) { \
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
 	g_fail = 1; } } while (0)
@@ -64,7 +68,7 @@ main(void)
 {
 	bm_t *bm = NULL; bt_t *bt = NULL;
 	bm_opts_t bo = BM_OPTS_DEFAULT;
-	char path[64] = "/tmp/sqlxtc_scanXXXXXX";
+	char path[256];
 	int fd;
 	sx_db *db = NULL;
 	sx_stmt *st = NULL;
@@ -73,6 +77,7 @@ main(void)
 	xstore_scan_t *sc;
 	int64_t rid; const uint8_t *rec; int reclen, nscan = 0;
 
+	t_tmpl(path, sizeof path, "sqlxtc-scan");
 	fd = mkstemp(path); if (fd < 0) { perror("mkstemp"); return 1; }
 	close(fd);
 	bo.path = path; bo.page_size = 4096; bo.n_frames = 64; bo.lsn_off = 0;

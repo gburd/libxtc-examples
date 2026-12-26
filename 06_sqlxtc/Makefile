@@ -1282,10 +1282,14 @@ test-compat: $(TARGET)
 # The server tests keep their files under TMPDIR and leave none there
 # (test/test_tmp_clean.sh; not part of make test).  A path spelled out
 # under /tmp would escape both TMPDIR and that check, so make test
-# refuses one.
+# refuses one in a test script, and a string that starts with /tmp/ in
+# a C test (t_tmpl() in t_tmp.h builds the name under TMPDIR).
 test: test-tmp-names
 test-tmp-names:
-	@if grep -n '/tmp/' test/*.sh test/*.py; then \
+	@bad=0; \
+	grep -n '/tmp/' test/*.sh test/*.py && bad=1; \
+	grep -n '"/tmp/' test_*.c test/*.c && bad=1; \
+	if [ $$bad = 1 ]; then \
 	    echo "FAIL: the lines above name a path under /tmp; use TMPDIR"; \
 	    exit 1; \
 	fi
