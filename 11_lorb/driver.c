@@ -20,8 +20,8 @@
  *	         n_initial resting orders to seed    (default 11000)
  *	         seed      PRNG seed                  (default 12345)
  *	         price_sd  spread of the prices around the centre, in
- *	                   ticks: the book has about 7 * price_sd price
- *	                   levels (default 50)
+ *	                   ticks: the wider, the more price levels the
+ *	                   book has (default 50; the README has counts)
  */
 
 #include <math.h>
@@ -411,8 +411,8 @@ main(int argc, char **argv)
 		    "  n_orders  processed orders to time  (default 1000000)\n"
 		    "  n_initial resting orders to seed    (default 11000)\n"
 		    "  seed      PRNG seed                 (default 12345)\n"
-		    "  price_sd  spread of the prices, in ticks: about\n"
-		    "            7 * price_sd price levels (default 50)\n",
+		    "  price_sd  spread of the prices, in ticks: the wider,\n"
+		    "            the more price levels (default 50)\n",
 		    argv[0]);
 		return 0;
 	}

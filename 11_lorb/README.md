@@ -145,12 +145,14 @@ nix develop --command bash -c 'cd examples/11_lorb && make'
 make test                       # build + run the unit + differential tests
 ./lorb                          # 1,000,000 orders, 11,000 resting, seed 12345
 ./lorb 2000000 11000 42         # n_orders  n_initial  seed
-./lorb 1000000 11000 42 5000    # ... price_sd: about 35,000 price levels
+./lorb 1000000 11000 42 5000    # ... price_sd: about 37,000 price levels
 ```
 
 The fourth argument is the spread of the generated prices in ticks (the
-standard deviation around the centre; default 50), which sets how many
-price levels the book has: about seven times it.
+standard deviation around the centre; default 50).  The wider it is, the
+more price levels the book has, though not in proportion: a million
+orders leave 727 levels at the default and 37,596 at 5000.  The table
+below has the counts.
 
 The driver prints the engine's throughput, the book it ended with, and
 the latency percentiles of the stream and of each kind of order:
