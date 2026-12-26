@@ -282,9 +282,10 @@ decode_cmd(const unsigned char *b, uint32_t n, uint32_t account,
 	return 0;
 }
 
-/* Drain the mailbox: every report the books sent, written back. */
+/* Drain the mailbox: every report the books sent, written back.
+ * *wrote is set when there was one. */
 static int
-session_drain(int fd)
+session_drain(int fd, int *wrote)
 {
 	void *m;
 	size_t sz;
@@ -295,12 +296,34 @@ session_drain(int fd)
 			uint32_t n = encode_report(m, rec);
 			if (n > 0)
 				rc = send_frame(fd, rec, n);
+			*wrote = 1;
 		}
 		xtc_free(m);
 		if (rc != 0)
 			return -1;
 	}
 	return 0;
+}
+
+/*
+ * Look for the report of a command just sent, before parking.  A book
+ * answers in about a microsecond.  A session that parks first pays for
+ * the park twice: the book's thread makes a system call to wake this
+ * loop, and this thread has to be switched back in.  So keep looking,
+ * yielding between looks so the loop's other sessions run, for as long
+ * as --spin-us allows (the bound the shards' own busy-poll has; 0
+ * parks at once).
+ */
+static int
+session_await(int fd)
+{
+	uint64_t until = venue_now_ns() + (uint64_t)g_opts->spin_ns;
+	int wrote = 0, rc;
+
+	while ((rc = session_drain(fd, &wrote)) == 0 && !wrote &&
+	    venue_now_ns() < until)
+		xtc_yield();
+	return rc;
 }
 
 struct conn_args {
@@ -365,8 +388,9 @@ session_fiber(void *arg)
 		uint32_t rev = 0;
 		ssize_t r;
 		size_t off;
+		int wrote = 0;
 
-		if (session_drain(fd) != 0)
+		if (session_drain(fd, &wrote) != 0)
 			break;
 		r = recv(fd, buf + have, sizeof buf - have, 0);
 		if (r == 0)
@@ -395,6 +419,8 @@ session_fiber(void *arg)
 		if (off > 0) {
 			memmove(buf, buf + off, have - off);
 			have -= off;
+			if (session_await(fd) != 0)
+				break;
 		}
 	}
 out:

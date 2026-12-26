@@ -84,7 +84,11 @@ separate rule the venue turns on.
   per (sender, shard), and a busy shard costs its senders no system call:
   a sender writes the wake byte only to a shard that is parking.
 - **Busy-poll when idle** (`--spin-us`, default 50): a shard keeps checking
-  its rings before it parks, so a burst never pays a wake.
+  its rings before it parks, so a burst never pays a wake.  A session
+  that has just sent a command does the same for its report, yielding to
+  its loop's other sessions between looks: the book answers in about a
+  microsecond, and parking first would cost the book's thread a system
+  call to wake the loop.
 
 ## Numbers (this host, measured; regenerate on yours)
 
