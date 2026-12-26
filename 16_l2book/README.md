@@ -158,7 +158,9 @@ the session layer, not the books:
 
 (The last row is from 3 runs, with the venue on 10 cores, one for each
 of its threads at 8 loops, and the client on 9; its p50 at 8 loops is
-98 us, its p99 174 us.)
+98 us, its p99 174 us.  It may read a few percent low: it was taken
+with an idle second venue on the same cores, and it is the one figure
+here that the check of what that costs did not cover.)
 
 Each fiber loop carries about 85,000 round trips a second, and at that
 rate its thread has no time left.  About a quarter of it is user space
@@ -188,10 +190,13 @@ the engine this one takes its feature set from, on the same host
   scenarios; theirs is 2.4-12 us in all but one.
 - **End to end over loopback TCP, one closed-loop client.** l2book's
   p50 is 19.5 us (49k round trips/s); with 8 fiber loops and 16 clients
-  it carries 445k round trips/s at a 35 us p50. Their gateway as shipped
-  is 2.1 ms (500 round trips/s), because it polls each session's
-  outbound stream every 2 ms. With that poll set to 20 us it is 107 us.
-  The two venues do not do the same work per order; see COMPARISON.md.
+  it carries 445k round trips/s at a 35 us p50 (with the comparison's
+  client; the client of the tables above reads 467k for the same
+  venue, and the two differ by 3% to 6% either way). Their gateway as
+  shipped is 2.1 ms (500 round trips/s), because it polls each
+  session's outbound stream every 2 ms. With that poll set to 20 us it
+  is 107 us. The two venues do not do the same work per order; see
+  COMPARISON.md.
 
 ## Run it
 
@@ -266,8 +271,9 @@ in 2.2: a pid now names its loop by a process-wide id).  Until the fix
 the fibers ran on one standalone loop, which capped the venue near 140k
 round trips/s; they now run on an `xtc_exec` of their own
 (`--fiber-loops`, default 2), each connection pinned to one loop.  With
-8 fiber loops, 4 shards, and 16 clients: 445k round trips/s, p50 35 us
-(1, 2, and 4 loops: 95k, 185k, 345k; see `COMPARISON.md`).
+8 fiber loops, 4 shards, and 16 clients, and the comparison's client:
+445k round trips/s, p50 35 us (1, 2, and 4 loops: 95k, 185k, 345k; see
+`COMPARISON.md`).
 
 ## Files
 

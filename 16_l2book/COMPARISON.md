@@ -239,7 +239,8 @@ gave one client a p50 of 26.1 us before and 20.0 us after.
 16 clients, 1, 2, 4, and 8 fiber loops give 95k, 185k, 345k, and 445k
 round trips/s, and the p50 falls from 156 us to 35 us. Up to 4 loops
 each doubling nearly doubles the rate: a loop carries about 90,000
-round trips a second, which takes all of its thread's time, and about
+round trips a second (about 85,000 as the README's tables measure it,
+with another client), which takes all of its thread's time, and about
 two thirds of that time is the kernel's TCP path (the receives and the
 send of each round trip, and the loopback delivery the send runs). The
 book shards are not the limit: in a separate sweep over 16 symbols, 1,
