@@ -625,7 +625,12 @@ check_avl(const lob_limit_t *l, const lob_limit_t *parent, int lo, int hi)
  * Many price levels coming and going: one order per level, added at a
  * random price or cancelled, so levels are inserted into and deleted
  * from every part of both trees (leaves, one child, two children, the
- * root), and stops do the same to the stop trees.
+ * root), and stops do the same to the stop trees.  Levels leave through
+ * fills as well: a stop at or through the opposite best quote is
+ * elected as it is added and trades as a market order, and its fills
+ * elect others.  So id_at and stop_at can name an order that has since
+ * traded; cancelling one is a no-op, and the tree checks do not depend
+ * on the two arrays.
  */
 static void
 test_avl_heights_under_churn(lob_book_t *b)
@@ -644,9 +649,10 @@ test_avl_heights_under_churn(lob_book_t *b)
 		rs ^= rs >> 7;
 		rs ^= rs << 17;
 		px = 1 + (int)(rs % PRICES);
-		buy = px <= PRICES / 2;	/* bids below asks: nothing trades */
+		buy = px <= PRICES / 2;	/* bids below asks: no limit crosses */
 		if ((rs >> 40) % 4 == 0) {
-			/* A stop that no trade elects (there are none). */
+			/* A stop on the other side: it rests, or is elected
+			 * on entry and trades (see above). */
 			if (stop_at[px] != 0) {
 				lob_cancel_stop_order(b, stop_at[px]);
 				stop_at[px] = 0;

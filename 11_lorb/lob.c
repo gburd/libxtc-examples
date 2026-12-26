@@ -762,11 +762,10 @@ begin_op(lob_book_t *b)
 	 * Here the call is cheap but not free.  The engine is
 	 * single-threaded and holds no read-side across an op, so the
 	 * registry scan finds no reader and returns at once -- which still
-	 * costs about 7% of throughput and 8% of the median op on one
-	 * pinned core, and buys a p999 about 39% better plus a flat
-	 * allocation profile.  The tail improves because the retirements
-	 * are what grow the allocator's and the hash buckets' working set.
-	 * driver.c reports both halves.
+	 * costs throughput and some of the median op, and buys a lower
+	 * p999 plus a flat allocation profile.  The tail improves because
+	 * the retirements are what grow the allocator's and the hash
+	 * buckets' working set.  The README has the measured trade.
 	 */
 	xtc_rcu_synchronize();
 	b->executed_orders_count = 0;
