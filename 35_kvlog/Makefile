@@ -4,7 +4,8 @@
 #   make              kvlog (real I/O), kvlog_inject, kvlog_dst
 #   make test         kvlog and kvlog_inject against expected output, then
 #                     kvlog_dst over 40 seeds (each fsync is a real one
-#                     on the temporary directory: about 0.2 s a seed)
+#                     on the temporary directory: about 0.2 s a seed) and
+#                     over the pinned seeds
 #   make sweep        SEEDS seeds (default 2000) from BASE (default 0)
 #   make check-plant  each planted bug, which the harness must catch
 #
@@ -31,6 +32,15 @@ LIBXTC_SIM = $(XTC_SIM_BUILD)/libxtc.a -pthread \
 SEEDS ?= 2000
 BASE  ?= 0
 PLANTS = 1 2
+# Seeds that failed once, kept as reproducers: `make test` replays each.
+# Both made the harness report "the fsync frontier N is short of the M
+# acknowledged bytes" for a log that had lost nothing, before dst.c
+# waited for a put on the descriptor it asks about.  NB: a seed fixes the
+# store's exact sequence of reads and writes, so a change to that
+# sequence retires a pin.  Check then that each still fails with its fix
+# taken out, and search for successors if not; a pin that passes without
+# its fix guards nothing.
+PINNED = 70 3050
 DST_CFLAGS = -D_GNU_SOURCE -DKV_REPLAY_RECS=4
 
 .PHONY: all test sweep check-plant clean
@@ -56,6 +66,7 @@ test: kvlog kvlog_inject kvlog_dst
 	./kvlog --help >/dev/null
 	./kvlog_inject --help >/dev/null
 	./kvlog_dst 0 40
+	for s in $(PINNED); do ./kvlog_dst --replay $$s || exit 1; done
 	./kvlog_dst --help >/dev/null
 	@rm -f kvlog.out kvlog_inject.out
 
