@@ -69,6 +69,18 @@ no sharing while the shards run, and main merges them with `xtc_hll_merge`,
 which is exact: the merged sketch is the sketch of the union.  This is the
 pattern `xtc_prob(3)` recommends, since the structures take no locks.
 
+## Throughput
+
+With `N_LINES` raised to 2,000,000 the four shards take 1.15 s on four
+cores: 6.9 million lines a second, 1.7 million a core, with the
+generation of the lines included.  A profile splits that into the
+generator's `snprintf` (about a third), the parse stage (a quarter),
+and the Bloom filter and the sketches with their hashing (a fifth); the
+stream stages themselves cost under 5%.  The shards share nothing, so
+the rate follows the cores: with `N_SHARDS` at 18, on 18 cores, the
+program ran 30.5 million lines a second, 1.69 million a core.  (A
+2-socket 112-core x86-64 Linux host, turbo off, 2026-12.)
+
 ## Design choices
 
 * **One shard per loop, nothing shared.**  Each shard owns its generator,

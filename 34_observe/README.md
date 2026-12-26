@@ -114,3 +114,12 @@ over an `xtc_par` pool of three threads (the calling thread is worker 0).
 chunks it ran.  A pool blocks the thread that calls `xtc_par_run`, so in
 a server the report runs off the loop: here it runs after the loop has
 stopped.
+
+The ranking is quadratic on purpose, and 72 items are too few to show
+what the pool buys.  The same job over 20,000 items takes 293 ms on one
+worker, 73.5 ms on 4, 36.8 ms on 8, and 16.4 ms on 18 (17.9 times
+faster), the same whether the workers are pinned (`xtc_par_opts_t.cpus`)
+or not on an otherwise idle set of cores.  At 2,000 items a dispatch is
+2.2 ms on one worker and 0.13 ms on 18, 17.2 times: the hand-off to the
+workers starts to show.  (A 2-socket 112-core x86-64 Linux host, turbo
+off, 2026-12.)

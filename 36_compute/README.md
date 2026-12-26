@@ -96,6 +96,16 @@ else wants), which suits a batch pool on a server's cores but would leave
 this job waiting on a busy host.  Both are Linux policies; elsewhere
 the calls are `XTC_E_NOSYS` and the program goes on without them.
 
+The pool's throughput follows its thread count for as long as every
+thread has a core.  Eighteen fibers on one loop, each making 100
+blocking calls of 1.7 ms of checksum, completed 599 calls a second with
+one pool thread (`xtc_runtime_set_blocking_threads`), 2,398 with 4,
+4,780 with 8, 9,490 with 16, and 10,040 with 17.  An 18th pool thread
+on the same 18 cores, which with the loop's makes 19 threads, cost
+about 9%: 9,100 calls a second.  In three runs each, a 9th pool thread
+on 9 cores cost 7%, and a 5th on 5 cores cost nothing.  (A 2-socket
+112-core x86-64 Linux host, turbo off, 2026-12.)
+
 ## 4. On a device
 
 `xtc_accel_probe` lists the GPUs and NPUs present (none is not an
