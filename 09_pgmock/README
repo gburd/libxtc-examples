@@ -58,3 +58,37 @@ its conninfo).  Over a Unix socket psql sends no SSLRequest.
 Any query text returns a single-column, single-row result "1"; the mock
 does not parse SQL.  Terminate (X) or a client disconnect exits the
 backend proc cleanly.
+
+Measured
+--------
+
+2026-12-25, a 2-socket 112-core x86-64 Linux host, turbo off, libxtc
+2026.12.25 on io_uring.  The server (one loop, so one core) and a
+closed-loop client were pinned to separate cores of one socket.  Each
+connection sends "select 1" as a simple query and waits for the reply;
+30 s runs, five per point, median:
+
+  connections   queries/s       p50       p99
+            1      55,600   17.7 us   24.3 us
+           10     110,400   80.9 us    158 us
+          100     111,300    885 us    975 us
+        1,000     101,500    9.8 ms   10.4 ms
+       10,000      94,300    106 ms    118 ms
+
+The one loop is busy from 10 connections up (its core is 100% busy at
+10, 100, and 1,000; 65% at one), so more connections add latency, not
+throughput.  pgbench 17 with 100 clients gets 112,000 tps from a
+script file holding "select 1;" (pgbench -n -f FILE).  Its built-in
+scripts do not run against the mock: they start with a catalog query
+whose answer has three columns, and the mock answers every query with
+one.
+
+Connect, StartupMessage, one query, and close over the Unix socket:
+33,300 a second from one client thread, 61,200 from nine.  Over
+loopback TCP the same test measures the client, not the server: at
+15,000 connections a second the client spent 93% of its CPU time in
+connect(), most of it searching for a free port, and the server's
+core was two thirds busy.
+
+Every connection is a parked proc.  Resident memory grows by 6.6 KiB
+per open connection: 4.6 MiB with none, 69 MiB with 10,000.
