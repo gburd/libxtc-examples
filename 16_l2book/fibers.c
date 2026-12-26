@@ -478,27 +478,55 @@ subscribe_all(int on)
 		(void)venue_to_book(i, on ? VT_SUBSCRIBE : VT_UNSUBSCRIBE, &c);
 }
 
+/* The largest framed update: a 4-byte length and encode_md's 28 bytes. */
+#define MD_FRAME_MAX	32
+
+/* Frame one update at b and free its message.  Returns the frame's
+ * length. */
+static size_t
+md_put(unsigned char *b, void *m, size_t sz)
+{
+	uint32_t len = 0;
+
+	if (sz == sizeof(struct venue_md)) {
+		len = encode_md(m, b + 4);
+		b[0] = (unsigned char)len;
+		b[1] = b[2] = b[3] = 0;
+		len += 4;
+	}
+	xtc_free(m);
+	return len;
+}
+
 static void
 md_fiber(void *arg)
 {
 	struct conn_args *ca = arg;
 	int fd = ca->fd;
-	unsigned char rec[64];
+	unsigned char out[8192];
 
 	xtc_free(ca);
 	subscribe_all(1);
 	while (!xtc_atomic_load_i32(&venue_stopping, xtc_mo_seq_cst)) {
 		void *m;
-		size_t sz;
+		size_t sz, n;
 		int rc = xtc_recv(&m, &sz, 500LL * 1000 * 1000);
 		if (rc == XTC_E_TIMEDOUT)
 			continue;
 		if (rc != XTC_OK)
 			break;
-		rc = sz == sizeof(struct venue_md) ?
-		    send_frame(fd, rec, encode_md(m, rec)) : 0;
-		xtc_free(m);
-		if (rc != 0)
+		n = md_put(out, m, sz);
+		/* The books can publish faster than one write per update can
+		 * carry, and a fiber that always finds a message waiting never
+		 * parks, which would keep the sessions on its loop from
+		 * running at all.  So let them run first, then frame every
+		 * update that is waiting and write them all at once: one
+		 * system call per turn, however many updates it holds. */
+		xtc_yield();
+		while (n + MD_FRAME_MAX <= sizeof out &&
+		    xtc_recv(&m, &sz, 0) == XTC_OK)
+			n += md_put(out + n, m, sz);
+		if (write_full(fd, out, n) != 0)
 			break;
 	}
 	subscribe_all(0);
