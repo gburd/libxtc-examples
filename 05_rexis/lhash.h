@@ -41,7 +41,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 #define LH_SEG_SHIFT 10
 /* Bucket heads per segment. */
@@ -57,20 +56,21 @@ typedef struct lh_key {
 	uint64_t k0, k1;
 } lh_key_t;
 
-/* Draw a key from /dev/urandom.  Where that cannot be read the key is
- * the time and the key's own address: a guess is then as hard as the
- * address space layout, no harder. */
-static inline void
+/* Draw a key from /dev/urandom.  Returns 0, or -1 if it cannot be
+ * read.  The caller must then fail rather than make its table: any key
+ * it could make up instead (the time, an address) is one an attacker
+ * can guess, and a guessed key is no key. */
+static inline int
 lh_key_init(lh_key_t *k)
 {
 	FILE *f = fopen("/dev/urandom", "rb");
+	size_t n = 0;
 
-	if (f == NULL || fread(k, sizeof *k, 1, f) != 1) {
-		k->k0 = (uint64_t)time(NULL) * 0x9e3779b97f4a7c15ULL;
-		k->k1 = (uint64_t)(uintptr_t)k;
-	}
-	if (f != NULL)
+	if (f != NULL) {
+		n = fread(k, sizeof *k, 1, f);
 		(void)fclose(f);
+	}
+	return n == 1 ? 0 : -1;
 }
 
 #define LH_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))

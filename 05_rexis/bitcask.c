@@ -856,7 +856,12 @@ bitcask_open(const char *dir, bitcask_t **out)
 	if (dir == NULL || out == NULL) return -1;
 	bc = calloc(1, sizeof *bc);
 	if (bc == NULL) return -1;
-	lh_key_init(&bc->hkey);
+	if (lh_key_init(&bc->hkey) != 0) {
+		fprintf(stderr, "bitcask: cannot read /dev/urandom for the "
+		    "index hash's key; refusing to open\n");
+		free(bc);
+		return -1;
+	}
 	if (lh_init(&bc->idx, IDX_BUCKETS, __idx_alloc, __idx_mfree,
 	    NULL) != 0) {
 		free(bc);

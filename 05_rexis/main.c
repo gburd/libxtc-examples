@@ -749,6 +749,9 @@ main(int argc, char **argv)
 			fprintf(stderr, "failed to create database: "
 			    "--max-memory is below the empty keyspace's "
 			    "bucket array\n");
+		else if (rc == XTC_E_IO)
+			fprintf(stderr, "failed to create database: cannot "
+			    "read /dev/urandom for the table hash's key\n");
 		else
 			fprintf(stderr, "failed to create database: %s\n",
 			    xtc_strerror(rc));

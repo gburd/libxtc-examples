@@ -754,7 +754,10 @@ db_create(const db_opts_t *opts, db_t **out)
 	if ((db = xtc_calloc(1, sizeof(*db))) == NULL)
 		return XTC_E_NOMEM;
 
-	lh_key_init(&db->hkey);
+	if (lh_key_init(&db->hkey) != 0) {
+		xtc_free(db);
+		return XTC_E_IO;
+	}
 	db->opts = opts ? *opts : (db_opts_t)DB_OPTS_DEFAULT;
 	if (db->opts.n_buckets == 0)
 		db->opts.n_buckets = 65536;

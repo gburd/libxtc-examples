@@ -118,10 +118,12 @@ typedef enum db_op_kind {
 /* Database handle */
 typedef struct db db_t;
 
-/* Create/destroy.  With persist_dir, db_create reloads the log and
- * fails (XTC_E_INTERNAL) if the log cannot be opened or a key in it
- * cannot be rebuilt.  A write the log then refuses stops the process
- * (exit 74) before the write is acknowledged. */
+/* Create/destroy.  db_create fails (XTC_E_IO) if it cannot draw the
+ * table hash's random key from /dev/urandom.  With persist_dir, it
+ * reloads the log and fails (XTC_E_INTERNAL) if the log cannot be
+ * opened or a key in it cannot be rebuilt.  A write the log then
+ * refuses stops the process (exit 74) before the write is
+ * acknowledged. */
 int  db_create(const db_opts_t *opts, db_t **out);
 void db_destroy(db_t *db);
 

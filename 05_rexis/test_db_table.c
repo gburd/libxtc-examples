@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #include "db.h"
 #include "t_assert.h"
@@ -378,10 +379,36 @@ test_hash_is_keyed(void)
 		ASSERT(lh_hash(&k, msg, v[i].len) == v[i].want);
 	k.k1 ^= 1;
 	ASSERT(lh_hash(&k, msg, 8) != v[3].want);
-	lh_key_init(&a);
-	lh_key_init(&b);
+	ASSERT(lh_key_init(&a) == 0);
+	ASSERT(lh_key_init(&b) == 0);
 	ASSERT(a.k0 != b.k0 || a.k1 != b.k1);
 	printf("  ok   hash_is_keyed\n");
+}
+
+/*
+ * A table that cannot draw its key is not made.  With no file
+ * descriptor to be had, /dev/urandom cannot be opened, and nothing else
+ * db_create does without a persist_dir needs one: so it fails for want
+ * of the key and of nothing else.
+ */
+static void
+test_no_key_no_table(void)
+{
+	struct rlimit old, none;
+	db_t *db = NULL;
+	int rc;
+
+	ASSERT(getrlimit(RLIMIT_NOFILE, &old) == 0);
+	none = old;
+	none.rlim_cur = 0;
+	ASSERT(setrlimit(RLIMIT_NOFILE, &none) == 0);
+	rc = db_create(NULL, &db);
+	ASSERT(setrlimit(RLIMIT_NOFILE, &old) == 0);
+	ASSERT(rc == XTC_E_IO);
+	ASSERT(db == NULL);
+	ASSERT(db_create(NULL, &db) == 0);
+	db_destroy(db);
+	printf("  ok   no_key_no_table\n");
 }
 
 /* db_keys visitor: append each key and a space to the string at user. */
@@ -441,6 +468,7 @@ int
 main(void)
 {
 	test_hash_is_keyed();
+	test_no_key_no_table();
 	test_tables_draw_own_key();
 	test_grows_and_stays_fast();
 	test_growth_is_budgeted();
