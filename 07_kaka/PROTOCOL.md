@@ -61,7 +61,7 @@ METADATA (0x05) is reserved, not implemented.
 | 3 | STORAGE     | write or fsync failed; the partition accepts no more writes. The batch may be partly on disk; it is not acked | kept |
 | 4 | TIMEOUT     | the partition or offset store did not answer in time; the request may still complete | kept |
 | 5 | SHUTDOWN    | broker shutting down | kept |
-| 6 | GROUP       | offset store full or failed | kept |
+| 6 | GROUP       | offset store full or failed. After a failed fsync the commit may be on disk and take effect at a restart; it is not acked | kept |
 
 ## Record
 

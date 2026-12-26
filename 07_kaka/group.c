@@ -31,7 +31,11 @@
 #include "partition.h"        /* plog_* for durable offset commits */
 
 #define GRP_MAX_ENTRIES  1024
-#define GRP_BATCH        64     /* commits per fdatasync */
+/* The most COMMITs one fdatasync acks.  With more clients than this
+ * committing at once, a commit waits for more than one sync (measured:
+ * four at 256 clients).  A batch's requests live on the coordinator
+ * proc's stack, 104 bytes each. */
+#define GRP_BATCH        64
 
 /* On-disk key layout for a committed offset: fixed group/topic name
  * fields plus the partition, so replay reconstructs the entry exactly

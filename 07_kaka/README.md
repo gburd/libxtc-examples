@@ -115,8 +115,8 @@ When a segment rolls closed its records are durable on disk, so they are
 EVICTED from RAM; a read of an evicted offset is served from the segment
 file through the segment's sparse offset index (`plog_fetch`).  The
 records held in RAM therefore stay bounded (~2 segments a partition)
-regardless of how many messages have been appended -- verified by
-test_partition's `bounded_memory` case (20,000 appends, RAM peak ~1300
+regardless of how many messages have been appended (verified by
+test_partition's `bounded_memory` case: 20,000 appends, RAM peak ~1300
 records, evicted reads still correct).  Recovery does not load records
 into RAM: it scans the segments to rebuild the index (CRC-checking the
 newest one), and the RAM window starts empty.
@@ -214,14 +214,16 @@ Measured 2026-12-26 on a 2-socket 112-core x86-64 Linux host, turbo
 off, with `kaka_load` (this directory): the broker on 8 cores and the
 load generator on 11 others of one socket, over loopback TCP, data on
 an NVMe drive whose flush takes about 0.83 ms (about 1,200 fdatasyncs a
-second) under a copy-on-write file system.  Each figure is the median
+second) under btrfs.  Each figure is the median
 of 5 runs (6 for the commit rates, 3 for the largest restart); a
 produce or commit run is 30 s.  Other work was running on the rest of
 the socket, and two identical runs differed by up to 6%, so read a
 difference smaller than that as none.  Latency is one PRODUCE to its
 ack.  These are one host's numbers on one file system: the durable
 figures follow the drive's flush rate, and the cost of partitions
-below was not measured on any other file system.
+below is btrfs's (concurrent fsyncs of different files contend on
+its log); it was not measured on XFS or ext4 and is probably not
+theirs.
 
 Durable acks (the default), 100-byte records, one record a request,
 one partition:
@@ -243,12 +245,20 @@ sync carries about 134 of them.  (Waiting longer was measured: it
 gained 16% here and lost 9% for producers that pause 2 ms between
 requests, so the wait stayed.)
 
+One fdatasync acks at most 256 produces (`PART_BATCH`; it was 64).
+That raised 256 producers on a partition from 43,700 to 55,700
+records/s (+27%, 5 pairs of runs).  At 64 producers, where both caps
+put the same 64 requests behind each sync, 21 pairs of runs measured
+-1.08% for the larger cap (range -8.9..+9.8; 14 of the 21 negative,
+sign test p = 0.19): inside what two identical runs differ by, so no
+cost was found there and one beyond about 3% is excluded.
+
 Partitions do not add throughput on one loop and one drive, they
 divide the flushes.  64 producers over 1, 4, 16, and 64 partitions:
 40,600, 39,000, 27,900, and 17,800 records/s.  Each partition syncs
 its own file, and at 64 partitions the broker issues 17,500 fdatasyncs
 a second and spends 3.3 cores in them, most of it contending inside
-the file system's fsync.
+btrfs's fsync.
 
 What a request carries matters more than how many there are:
 
@@ -282,7 +292,12 @@ Consumer-group offset commits are fdatasync'ed before their ack, and
 commits queued together share the sync: 1, 4, 16, 64, and 256 clients
 commit 1,210, 2,440, 9,070, 28,700, and 44,200 offsets a second, at a
 p50 of 0.8, 1.6, 1.7, 2.2, and 5.6 ms.  (One sync per commit gave
-about 1,220 a second whatever the clients.)
+about 1,220 a second whatever the clients.)  Up to 64 clients a sync
+carries half of them (2, 8, and 32 commits at 4, 16, and 64): they
+form two groups that alternate, and a commit waits two syncs.  At 256
+a sync carries 63, which is the coordinator's cap of 64 commits a
+sync (`GRP_BATCH`), so each commit waits four: the cap, not the
+drive, sets that rate.  Raising it was not measured.
 
 Restart: the broker listens at once, and a partition is opened by the
 first request that names it, which waits for the scan of that
@@ -309,14 +324,16 @@ Built and tested (`make test`, in-process, no daemon):
     them through a real xtc loop: PRODUCE/FETCH, the credit window
     (peak in-flight <= 4), metrics and the memory budget (over-cap
     PRODUCE answered with a MEMORY error, nothing stored), group commit
-    (200 queued produces, one fdatasync), fail-stop after an fsync error,
+    (200 queued produces, one fdatasync), a failed fsync failing every
+    produce of its batch and the partition fail-stop after it,
     the budget tracking live RAM rather than lifetime bytes, and a
     request that outlives its connection's timeout (it owns its payload).
   * `group.c` -- the offset coordinator; `test_group` covers commit /
     fetch, isolation, replay after a restart, and group commit (queued
     commits share an fdatasync, none is acked before it, a full table
     refuses a new key without making it durable and still takes the
-    known ones).
+    known ones, a restart serves every key's last acked offset, and a
+    failed fsync refuses its whole batch).
 
 The networked paths (accept back-off under fd exhaustion, SIGTERM drain
 of a loaded broker, COMMIT/OFFSETS across a kill -9, kill -9 crash
@@ -335,6 +352,15 @@ Durability modes (main.c):
     every N ms, on segment roll, and at shutdown.  A broker crash loses
     nothing (the page cache survives it); a kernel crash or power loss
     can lose up to N ms of acked records.
+
+An ack is a promise; an error is not the opposite promise.  A batch
+is written to its segment and then fdatasync'ed, so when the sync
+fails (a STORAGE error for every produce of the batch, a GROUP error
+for every commit) the records are not acked but may be in the file,
+and a broker restarted on that directory serves them: a refused
+produce can reappear, and a refused offset commit can take effect.
+A client that gets either error must treat the outcome as unknown,
+as it would a timeout.  The log is not rolled back on a failed sync.
 
 Not built: replication, consumer-group membership and rebalancing,
 METADATA, time-based retention, compaction.
