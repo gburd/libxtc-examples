@@ -221,16 +221,6 @@ __rec_size(const struct idx_entry *e)
 	    e->val_len;
 }
 
-static uint64_t
-__hash_key(const void *key, size_t len)
-{
-	const uint8_t *p = key;
-	uint64_t h = 14695981039346656037ULL;
-	size_t i;
-	for (i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ULL; }
-	return h;
-}
-
 struct bitcask {
 	pthread_mutex_t      lock;
 	int                  fd;
@@ -238,6 +228,7 @@ struct bitcask {
 	uint32_t             hdr_size;  /* HDR_SIZE; HDR_V1 converting */
 	uint64_t             write_offset;
 	lh_t                 idx;
+	lh_key_t             hkey;      /* the index hash's secret */
 	uint64_t             n_keys;
 	uint64_t             bytes_used;
 	uint64_t             bytes_dead;
@@ -261,7 +252,7 @@ __idx_mfree(void *ctx, void *p, size_t sz)
 static struct idx_entry *
 __idx_lookup(struct bitcask *bc, const void *key, size_t key_len)
 {
-	uint64_t h = __hash_key(key, key_len);
+	uint64_t h = lh_hash(&bc->hkey, key, key_len);
 	lh_node_t *n;
 	struct idx_entry *e;
 	for (n = *lh_slot(&bc->idx, h); n != NULL; n = n->next) {
@@ -280,7 +271,7 @@ __idx_put(struct bitcask *bc, const void *key, size_t key_len,
           uint64_t offset, uint32_t val_len, uint64_t ts,
           const bitcask_meta_t *m)
 {
-	uint64_t h = __hash_key(key, key_len);
+	uint64_t h = lh_hash(&bc->hkey, key, key_len);
 	struct idx_entry *e = __idx_lookup(bc, key, key_len);
 	lh_node_t **slot;
 
@@ -318,7 +309,7 @@ __idx_put(struct bitcask *bc, const void *key, size_t key_len,
 static int
 __idx_del(struct bitcask *bc, const void *key, size_t key_len)
 {
-	uint64_t h = __hash_key(key, key_len);
+	uint64_t h = lh_hash(&bc->hkey, key, key_len);
 	lh_node_t **link, *n;
 	struct idx_entry *e;
 	for (link = lh_slot(&bc->idx, h); (n = *link) != NULL;
@@ -865,6 +856,7 @@ bitcask_open(const char *dir, bitcask_t **out)
 	if (dir == NULL || out == NULL) return -1;
 	bc = calloc(1, sizeof *bc);
 	if (bc == NULL) return -1;
+	lh_key_init(&bc->hkey);
 	if (lh_init(&bc->idx, IDX_BUCKETS, __idx_alloc, __idx_mfree,
 	    NULL) != 0) {
 		free(bc);

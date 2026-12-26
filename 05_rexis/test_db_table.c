@@ -351,9 +351,43 @@ test_shards_write_in_parallel(void)
 	printf("  ok   shards_write_in_parallel\n");
 }
 
+/*
+ * The table hash (lhash.h lh_hash) is SipHash-1-3: check it against
+ * published values, entries 0, 1, 7, 8, 15, and 16 of the SipHash-1-3
+ * vectors in the Rust core library's tests, for the key 00 01 .. 0f
+ * and the messages 00 .. len-1.  The lengths cover no word, a partial
+ * word, a whole word, and both.  Then: a different key gives a
+ * different hash (the point of keying it), and two draws of a key
+ * differ.
+ */
+static void
+test_hash_is_keyed(void)
+{
+	static const struct { size_t len; uint64_t want; } v[] = {
+		{ 0,  0xabac0158050fc4dcULL }, { 1,  0xc9f49bf37d57ca93ULL },
+		{ 7,  0xd3927d989bb11140ULL }, { 8,  0x369095118d299a8eULL },
+		{ 15, 0xd320d86d2a519956ULL }, { 16, 0xcc4fdd1a7d908b66ULL },
+	};
+	lh_key_t k = { 0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL }, a, b;
+	unsigned char msg[16];
+	size_t i;
+
+	for (i = 0; i < sizeof msg; i++)
+		msg[i] = (unsigned char)i;
+	for (i = 0; i < sizeof v / sizeof v[0]; i++)
+		ASSERT(lh_hash(&k, msg, v[i].len) == v[i].want);
+	k.k1 ^= 1;
+	ASSERT(lh_hash(&k, msg, 8) != v[3].want);
+	lh_key_init(&a);
+	lh_key_init(&b);
+	ASSERT(a.k0 != b.k0 || a.k1 != b.k1);
+	printf("  ok   hash_is_keyed\n");
+}
+
 int
 main(void)
 {
+	test_hash_is_keyed();
 	test_grows_and_stays_fast();
 	test_growth_is_budgeted();
 	test_expiry_covers_table();

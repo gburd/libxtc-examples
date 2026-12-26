@@ -21,19 +21,6 @@ static inline int64_t xtc_now_ns(void) {
 	int64_t t; t = xtc_clock_mono(); return t;
 }
 
-/* FNV-1a hash */
-static uint64_t
-fnv1a(const char *data, size_t len)
-{
-	uint64_t h = 14695981039346656037ULL;
-	size_t i;
-	for (i = 0; i < len; i++) {
-		h ^= (uint64_t)(unsigned char)data[i];
-		h *= 1099511628211ULL;
-	}
-	return h;
-}
-
 /*
  * Hash table stored in the lrlock data.  The buckets are a linear hash
  * (lhash.h): one bucket split per insert past load factor 1, so chains
@@ -88,6 +75,7 @@ struct db {
 	struct db_shard *sh;
 	int           nshard;
 	int           expire_shard;  /* db_expire_stale's current shard */
+	lh_key_t      hkey;          /* the key hash's secret (lh_hash) */
 	size_t keys;                 /* live keys + in-flight reservations */
 	int64_t mem;                 /* dataset bytes charged */
 	db_opts_t     opts;
@@ -544,7 +532,7 @@ persist_key(db_t *db, const char *key, size_t key_len)
 
 	if (db->bc == NULL)
 		return;
-	h = fnv1a(key, key_len);
+	h = lh_hash(&db->hkey, key, key_len);
 	e = entry_find(wtable(db, h), key, key_len, h);
 	if (e == NULL) {
 		if (bitcask_del(db->bc, key, key_len) < 0)
@@ -766,6 +754,7 @@ db_create(const db_opts_t *opts, db_t **out)
 	if ((db = xtc_calloc(1, sizeof(*db))) == NULL)
 		return XTC_E_NOMEM;
 
+	lh_key_init(&db->hkey);
 	db->opts = opts ? *opts : (db_opts_t)DB_OPTS_DEFAULT;
 	if (db->opts.n_buckets == 0)
 		db->opts.n_buckets = 65536;
@@ -824,7 +813,7 @@ db_key_shard(db_t *db, const char *key, size_t key_len)
 {
 	if (db->nshard == 1)
 		return 1;
-	return (db_keyset_t)1 << ((fnv1a(key, key_len) >> 32) &
+	return (db_keyset_t)1 << ((lh_hash(&db->hkey, key, key_len) >> 32) &
 	    (uint64_t)(db->nshard - 1));
 }
 
@@ -915,7 +904,7 @@ db_write_end(db_t *db)
 static const db_entry_t *
 db_lookup(db_t *db, const char *key, size_t key_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	const db_table_t *tbl = rtable(db, h);
 	const lh_node_t *n;
 	const db_entry_t *e;
@@ -1157,7 +1146,7 @@ static int
 db_set_inmem(db_t *db, const char *key, size_t key_len,
              const char *val, size_t val_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e;
 	char *val_copy;
@@ -1218,7 +1207,7 @@ int
 db_set_ex(db_t *db, const char *key, size_t key_len,
           const char *val, size_t val_len, int64_t expire_ns)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e;
 	char *val_copy;
@@ -1280,7 +1269,7 @@ persist:
 int
 db_del(db_t *db, const char *key, size_t key_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 
@@ -1315,7 +1304,7 @@ db_del_keys(db_t *db, const char *const *keys, const size_t *lens, int n)
 		return -1;
 	}
 	for (i = 0; i < n; i++) {
-		h = fnv1a(keys[i], lens[i]);
+		h = lh_hash(&db->hkey, keys[i], lens[i]);
 		tbl = wtable(db, h);
 		if ((e = entry_find(tbl, keys[i], lens[i], h)) == NULL)
 			continue;
@@ -1341,7 +1330,7 @@ db_persist(db_t *db, const char *key, size_t key_len)
 int
 db_expire(db_t *db, const char *key, size_t key_len, int64_t expire_ns)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 
@@ -1355,7 +1344,7 @@ db_expire(db_t *db, const char *key, size_t key_len, int64_t expire_ns)
 int64_t
 db_incr(db_t *db, const char *key, size_t key_len, int64_t delta)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 	int64_t val;
@@ -1417,7 +1406,7 @@ db_incr(db_t *db, const char *key, size_t key_len, int64_t delta)
 static db_entry_t *
 db_get_or_create_list(db_t *db, const char *key, size_t key_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 
@@ -1513,7 +1502,7 @@ int
 db_lpop(db_t *db, const char *key, size_t key_len,
         db_pop_cb cb, void *user)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 	db_list_node_t *n;
@@ -1545,7 +1534,7 @@ int
 db_rpop(db_t *db, const char *key, size_t key_len,
         db_pop_cb cb, void *user)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 	db_list_node_t *n;
@@ -1578,7 +1567,7 @@ db_rpop(db_t *db, const char *key, size_t key_len,
 static db_entry_t *
 db_get_or_create_hash(db_t *db, const char *key, size_t key_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 
@@ -1671,7 +1660,7 @@ int
 db_hdel(db_t *db, const char *key, size_t key_len,
         const char *field, size_t field_len)
 {
-	uint64_t h = fnv1a(key, key_len);
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
 	db_entry_t *e = entry_find(tbl, key, key_len, h);
 	db_hash_field_t **pp, *f;

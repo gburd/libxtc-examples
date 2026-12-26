@@ -25,6 +25,13 @@
  *	zeroed memory or NULL) so the keyspace can charge it to its budget.
  *	A refused allocation only stops the table from growing: inserts
  *	keep working, with longer chains.
+ *
+ *	The hash is the caller's too, and lh_hash is the one both callers
+ *	use: SipHash-1-3 under a key drawn at random per table
+ *	(lh_key_init).  The bucket comes from the hash, so with an unkeyed
+ *	function such as FNV-1a anyone who can choose the keys can compute
+ *	a set that lands in one bucket, and then every command on one of
+ *	them walks the whole chain.
  */
 
 #ifndef REXIS_LHASH_H
@@ -32,7 +39,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define LH_SEG_SHIFT 10
 /* Bucket heads per segment. */
@@ -42,6 +51,78 @@ typedef struct lh_node {
 	struct lh_node *next;
 	uint64_t        hash;
 } lh_node_t;
+
+/* The secret key of one table's hash. */
+typedef struct lh_key {
+	uint64_t k0, k1;
+} lh_key_t;
+
+/* Draw a key from /dev/urandom.  Where that cannot be read the key is
+ * the time and the key's own address: a guess is then as hard as the
+ * address space layout, no harder. */
+static inline void
+lh_key_init(lh_key_t *k)
+{
+	FILE *f = fopen("/dev/urandom", "rb");
+
+	if (f == NULL || fread(k, sizeof *k, 1, f) != 1) {
+		k->k0 = (uint64_t)time(NULL) * 0x9e3779b97f4a7c15ULL;
+		k->k1 = (uint64_t)(uintptr_t)k;
+	}
+	if (f != NULL)
+		(void)fclose(f);
+}
+
+#define LH_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define LH_SIPROUND(v0, v1, v2, v3) do {				\
+	v0 += v1; v1 = LH_ROTL(v1, 13); v1 ^= v0; v0 = LH_ROTL(v0, 32);	\
+	v2 += v3; v3 = LH_ROTL(v3, 16); v3 ^= v2;			\
+	v0 += v3; v3 = LH_ROTL(v3, 21); v3 ^= v0;			\
+	v2 += v1; v1 = LH_ROTL(v1, 17); v1 ^= v2; v2 = LH_ROTL(v2, 32);	\
+} while (0)
+
+/*
+ * SipHash-1-3 of data[0..len) under *k: SipHash (Aumasson and
+ * Bernstein, 2012) with one round per 8-byte word and three to finish,
+ * the reduced variant Rust's and Python's hash tables use against the
+ * same attack.  It reads a word at a time, so from keys of 8 bytes up
+ * it costs no more than a byte-at-a-time FNV-1a.
+ */
+static inline uint64_t
+lh_hash(const lh_key_t *k, const void *data, size_t len)
+{
+	const unsigned char *p = data, *end = p + (len & ~(size_t)7);
+	uint64_t v0 = k->k0 ^ 0x736f6d6570736575ULL;
+	uint64_t v1 = k->k1 ^ 0x646f72616e646f6dULL;
+	uint64_t v2 = k->k0 ^ 0x6c7967656e657261ULL;
+	uint64_t v3 = k->k1 ^ 0x7465646279746573ULL;
+	uint64_t m, b = (uint64_t)len << 56;
+	size_t i;
+
+	/* The whole words, little-endian whatever the host is. */
+	for (; p < end; p += 8) {
+		m = (uint64_t)p[0] | (uint64_t)p[1] << 8 |
+		    (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 |
+		    (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40 |
+		    (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
+		v3 ^= m;
+		LH_SIPROUND(v0, v1, v2, v3);
+		v0 ^= m;
+	}
+
+	/* The last word: the 0 to 7 bytes left, and the length on top. */
+	for (i = 0; i < (len & 7); i++)
+		b |= (uint64_t)p[i] << (8 * i);
+	v3 ^= b;
+	LH_SIPROUND(v0, v1, v2, v3);
+	v0 ^= b;
+
+	v2 ^= 0xff;
+	LH_SIPROUND(v0, v1, v2, v3);
+	LH_SIPROUND(v0, v1, v2, v3);
+	LH_SIPROUND(v0, v1, v2, v3);
+	return v0 ^ v1 ^ v2 ^ v3;
+}
 
 typedef void *(*lh_alloc_fn)(void *ctx, size_t sz);         /* zeroed */
 typedef void  (*lh_free_fn)(void *ctx, void *p, size_t sz);

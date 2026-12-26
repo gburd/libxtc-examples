@@ -139,9 +139,10 @@ bulk and under an fd flood, and the idle timeout.  Run with
         |
         v
 +------------------------+
-| xtc_lrlock-protected   |  Linear-hash table (FNV-1a, lhash.h) keyed by
-|       database         |  string; grows one bucket per insert; values
-|                        |  are tagged unions (string/list/hash)
+| xtc_lrlock-protected   |  Linear-hash table (lhash.h; SipHash-1-3 under
+|       database         |  a random key) keyed by string; grows one
+|                        |  bucket per insert; values are tagged unions
+|                        |  (string/list/hash)
 +------------------------+
 ```
 
