@@ -56,16 +56,29 @@ batches with a genetic tuner fed by each flush's throughput.
 `xtc_iosched_get_stats` reports what went through.  The queue writes;
 it does not sync, so the load ends with `xtc_aio_fdatasync`.
 
-NB: today the queue issues a batch's writes one after another, each its
-own `xtc_aio_pwrite`, so a bigger batch defers the writes but does not
-put more of them in flight at once.  For writes that must overlap, use
-one `xtc_aio_pwritev` for a contiguous run, or several fibers.
+A flush issues its batch as one `xtc_aio_submitn`, so the batch's
+writes are in flight together and the batch size is the queue depth.
+That is what the tuner is tuning.  Writing 4 KiB pages to a written
+1 GiB file through a queue with a fixed batch ran at 29,000 pages a
+second at a batch of 1, 73,000 at 8, 141,000 at 64, and 173,000 at 256;
+the adaptive queue, bounded at 64 as here, settled at 139,000.  `fio`
+submitting and reaping whole batches of the same sizes on the same file
+reached 28,000, 72,000, 134,000, and 152,000 (XFS on a SATA SSD stripe,
+a 2-socket 112-core x86-64 Linux host, turbo off, 2026-12).
 
 ## Scan: a read depth that tunes itself
 
 The scan reads the file with `xtc_aio_preadn`, which issues a batch of
 reads together and parks the fiber once until all of them finish; each
-request carries its own result.  How many pages a batch should hold
+request carries its own result.  On the host above, sequential 4 KiB
+reads ran at 31,000 pages a second one at a time, 83,000 in batches of
+8, and 160,000 in batches of 64, level with `fio` doing the same
+(32,000, 81,000, 156,000).  A batch waits for its last read, though, so
+a loop of batches holds less than its depth in flight: `fio` keeping 8
+random reads in flight all the time reached 49,000 a second where
+batches of 8 reached 29,000.  For a steady depth, run several fibers.
+
+How many pages a batch should hold
 depends on the device, so it is a tunable: an `xtc_dio_sched` tuner
 with one gene (the depth, 1 to 64) proposes a value
 (`xtc_dio_sched_current`), the scan uses it for one batch and reports
