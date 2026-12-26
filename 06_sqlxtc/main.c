@@ -552,6 +552,16 @@ mem_store_rm(const char *path)
 	(void)xtc_fs_unlink(p);
 }
 
+static const char *g_mem_store;      /* the in-memory database's store */
+
+/* At exit(), so a server that cannot start (its port is taken) removes
+ * the store it had already opened, as one that ran and stopped does. */
+static void
+mem_store_atexit(void)
+{
+	mem_store_rm(g_mem_store);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -615,13 +625,15 @@ main(int argc, char **argv)
 			    "%s.xstore", cfg.db_path);
 		} else {
 			/* in-memory db: a unique per-process store under
-			 * $TMPDIR (else /tmp), removed at exit (mem_store_rm) */
+			 * $TMPDIR (else /tmp), removed at exit (mem_store_atexit) */
 			char td[900];
 			if (xtc_fs_tmpdir(td, sizeof td) != XTC_OK)
 				snprintf(td, sizeof td, "/tmp");
 			snprintf(storage_derived, sizeof storage_derived,
 			    "%s/sqlxtc-mem-%ld.xstore", td, (long)getpid());
 			mem_store = 1;
+			g_mem_store = storage_derived;
+			(void)atexit(mem_store_atexit);
 		}
 		cfg.storage_path = storage_derived;
 	}
@@ -805,7 +817,5 @@ main(int argc, char **argv)
 	free(srv->res);
 	xtc_log_destroy(log);
 	(void)sx_shutdown();
-	if (mem_store)
-		mem_store_rm(cfg.storage_path);
 	return exit_rc;
 }

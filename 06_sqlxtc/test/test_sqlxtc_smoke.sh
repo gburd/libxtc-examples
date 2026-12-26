@@ -40,6 +40,7 @@ cleanup() {
         sleep 0.1
     done
     kill -9 "$SVR_PID" 2>/dev/null || true
+    [ -n "${S2:-}" ] && kill -9 "$S2" 2>/dev/null
     find "$WORK" -mindepth 1 -delete 2>/dev/null
     rmdir "$WORK" 2>/dev/null || true
 }
@@ -78,4 +79,25 @@ fi
 # Run the python checks.
 python3 "$DIR/test_sqlxtc_smoke.py" "$PORT"
 ST=$?
-exit $ST
+[ "$ST" -eq 0 ] || exit "$ST"
+
+# A server that cannot start removes its in-memory store as well: a
+# second one on the port in use gives up after retrying the bind for 2 s.
+mkdir "$WORK/second"
+TMPDIR=$WORK/second "$SVR_BIN" -p "$PORT" -d :memory: > "$WORK/second.log" 2>&1 &
+S2=$!
+for _ in $(seq 1 60); do
+    kill -0 "$S2" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$S2" 2>/dev/null; then
+    echo "FAIL: a second server on port $PORT did not exit"
+    exit 1
+fi
+left=$(find "$WORK/second" -mindepth 1)
+if [ -n "$left" ]; then
+    echo "FAIL: a server that failed to start left its store:"
+    echo "$left"
+    exit 1
+fi
+exit 0
