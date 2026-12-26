@@ -19,7 +19,11 @@
 int
 main(void)
 {
+	const char *tmp = getenv("TMPDIR");
 	int rc = group_selftest();
+
+	if (tmp == NULL || tmp[0] == '\0')
+		tmp = "/tmp";
 	if (rc == 0)
 		printf("  ok   group_selftest "
 		       "(commit/fetch, last-write-wins, group+partition isolation)\n");
@@ -59,9 +63,10 @@ main(void)
 
 	/* Group commit: queued commits share an fdatasync. */
 	{
-		char dir[] = "/tmp/kaka-group-XXXXXX";
-		char cmd[256];
+		char dir[300];
+		char cmd[700];
 		int brc, syncs = 0;
+		snprintf(dir, sizeof dir, "%s/kaka-group-XXXXXX", tmp);
 		if (mkdtemp(dir) == NULL) {
 			perror("mkdtemp");
 			return 2;
@@ -83,9 +88,10 @@ main(void)
 
 	/* A failed fdatasync fails every commit that was waiting on it. */
 	{
-		char dir[] = "/tmp/kaka-group-XXXXXX";
-		char cmd[256];
+		char dir[300];
+		char cmd[700];
 		int src;
+		snprintf(dir, sizeof dir, "%s/kaka-group-XXXXXX", tmp);
 		if (mkdtemp(dir) == NULL) {
 			perror("mkdtemp");
 			return 2;

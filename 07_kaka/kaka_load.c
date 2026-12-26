@@ -142,15 +142,17 @@ struct reply {
 static void
 fail(const char *what, int id, uint64_t at, const struct reply *r)
 {
+	char why[160] = "";
+
 	if (xtc_atomic_fetch_add_i32(&g_err, 1, xtc_mo_seq_cst) >= 8)
 		return;
-	fprintf(stderr, "FAIL: %s (connection %d, at %llu)", what, id,
-	    (unsigned long long)at);
 	if (r != NULL && r->type == 0xff && r->len >= 2)
-		fprintf(stderr, ": broker error %u: %.*s",
+		snprintf(why, sizeof why, ": broker error %u: %.*s",
 		    (unsigned)((r->buf[0] << 8) | r->buf[1]),
 		    (int)(r->len - 2), (const char *)r->buf + 2);
-	fputc('\n', stderr);
+	/* One call a message: the threads' failures must not interleave. */
+	fprintf(stderr, "FAIL: %s (connection %d, at %llu)%s\n", what, id,
+	    (unsigned long long)at, why);
 }
 
 static int

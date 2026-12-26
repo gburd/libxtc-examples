@@ -367,10 +367,22 @@ crc_bitwise(const uint8_t *p, size_t n)
 	return c ^ 0xffffffffu;
 }
 
+/* The directory of the running case, removed at exit: a failed ASSERT
+ * exits at once and would otherwise leave it behind. */
+static char g_case_dir[256];
+
+static void
+case_dir_cleanup(void)
+{
+	if (g_case_dir[0] != '\0')
+		rmdir_all(g_case_dir);
+}
+
 static void
 test_crc_format(void)
 {
-	char dir[256], path[300];
+	const char *tmp = getenv("TMPDIR");
+	char *dir = g_case_dir, path[300];
 	uint8_t v[80], file[8192];
 	plog_t *l;
 	kaka_record_t r;
@@ -378,7 +390,9 @@ test_crc_format(void)
 	FILE *f;
 	int i;
 
-	snprintf(dir, sizeof dir, "/tmp/kaka-crc-test-%d", (int)getpid());
+	snprintf(dir, sizeof g_case_dir, "%s/kaka-crc-test-%d",
+	    tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp", (int)getpid());
+	(void)atexit(case_dir_cleanup);
 	(void)mkdir(dir, 0700);
 	ASSERT(plog_create_ex(dir, 0, &l) == 0);
 	r = mkrec("k", "hello");
@@ -408,6 +422,7 @@ test_crc_format(void)
 	}
 	ASSERT(at == n);
 	rmdir_all(dir);
+	g_case_dir[0] = '\0';
 	printf("  ok   crc_format (82 records, 16..96 bytes, CRC-32)\n");
 }
 
