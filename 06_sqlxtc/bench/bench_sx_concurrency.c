@@ -15,6 +15,8 @@
  *	usage: bench_sx_concurrency PORT CONNS SECONDS SHAPE [SEED]
  *	  load    create t(k INTEGER PRIMARY KEY, g, v, p) and an index on
  *	          g; insert NROWS rows of 200 B in 1000-row transactions
+ *	          (NROWS in the environment, 200000 by default; give every
+ *	          later run on the store the same value)
  *	  point   SELECT v, p FROM t WHERE k = ?            (any loaded row)
  *	  hot     the same over the first HOT rows (HOT=16 default)
  *	  range   SELECT count(*), sum(v) ... k BETWEEN ? AND ? + 99
@@ -27,6 +29,7 @@
  *	          INSBASE; else as delete)
  *	  write   50% insert, 50% update (no delete): fills the nursery and
  *	          makes it flush and cycle, as a write load does
+ *	  rw90    90% point, 10% update: the read-mostly OLTP mix
  *	  storage print the server's SHOW STORAGE row (nursery rows, runs,
  *	          flushes) as "storage now nursery N runs R flushes F" (-1
  *	          each from a server without the command)
@@ -39,9 +42,9 @@
  *	DELBASE and DELN (delete walks DELBASE's keys first).
  *
  *	Prints one line per shape: completed operations, operations per
- *	second, p50 and p99 latency in microseconds (a uniform sample of up
- *	to 20000 per connection), errors, and no-ops (an UPDATE or DELETE
- *	that matched no row is not counted as an operation).
+ *	second, p50, p99 and p99.9 latency in microseconds (a uniform sample
+ *	of up to 20000 per connection), errors, and no-ops (an UPDATE or
+ *	DELETE that matched no row is not counted as an operation).
  *
  *	Each connection writes only its own keys, so the writes never
  *	conflict.  The client runs off any libxtc loop: it is plain POSIX.
@@ -62,7 +65,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define NROWS   200000
 #define NSHAPE  5
 #define LATCAP  20000
 
@@ -71,6 +73,7 @@ static const char *const g_name[NSHAPE] = { "point", "range", "insert",
     "update", "delete" };
 
 static int g_port, g_conns, g_secs, g_hot;
+static int64_t g_nrows = 200000;     /* NROWS: the rows load inserts */
 static const char *g_shape;
 static volatile int g_stop;
 
@@ -209,12 +212,12 @@ request(struct conn *c, int s, char *m, size_t cap)
 	switch (s) {
 	case S_POINT:
 		k = g_hot > 0 ? (int64_t)(rnd(c) % (uint64_t)g_hot) :
-		    (int64_t)(rnd(c) % NROWS);
+		    (int64_t)(rnd(c) % (uint64_t)g_nrows);
 		snprintf(m, cap, "{\"q\":\"SELECT v, p FROM t WHERE k=?\","
 		    "\"params\":[%lld]}\n", (long long)k);
 		break;
 	case S_RANGE:
-		k = (int64_t)(rnd(c) % (NROWS - 100));
+		k = (int64_t)(rnd(c) % (uint64_t)(g_nrows - 100));
 		snprintf(m, cap, "{\"q\":\"SELECT count(*), sum(v) FROM t WHERE "
 		    "k BETWEEN ? AND ?\",\"params\":[%lld,%lld]}\n",
 		    (long long)k, (long long)k + 99);
@@ -226,8 +229,8 @@ request(struct conn *c, int s, char *m, size_t cap)
 		    (int)(k % 100), (long long)k, (long long)k);
 		break;
 	case S_UPDATE:
-		k = (int64_t)c->id * (NROWS / g_conns) +
-		    (int64_t)(rnd(c) % (uint64_t)(NROWS / g_conns));
+		k = (int64_t)c->id * (g_nrows / g_conns) +
+		    (int64_t)(rnd(c) % (uint64_t)(g_nrows / g_conns));
 		snprintf(m, cap, "{\"q\":\"UPDATE t SET v=v+1, g=? WHERE k=?\","
 		    "\"params\":[%d,%lld]}\n", (int)(rnd(c) % 100), (long long)k);
 		break;
@@ -258,6 +261,8 @@ pick(struct conn *c)
 	}
 	if (strcmp(g_shape, "write") == 0)
 		return rnd(c) % 2 ? S_INSERT : S_UPDATE;
+	if (strcmp(g_shape, "rw90") == 0)
+		return rnd(c) % 10 ? S_POINT : S_UPDATE;
 	if (strcmp(g_shape, "point") == 0 || strcmp(g_shape, "hot") == 0)
 		return S_POINT;
 	if (strcmp(g_shape, "range") == 0)
@@ -345,14 +350,15 @@ load(void)
 {
 	struct conn *c = calloc(1, sizeof *c);
 	char m[4096];
-	int i, j, x, n, rc;
+	int64_t i, j, x;
+	int n, rc;
 
 	if (c == NULL || connect_one(c) != 0)
 		return 1;
 	rc = q(c, "{\"q\":\"CREATE TABLE t(k INTEGER PRIMARY KEY, g INTEGER, "
 	    "v INTEGER, p TEXT)\"}\n");
 	rc |= q(c, "{\"q\":\"CREATE INDEX t_g ON t(g)\"}\n");
-	for (i = 0; i < NROWS && rc == 0; i += 1000) {
+	for (i = 0; i < g_nrows && rc == 0; i += 1000) {
 		rc |= q(c, "{\"q\":\"BEGIN\"}\n");
 		for (j = i; j < i + 1000 && rc == 0; j += 8) {
 			n = snprintf(m, sizeof m, "{\"q\":\"INSERT INTO t VALUES");
@@ -362,8 +368,9 @@ load(void)
 			n += snprintf(m + n, sizeof m - (size_t)n, "\",\"params\":[");
 			for (x = j; x < j + 8; x++)
 				n += snprintf(m + n, sizeof m - (size_t)n,
-				    "%s%d,%d,%d,\"%0200d\"", x > j ? "," : "", x,
-				    x % 100, x, x);
+				    "%s%lld,%d,%lld,\"%0200lld\"", x > j ? "," : "",
+				    (long long)x, (int)(x % 100), (long long)x,
+				    (long long)x);
 			(void)snprintf(m + n, sizeof m - (size_t)n, "]}\n");
 			rc |= q(c, m);
 		}
@@ -408,9 +415,10 @@ report(struct conn *cs, int s, double secs)
 		k += cs[i].nlat[s];
 	}
 	qsort(all, n, sizeof *all, cmpu);
-	printf("%-6s ops %9llu  %9.0f/s  p50 %6u us  p99 %7u us  errs %llu "
-	    "noop %llu\n", g_name[s], (unsigned long long)ops,
+	printf("%-6s ops %9llu  %9.0f/s  p50 %6u us  p99 %7u us  p999 %7u us  "
+	    "errs %llu noop %llu\n", g_name[s], (unsigned long long)ops,
 	    (double)ops / secs, n ? all[n / 2] : 0, n ? all[n * 99 / 100] : 0,
+	    n ? all[n * 999 / 1000] : 0,
 	    (unsigned long long)errs, (unsigned long long)noop);
 	free(all);
 }
@@ -434,7 +442,7 @@ conn_init(struct conn *c, int i, uint64_t seed)
 	c->next_ins = ib * 1000000000000ll + (int64_t)i * 1000000000ll;
 	c->del_lo = db * 1000000000000ll + (int64_t)i * 1000000000ll;
 	c->ins_end = c->del_lo + dn;
-	c->del_hi = (int64_t)i * (NROWS / g_conns);
+	c->del_hi = (int64_t)i * (g_nrows / g_conns);
 	return 0;
 }
 
@@ -459,6 +467,10 @@ main(int argc, char **argv)
 	g_shape = argv[4];
 	if (argc > 5)
 		seed = strtoull(argv[5], NULL, 10);
+	if ((e = getenv("NROWS")) != NULL && (g_nrows = atoll(e)) < 1000) {
+		fprintf(stderr, "NROWS=%s: want 1000 or more\n", e);
+		return 2;
+	}
 	if (strcmp(g_shape, "load") == 0)
 		return load();
 	if (strcmp(g_shape, "storage") == 0)
@@ -473,8 +485,13 @@ main(int argc, char **argv)
 	}
 	if (strcmp(g_shape, "hot") == 0)
 		g_hot = (e = getenv("HOT")) != NULL ? atoi(e) : 16;
-	if (g_conns < 1 ||
-	    (cs = calloc((size_t)g_conns, sizeof *cs)) == NULL ||
+	/* Each connection updates and deletes its own slice of the rows. */
+	if (g_conns < 1 || g_conns > g_nrows) {
+		fprintf(stderr, "CONNS=%s: want 1 to NROWS (%lld)\n", argv[2],
+		    (long long)g_nrows);
+		return 2;
+	}
+	if ((cs = calloc((size_t)g_conns, sizeof *cs)) == NULL ||
 	    (th = calloc((size_t)g_conns, sizeof *th)) == NULL)
 		return 1;
 	for (i = 0; i < g_conns; i++)
