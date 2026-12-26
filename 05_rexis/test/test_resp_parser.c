@@ -540,6 +540,33 @@ test_write_int(const MunitParameter p[], void *d)
 	return MUNIT_OK;
 }
 
+/* The number lines at their edges: zero, a sign, and the longest values
+ * (the digits are written by hand, proto.c buf_append_num). */
+static MunitResult
+test_write_num_edges(const MunitParameter p[], void *d)
+{
+	static const char want[] =
+	    ":0\r\n:-1\r\n:9223372036854775807\r\n:-9223372036854775808\r\n"
+	    "$0\r\n\r\n$18446744073709551615\r\n*0\r\n*1000000\r\n";
+	char buf[128];
+	resp_buf_t out;
+	(void)p; (void)d;
+
+	resp_buf_init(&out, buf, sizeof buf);
+	munit_assert_int(resp_write_int(&out, 0), ==, 0);
+	munit_assert_int(resp_write_int(&out, -1), ==, 0);
+	munit_assert_int(resp_write_int(&out, INT64_MAX), ==, 0);
+	munit_assert_int(resp_write_int(&out, INT64_MIN), ==, 0);
+	munit_assert_int(resp_write_bulk(&out, "", 0), ==, 0);
+	munit_assert_int(resp_write_bulk_hdr(&out, SIZE_MAX), ==, 0);
+	munit_assert_int(resp_write_array(&out, 0), ==, 0);
+	munit_assert_int(resp_write_array(&out, 1000000), ==, 0);
+	munit_assert_size(out.len, ==, sizeof want - 1);
+	munit_assert_memory_equal(out.len, buf, want);
+
+	return MUNIT_OK;
+}
+
 static MunitResult
 test_write_bulk(const MunitParameter p[], void *d)
 {
@@ -850,6 +877,7 @@ static MunitTest tests[] = {
 	{ "/write_simple",         test_write_simple,        NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/write_error",          test_write_error,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/write_int",            test_write_int,           NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/write_num_edges",      test_write_num_edges,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/write_bulk",           test_write_bulk,          NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/write_bulk_null",      test_write_bulk_null,     NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/write_array",          test_write_array,         NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

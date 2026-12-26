@@ -9,7 +9,6 @@
 
 #include <ctype.h>
 #include <limits.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "proto.h"
@@ -411,28 +410,42 @@ resp_write_error_n(resp_buf_t *b, const char *prefix, const char *msg)
 	return buf_append_crlf(b);
 }
 
+/*
+ * Append a prefix byte, a decimal number, and CRLF: an integer reply
+ * (":42\r\n"), or the header of a bulk string ("$5\r\n") or of an
+ * array ("*2\r\n").  The digits are written by hand because every GET
+ * reply starts with such a line, and snprintf parses its format again
+ * for each one.
+ */
+static int
+buf_append_num(resp_buf_t *b, char prefix, uint64_t v, int neg)
+{
+	char tmp[24], *end = tmp + sizeof tmp, *p = end;
+
+	*--p = '\n';
+	*--p = '\r';
+	do
+		*--p = (char)('0' + v % 10);
+	while ((v /= 10) != 0);
+	if (neg)
+		*--p = '-';
+	*--p = prefix;
+	return buf_append(b, p, (size_t)(end - p));
+}
+
 int
 resp_write_int(resp_buf_t *b, int64_t val)
 {
-	char tmp[32];
-	int n;
-
-	n = snprintf(tmp, sizeof tmp, ":%lld\r\n", (long long)val);
-	if (n <= 0 || (size_t)n >= sizeof tmp)
-		return -1;
-	return buf_append(b, tmp, (size_t)n);
+	/* 0 - (uint64_t)val is the magnitude of a negative val, INT64_MIN
+	 * included. */
+	return buf_append_num(b, ':',
+	    val < 0 ? 0 - (uint64_t)val : (uint64_t)val, val < 0);
 }
 
 int
 resp_write_bulk(resp_buf_t *b, const char *data, size_t len)
 {
-	char hdr[32];
-	int n;
-
-	n = snprintf(hdr, sizeof hdr, "$%zu\r\n", len);
-	if (n <= 0 || (size_t)n >= sizeof hdr)
-		return -1;
-	if (buf_append(b, hdr, (size_t)n) < 0)
+	if (buf_append_num(b, '$', len, 0) < 0)
 		return -1;
 	if (buf_append(b, data, len) < 0)
 		return -1;
@@ -442,13 +455,7 @@ resp_write_bulk(resp_buf_t *b, const char *data, size_t len)
 int
 resp_write_bulk_hdr(resp_buf_t *b, size_t len)
 {
-	char hdr[32];
-	int n;
-
-	n = snprintf(hdr, sizeof hdr, "$%zu\r\n", len);
-	if (n <= 0 || (size_t)n >= sizeof hdr)
-		return -1;
-	return buf_append(b, hdr, (size_t)n);
+	return buf_append_num(b, '$', len, 0);
 }
 
 int
@@ -466,13 +473,7 @@ resp_write_bulk_null(resp_buf_t *b)
 int
 resp_write_array(resp_buf_t *b, size_t count)
 {
-	char hdr[32];
-	int n;
-
-	n = snprintf(hdr, sizeof hdr, "*%zu\r\n", count);
-	if (n <= 0 || (size_t)n >= sizeof hdr)
-		return -1;
-	return buf_append(b, hdr, (size_t)n);
+	return buf_append_num(b, '*', count, 0);
 }
 
 int
