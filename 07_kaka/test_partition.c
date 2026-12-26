@@ -351,7 +351,9 @@ test_index_and_fetch(void)
  * record's length: segment files written by one build of the broker are
  * read by the next.  Records of every length from 16 to 96 bytes (the
  * CRC folds eight bytes at a time and finishes the rest one by one) are
- * checked against a bit-at-a-time CRC, and one against a constant. */
+ * checked against a bit-at-a-time CRC, and one against a constant.  The
+ * value bytes all differ: with equal bytes, two of the tables the fold
+ * indexes by a data byte could change places unseen. */
 static uint32_t
 crc_bitwise(const uint8_t *p, size_t n)
 {
@@ -372,7 +374,7 @@ test_crc_format(void)
 	uint8_t v[80], file[8192];
 	plog_t *l;
 	kaka_record_t r;
-	size_t at = 0, n;
+	size_t at, n;
 	FILE *f;
 	int i;
 
@@ -382,7 +384,8 @@ test_crc_format(void)
 	r = mkrec("k", "hello");
 	ASSERT(plog_append(l, &r) == 0);
 	for (i = 0; i <= 80; i++) {
-		memset(v, i + 1, sizeof v);
+		for (at = 0; at < sizeof v; at++)
+			v[at] = (uint8_t)(i * 31 + at * 7 + 1);
 		r.key = NULL; r.key_len = 0;
 		r.value = v; r.value_len = (uint32_t)i;
 		ASSERT(plog_append(l, &r) == i + 1);
@@ -395,7 +398,7 @@ test_crc_format(void)
 	n = fread(file, 1, sizeof file, f);
 	fclose(f);
 	ASSERT(kaka_get_u32(file) == 0xa99eef85u);    /* zlib.crc32 */
-	for (i = 0; i < 82; i++) {
+	for (at = 0, i = 0; i < 82; i++) {
 		size_t body = 16 + kaka_get_u32(file + at + 12) +
 		    kaka_get_u32(file + at + 16);
 		ASSERT(at + 4 + body <= n);
