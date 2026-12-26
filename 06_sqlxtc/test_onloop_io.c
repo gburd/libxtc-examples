@@ -305,6 +305,9 @@ main(void)
 	wal_close(g_wal);
 	bm_destroy(g_bm);
 	xtc_rcu_fini();
+	snprintf(p, sizeof p, "%s/wal", g_dir);
+	CK(t_dir_rm(p) == 0);
+	CK(t_dir_rm(g_dir) == 0);
 	printf("  on-loop: no open/close/unlink/rename/fsync/fdatasync/"
 	    "opendir/pwrite/pread/ftruncate/mkdir on the loop's thread "
 	    "(%d off it)\n", g_off);

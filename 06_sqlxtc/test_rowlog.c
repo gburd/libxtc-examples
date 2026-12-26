@@ -646,6 +646,7 @@ t_flush(uint64_t seed)
 	CK(!rl_broken(rl));
 	rl_destroy(rl);
 	bm_destroy(bm);
+	CK(t_dir_rm(g_mdir) == 0);
 	printf("  flush: %d flushes, every read the newest of delta, frozen "
 	    "and runs\n", flushed);
 }
@@ -714,6 +715,7 @@ win_close(rowlog_t *rl, bm_t *bm)
 	CK(!rl_broken(rl));
 	rl_destroy(rl);
 	bm_destroy(bm);
+	CK(t_dir_rm(g_mdir) == 0);
 }
 
 static void
@@ -902,6 +904,7 @@ t_iter_threads(void)
 	CK(!rl_broken(g_rl));
 	rl_destroy(g_rl);
 	bm_destroy(bm);
+	CK(t_dir_rm(g_mdir) == 0);
 	printf("  iter: scans under writers and flushes match the per-row "
 	    "lookups\n");
 }

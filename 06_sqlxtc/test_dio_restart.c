@@ -64,7 +64,7 @@ direct_ok(const char *path)
 int
 main(void)
 {
-	char path[256], wal[300], dwb[300];
+	char path[256], wal[300];
 	sx_db *h = NULL;
 	int i, fd, n, fail = 0;
 
@@ -72,7 +72,6 @@ main(void)
 	if ((fd = mkstemp(path)) < 0) return 1;
 	close(fd);
 	snprintf(wal, sizeof wal, "%s-wal", path);
-	snprintf(dwb, sizeof dwb, "%s.dwb", path);
 	if (!direct_ok(path)) {
 		printf("SKIP: filesystem does not support direct I/O here\n");
 		unlink(path);
@@ -104,7 +103,7 @@ main(void)
 	(void)sx_storage_close();
 	sx_storage_set_io(0, 0);
 	(void)sx_shutdown();
-	unlink(path); unlink(wal); unlink(dwb);
+	t_store_rm(path);
 	if (fail) { fprintf(stderr, "FAIL: test_dio_restart\n"); return 1; }
 	printf("  ok   a cleanly closed direct-I/O store reopens trusted\n");
 	return 0;

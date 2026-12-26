@@ -48,13 +48,38 @@ static int g_fail;
 } while (0)
 #endif
 
+#include <dirent.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Remove the directory `dir` and the files in it (it holds no
+ * subdirectory).  0, or -1 if the directory is still there. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int
+t_dir_rm(const char *dir)
+{
+	char p[1400];
+	DIR *dh;
+	struct dirent *e;
+
+	if ((dh = opendir(dir)) == NULL)
+		return -1;
+	while ((e = readdir(dh)) != NULL) {
+		if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+			continue;
+		snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		(void)unlink(p);
+	}
+	closedir(dh);
+	return rmdir(dir);
+}
+
 /* Remove a native store: the page file `path` and the directory
  * `path`-wal with the WAL segments, MANIFEST and run files in it, so
  * the path can be reused for a fresh store.  Test helper; errors are
  * ignored (a store that was never opened has neither). */
-#include <dirent.h>
-#include <string.h>
-#include <unistd.h>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((unused))
 #endif
@@ -62,23 +87,11 @@ static void
 t_store_rm(const char *path)
 {
 	char d[1100], p[1400];
-	DIR *dh;
-	struct dirent *e;
 
 	(void)unlink(path);
 	snprintf(d, sizeof d, "%s-wal", path);
-	if ((dh = opendir(d)) != NULL) {
-		while ((e = readdir(dh)) != NULL) {
-			if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-				continue;
-			snprintf(p, sizeof p, "%s/%s", d, e->d_name);
-			(void)unlink(p);
-		}
-		closedir(dh);
-		(void)rmdir(d);
-	} else {
-		(void)unlink(d);
-	}
+	if (t_dir_rm(d) != 0)
+		(void)unlink(d);             /* a one-file log */
 	snprintf(p, sizeof p, "%s.dwb", path);
 	(void)unlink(p);
 }
