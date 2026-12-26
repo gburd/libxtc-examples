@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #include "xtc.h"
 
@@ -86,8 +87,14 @@ engine_root(void *arg)
 			xtc_free(pg);
 			continue;
 		}
-		if (strcmp(pg->text, "SMUDGE") == 0)
-			abort(); /* the engine's crash */
+		if (strcmp(pg->text, "SMUDGE") == 0) {
+			/* The engine's crash.  It is this program's own doing
+			 * and happens on every run, so the engine first gives
+			 * up its core file: a demonstration should not leave
+			 * one behind.  A real engine keeps its core. */
+			(void)setrlimit(RLIMIT_CORE, &(struct rlimit){ 0, 0 });
+			abort();
+		}
 		for (i = 0; pg->text[i] != '\0'; i++)
 			if (pg->text[i] >= 'a' && pg->text[i] <= 'z')
 				pg->text[i] -= 32;

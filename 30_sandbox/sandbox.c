@@ -85,6 +85,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
@@ -105,6 +106,23 @@ check(int ok, const char *what)
 		printf("CHECK FAILED: %s\n", what);
 		failures++;
 	}
+}
+
+/* ---- the children's crash ----------------------------------------- */
+
+/*
+ * Crash the calling process, as a bug in it would.  The crash is this
+ * program's own doing and happens on every run, so the child first
+ * gives up its core file: a demonstration should not leave one behind
+ * in the directory it was run from.  A real worker keeps its core.
+ */
+static void
+crash_on_purpose(void)
+{
+	struct rlimit none = { 0, 0 };
+
+	(void)setrlimit(RLIMIT_CORE, &none);
+	abort();
 }
 
 /* ---- the parser (runs in the child) ------------------------------- */
@@ -129,7 +147,7 @@ parse(const void *req, size_t len, void **reply, size_t *reply_len,
 
 	(void)arg;
 	if (tlen == 1 && doc[0] == 0x7f)
-		abort(); /* the crash */
+		crash_on_purpose();
 	if (tlen == 4 && memcmp(doc, "loop", 4) == 0)
 		for (;;)
 			(void)getpid(); /* the hang */
@@ -571,7 +589,7 @@ render_root(void *arg)
 	while (xtc_recv((void **)&m, &len, XTC_FOREVER) == XTC_OK) {
 		if (len == 5 && memcmp(m, "crash", 5) == 0) {
 			xtc_free(m);
-			abort();
+			crash_on_purpose();
 		}
 		(void)xtc_xproc_parent_send(m, len); /* the "rendered" frame */
 		xtc_free(m);

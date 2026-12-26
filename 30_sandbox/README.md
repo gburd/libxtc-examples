@@ -109,8 +109,11 @@ engine has stopped answering.  The engine installs the crash handler
 before its dump and any core are written; the dump goes to the engine's
 stderr.  So the router sees start, answers, end, DOWN, start, and counts
 every answer against the engine that gave it.  A smudged page crashes
-the engine (`abort()`), which writes a core wherever the core limit
-allows one.  The client waits for the next incarnation with
+the engine (`abort()`).  A real engine's crash writes a core wherever
+the core limit allows one, which is when the early notice matters; the
+crashes these two programs make on purpose (the parser's, the
+renderer's, the engine's) first set the child's core limit to zero, so
+that running them leaves no core file behind.  The client waits for the next incarnation with
 `xtc_reg_whereis_wait`, passing the dead pid so it does not get the old
 one back, and the last page goes through.  Then an operator thread
 drains the service with `xtc_app_shutdown`: the body forwards
