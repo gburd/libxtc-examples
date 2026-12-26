@@ -185,9 +185,9 @@ the whole of it; what it scales with is the book:
 | `price_sd` 5000 | 194k orders, 37,596 levels | 1.67 M | 386 ns | 1.45 us | 2.16 us |
 | `price_sd` 50000 | 194k orders, 90,502 levels | 1.13 M | 654 ns | 1.89 us | 4.31 us |
 
-By kind of order, on the default run: a cancel or an add is 323-339 ns
-at the median, a modify 243-263 ns, and the p999 of every kind is
-between 0.80 and 1.50 us.  The book grows through a run (the mix adds
+By kind of order, on the default run: an add, a cancel, or a market
+order is 323-339 ns at the median, a modify 243-263 ns, and the p999 of
+every kind is between 0.80 and 1.50 us.  The book grows through a run (the mix adds
 more than it removes), so the run's length is part of the workload.
 
 A profile of the default run finds no one hot spot in the engine.  Its

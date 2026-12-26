@@ -238,9 +238,9 @@ gave one client a p50 of 26.1 us before and 20.0 us after.
 16 clients, 1, 2, 4, and 8 fiber loops give 95k, 183k, 344k, and 446k
 round trips/s, and the p50 falls from 156 us to 35 us. Up to 4 loops
 each doubling nearly doubles the rate: a loop carries about 90,000
-round trips a second, which fills its core, and about four fifths of
-that core is the kernel's TCP path (one receive and one small send per
-round trip, and the loopback delivery the send runs). The
+round trips a second, which takes all of its thread's time, and about
+four fifths of that time is the kernel's TCP path (one receive and one
+small send per round trip, and the loopback delivery the send runs). The
 book shards are not the limit: in a separate sweep over 16 symbols, 1,
 2, 4, and 8 shards carried 16 clients at the same rate to within 4%,
 and a book handler takes 0.13-0.18 us at the median.
