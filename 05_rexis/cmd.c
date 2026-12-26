@@ -1097,14 +1097,18 @@ cmd_lookup(const char *name, size_t len)
 
 /*
  * The latency histogram (INFO cmd_latency_p50_ns / _p99_ns, the metrics
- * log line) is fed by a sample: one command in CMD_TIME_EVERY.  Timing
- * a command takes two clock reads and a histogram update, 7% of the
- * server's CPU when a client pipelines, and the quantiles need no more
- * than a sample.  The period is odd so that it does not fall in step
- * with a client that repeats a pipeline of 2, 4, 8, ... commands.
+ * log line) is fed by a sample: one command in CMD_TIME_EVERY on
+ * average.  Timing a command takes two clock reads and a histogram
+ * update, and the quantiles need no more than a sample.
+ *
+ * The gap from one timed command to the next is drawn at random, 0 to
+ * 2 * CMD_TIME_EVERY - 2 untimed commands.  A fixed period falls in
+ * step with a client that repeats a pipeline of that many commands, or
+ * of a multiple: the same command of every batch is timed and the
+ * others never, so the quantiles describe one command, not the load.
  */
 #define CMD_TIME_EVERY 17
-static XTC_THREAD_LOCAL unsigned cmd_seq;
+static XTC_THREAD_LOCAL unsigned cmd_time_gap;  /* untimed commands left */
 
 int
 cmd_execute(cmd_ctx_t *ctx)
@@ -1113,7 +1117,7 @@ cmd_execute(cmd_ctx_t *ctx)
 	const char *name;
 	size_t len;
 	int64_t t0 = 0;
-	int rc, timed;
+	int rc, timed = 0;
 
 	if (ctx->argc < 1) {
 		resp_write_error(ctx->out, "empty command");
@@ -1142,11 +1146,18 @@ cmd_execute(cmd_ctx_t *ctx)
 		return -1;
 	}
 
-	/* Count every command, time one in CMD_TIME_EVERY (per thread). */
-	timed = rexis_stat_cmd_latency != NULL &&
-	    cmd_seq++ % CMD_TIME_EVERY == 0;
-	if (timed)
-		t0 = xtc_now_ns();
+	/* Count every command; time this one if the thread's gap has run
+	 * out, and draw the next gap. */
+	if (rexis_stat_cmd_latency != NULL) {
+		if (cmd_time_gap == 0) {
+			cmd_time_gap = (unsigned)(xtc_rand_u64() %
+			    (2 * CMD_TIME_EVERY - 1));
+			timed = 1;
+			t0 = xtc_now_ns();
+		} else {
+			cmd_time_gap--;
+		}
+	}
 	rc = e->handler(ctx);
 	if (rexis_stat_cmd_total != NULL)
 		xtc_counter_inc(rexis_stat_cmd_total);

@@ -372,6 +372,91 @@ test_info(const MunitParameter p[], void *d)
 	return MUNIT_OK;
 }
 
+/*
+ * The latency quantiles come from a sample of the commands, and the
+ * sample must not fall in step with the client.  One connection repeats
+ * a pipeline of 17 commands: an LRANGE of 2,000 items, then 16 GETs.
+ * Most commands are GETs, so p50 is a GET's time; one in 17 is the
+ * LRANGE, which takes hundreds of times longer, so p99 is its time.  A
+ * sampler that times every 17th command sees the same command of every
+ * batch, the LRANGE or a GET, and then the two quantiles are within a
+ * small factor of each other.  The PINGs sent first move where the
+ * batches start in the connection's count of commands: with 13 of them
+ * every LRANGE is at a multiple of 17 (20 RPUSH, 1 SET, 13 PING), with
+ * 0 or 5 none is.
+ */
+static MunitResult
+test_latency_sample_not_in_step(const MunitParameter p[], void *d)
+{
+	enum { NL = 2000, BATCHES = 1000, GETS = 16, APART = 20 };
+	static const int pings[] = { 0, 5, 13 };
+	const char *const args[] = { "--max-clients=100" };
+	static char batch[1024], buf[32768];
+	char one[128], resp[4096];
+	const char *stat;
+	size_t off, want, k;
+	long p50, p99;
+	int fd, i, len;
+	(void)p; (void)d;
+
+	for (k = 0; k < sizeof pings / sizeof pings[0]; k++) {
+		munit_assert_int(rexis_start(&g_srv, args, 1), ==, 0);
+		fd = connect_server();
+		munit_assert_int(fd, >=, 0);
+
+		/* The list, 100 items a command, and the GETs' key. */
+		off = (size_t)snprintf(batch, sizeof batch,
+		    "*102\r\n$5\r\nRPUSH\r\n$1\r\nL\r\n");
+		for (i = 0; i < 100; i++)
+			off += (size_t)snprintf(batch + off,
+			    sizeof batch - off, "$1\r\ne\r\n");
+		for (i = 0; i < NL / 100; i++)
+			munit_assert_int(send_cmd(fd, batch, off, resp,
+			    sizeof resp), >, 0);
+		len = build_cmd(one, sizeof one, 3, "SET", "k", "v");
+		munit_assert_int(send_cmd(fd, one, (size_t)len, resp,
+		    sizeof resp), >, 0);
+		len = build_cmd(one, sizeof one, 1, "PING");
+		for (i = 0; i < pings[k]; i++)
+			munit_assert_int(send_cmd(fd, one, (size_t)len, resp,
+			    sizeof resp), >, 0);
+
+		/* The repeated pipeline, and the size of its replies:
+		 * "*2000\r\n", NL of "$1\r\ne\r\n", GETS of "$1\r\nv\r\n". */
+		off = (size_t)build_cmd(batch, sizeof batch, 4, "LRANGE", "L",
+		    "0", "-1");
+		len = build_cmd(one, sizeof one, 2, "GET", "k");
+		for (i = 0; i < GETS; i++) {
+			memcpy(batch + off, one, (size_t)len);
+			off += (size_t)len;
+		}
+		want = 7 + (size_t)NL * 7 + (size_t)GETS * 7;
+		munit_assert_size(want, <=, sizeof buf);
+		for (i = 0; i < BATCHES; i++) {
+			munit_assert_int(rexis_send_all(fd, batch, off), ==, 0);
+			munit_assert_size(rexis_read_n(fd, buf, want, 5000),
+			    ==, want);
+		}
+
+		len = build_cmd(one, sizeof one, 1, "INFO");
+		munit_assert_int(send_cmd(fd, one, (size_t)len, resp,
+		    sizeof resp), >, 0);
+		stat = strstr(resp, "cmd_latency_p50_ns:");
+		munit_assert_ptr_not_null(stat);
+		p50 = atol(strchr(stat, ':') + 1);
+		stat = strstr(resp, "cmd_latency_p99_ns:");
+		munit_assert_ptr_not_null(stat);
+		p99 = atol(strchr(stat, ':') + 1);
+		munit_logf(MUNIT_LOG_INFO, "%d PINGs first: p50 %ld ns, "
+		    "p99 %ld ns", pings[k], p50, p99);
+		munit_assert_long(p99, >, APART * p50);
+
+		close(fd);
+		munit_assert_int(rexis_stop(&g_srv), ==, 0);
+	}
+	return MUNIT_OK;
+}
+
 static MunitResult
 test_quit(const MunitParameter p[], void *d)
 {
@@ -955,6 +1040,7 @@ static MunitTest tests[] = {
 	{ "/expire_ttl",       test_expire_ttl,       setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/keys_pattern",     test_keys_pattern,     setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/info",             test_info,             setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/latency_sample_not_in_step", test_latency_sample_not_in_step, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/quit",             test_quit,             setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/unknown_command",  test_unknown_command,  setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/many_replies_one_conn", test_many_replies_one_conn, setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
