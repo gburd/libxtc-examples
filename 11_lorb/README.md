@@ -168,12 +168,45 @@ limit add                ...
 ...
 ```
 
-Measured 2026-10 on libxtc 1.55.0-5 (`dac18b60`): ~1.8-2.0 M orders/s
-on an idle 32-vCPU x86-64 host (`./lorb 2000000`, gcc -O2, default
-`configure` build of libxtc); the 1.55.0 engine measured the same in
-interleaved runs, so the matching-rule fixes above cost nothing
-measurable.  A shared, busy host
-of the same type measured lower (1.33-1.43 M/s for both engines).
+Measured 2026-12 on libxtc 2026.12.25, on a 2-socket 112-core x86-64
+Linux host, turbo off (1.9 GHz), one pinned core, gcc 14.2 -O2, medians
+of 5 runs of 1,000,000 orders each (every run within 2.5% of its median
+for orders/s).  The engine is single-threaded by design, so one core is
+the whole of it; what it scales with is the book:
+
+| run | book at the end | orders/s | p50 | p99 | p999 |
+|---|---|--:|--:|--:|--:|
+| `./lorb` (the defaults) | 193k orders, 727 levels | 2.48 M | 312 ns | 742 ns | 1.14 us |
+| 1,000 seeded (`./lorb 1000000 1000 7`) | 191k orders, 703 levels | 2.47 M | 312 ns | 734 ns | 1.14 us |
+| 100,000 seeded | 264k orders, 746 levels | 2.18 M | 321 ns | 853 ns | 1.60 us |
+| 1,000,000 seeded | 1.27 M orders, 823 levels | 2.36 M | 390 ns | 940 ns | 1.68 us |
+| `price_sd` 5 | 193k orders, 85 levels | 2.51 M | 307 ns | 732 ns | 1.13 us |
+| `price_sd` 500 | 193k orders, 5,795 levels | 2.29 M | 335 ns | 898 ns | 1.33 us |
+| `price_sd` 5000 | 194k orders, 37,596 levels | 1.67 M | 386 ns | 1.45 us | 2.16 us |
+| `price_sd` 50000 | 194k orders, 90,502 levels | 1.13 M | 654 ns | 1.89 us | 4.31 us |
+
+By kind of order, on the default run: a cancel or an add is 323-339 ns
+at the median, a modify 243-263 ns, and the p999 of every kind is
+between 0.80 and 1.50 us.  The book grows through a run (the mix adds
+more than it removes), so the run's length is part of the workload.
+
+A profile of the default run finds no one hot spot in the engine.  Its
+time is spread over the order map's insert and remove (each allocates
+or retires a node under a stripe lock), the RCU read bracket, the
+per-op `xtc_rcu_synchronize`, and the slab.  With tens of thousands of
+price levels the AVL descent and the height loads on the way back up
+come first: about a quarter of the engine's samples at 90,000 levels.
+The maximum latency of a run that starts from the default seeding
+(about 25 ms here) is one operation: the insert that makes the order
+map double, which rehashes every entry.  Seeded with a million orders
+the map has done its growing before the clock starts, and the maximum
+is 0.6 ms.
+
+The figures the driver printed before 2026-12 timed its generator with
+the engine (the draws, and up to eight probes of the book for an order
+to cancel) and counted probes that found nothing as orders: 1.34 M
+orders/s and a 594 ns p50 for the default run on this host, against the
+engine's own 2.48 M and 312 ns.
 
 ## Design decisions and trade-offs vs the C++ original
 
@@ -202,20 +235,21 @@ engine that never calls synchronize grows without bound.  `begin_op`
 calls it once per public op, which holds the live allocation count flat;
 `test_lob`'s `test_steady_allocation` asserts that.
 
-That call is not free, and the trade is worth seeing.  Measured 2026-11
-on a 48-vCPU x86-64 host, four interleaved 1M-order runs of each build
-on one pinned core (`taskset -c 8 ./lorb 1000000 11000 7`, gcc -O2),
-medians of four:
+That call is not free, and the trade is worth seeing.  Measured 2026-12
+on a 2-socket 112-core x86-64 Linux host, turbo off, one pinned core
+(`./lorb 1000000 11000 7`, gcc -O2), the two builds interleaved A B B A
+for 5 rounds, medians of ten (the same build against itself differs by
+under 1% in throughput and p50, 1.5% in p99, and 2.6% in p999):
 
 | | without the synchronize | with it |
 |---|---|---|
-| throughput | 1.94 M orders/s | 1.80 M orders/s (-7%) |
-| p50 | 364 ns | 394 ns (+8%) |
-| p99 | 1419 ns | 1368 ns (flat) |
-| p999 | 4563 ns | 2774 ns (-39%) |
+| throughput | 2.88 M orders/s | 2.42 M orders/s (-16%) |
+| p50 | 262 ns | 314 ns (+20%) |
+| p99 | 809 ns | 878 ns (+7%) |
+| p999 | 4208 ns | 1286 ns (-69%) |
 
-So the reclamation costs about 7% of throughput and 8% of the median op,
-and buys a p999 about 39% better.  The tail is where the retirements
+So the reclamation costs about 16% of throughput and 20% of the median
+op, and buys a p999 three times lower.  The tail is where the retirements
 hurt: left unreclaimed they grow the allocator's and the hash buckets'
 working set, and the slow op is the one that pays for it.  For an engine
 that must bound its worst case rather than maximise its average, that
