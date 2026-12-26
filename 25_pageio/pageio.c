@@ -80,16 +80,29 @@ check(int ok, const char *what)
 	}
 }
 
-/* FNV-1a over the page after its header. */
+/*
+ * The page's checksum: a multiply-xor over the page after its header, a
+ * 64-bit word at a time, folded to 32 bits.  (A byte at a time, as
+ * FNV-1a is defined, is one multiply per byte, each waiting for the one
+ * before it: more CPU per page than the read.)  It tells this program's
+ * pages apart and catches one that came back short or shifted, which is
+ * all the program asks of it.  It is not what a page file should use: a
+ * flipped bit of a word changes only that bit and higher ones of the
+ * 64-bit sum, so the top bits of every word are weakly covered, and
+ * flipping bit 63 of any two words leaves the checksum unchanged.  A
+ * real page file uses CRC-32C.
+ */
 static uint32_t
 page_csum(const uint8_t *p)
 {
-	uint32_t h = 2166136261u;
+	uint64_t h = 1469598103934665603ULL, w;
 	size_t i;
 
-	for (i = sizeof(struct page_hdr); i < PAGE; i++)
-		h = (h ^ p[i]) * 16777619u;
-	return h;
+	for (i = sizeof(struct page_hdr); i < PAGE; i += sizeof w) {
+		memcpy(&w, p + i, sizeof w);
+		h = (h ^ w) * 1099511628211ULL;
+	}
+	return (uint32_t)(h ^ (h >> 32));
 }
 
 static void
