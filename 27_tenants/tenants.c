@@ -110,6 +110,7 @@ static struct tenant g_t[N_TENANTS];
 static xtc_slab_t *g_sessions;
 static xtc_chash_t *g_table;       /* session id -> slab offset */
 static uint64_t g_next_sid = 1;
+static uint64_t g_oldest_sid = 1;  /* every session below it has expired */
 static xtc_arena_group_t *g_group;
 static struct rollup *g_rollup;    /* in the group's arena */
 static uint8_t *g_secrets;         /* one page per tenant */
@@ -265,14 +266,19 @@ session_expire(int round)
 	uint64_t id;
 	int n = 0;
 
-	for (id = 1; id < g_next_sid; id++) {
-		if ((s = session_get(id)) == NULL || round - s->born < SESSION_TTL)
-			continue;
-		if (xtc_chash_remove(g_table, &id, NULL) == XTC_OK) {
+	/* Sessions log in, and so expire, in id order: start at the oldest
+	 * live one and stop at the first that is still young, rather than
+	 * probing every id ever issued on every round. */
+	for (id = g_oldest_sid; id < g_next_sid; id++) {
+		s = session_get(id);
+		if (s != NULL && round - s->born < SESSION_TTL)
+			break;
+		if (s != NULL && xtc_chash_remove(g_table, &id, NULL) == XTC_OK) {
 			xtc_slab_free(g_sessions, s);
 			n++;
 		}
 	}
+	g_oldest_sid = id;
 	/* The removed nodes are RCU-retired; a grace period frees them. */
 	xtc_rcu_synchronize();
 	(void)xtc_slab_reap(g_sessions);
