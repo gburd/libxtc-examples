@@ -307,5 +307,8 @@ main(int argc, char **argv)
 		free(mem);
 	}
 	(void)VICTIM;
+	free(g_lat);
+	free(ids);
+	free(live);
 	return 0;
 }
