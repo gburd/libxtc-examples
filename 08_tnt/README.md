@@ -111,6 +111,14 @@ io_uring and 20 on epoll: it closed the first connection, made as soon
 as the port accepted, in 40 of 40, and ignored a SIGTERM sent at that
 moment in 40 of 40.  `make start-test` checks both.
 
+**Shutdown.**  On SIGINT or SIGTERM the handler sets a flag and calls
+`xtc_tnt_stop`; `xtc_tnt_run` returns, and `main` joins the listener's
+thread.  The listener's loop belongs to that thread, which makes it,
+runs it, and destroys it, so no other thread holds its handle.  The
+listener proc sees the flag when its wait on the listening socket next
+returns, at most 100 ms later, so the server exits within about 100 ms
+of the signal.
+
 ## Architecture
 
 The decisive choice is to map a **Shard to one

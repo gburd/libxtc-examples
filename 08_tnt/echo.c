@@ -359,24 +359,27 @@ on_signal(int sig)
 	xtc_tnt_stop();
 }
 
-/* The listener is a plain proc on a loop of its own, driven by its own
- * thread.  boot_init starts the thread, once the runtime is up. */
-
-static xtc_loop_t *g_listen_loop = NULL;
+/* The listener is a plain proc on a loop of its own.  The loop belongs
+ * to the listener's thread, which makes it, runs it, and destroys it; no
+ * other thread holds its handle.  boot_init starts the thread, once the
+ * runtime is up.  The loop's run ends when listener_proc returns, which
+ * it does within 100 ms of g_shutdown being set (the timeout of its
+ * wait); main sets the flag and joins the thread. */
 
 static void *
 listen_thread(void *arg)
 {
 	(void)arg;
+	xtc_loop_t *loop;
 	xtc_pid_t pid;
 	xtc_proc_opts_t popts = XTC_PROC_OPTS_INIT;
 
-	if (xtc_loop_create(&g_listen_loop) != XTC_OK)
+	if (xtc_loop_create(&loop) != XTC_OK)
 		return NULL;
 	popts.name = "tnt-listener";
-	(void)xtc_proc_spawn(g_listen_loop, listener_proc, NULL, &popts, &pid);
-	(void)xtc_loop_run(g_listen_loop);
-	xtc_loop_destroy(g_listen_loop);
+	(void)xtc_proc_spawn(loop, listener_proc, NULL, &popts, &pid);
+	(void)xtc_loop_run(loop);
+	xtc_loop_destroy(loop);
 	return NULL;
 }
 
@@ -540,11 +543,8 @@ main(int argc, char **argv)
 	 * not start: the runtime failed to boot, or the listener thread. */
 	rc = !g_listening && !xtc_atomic_load_i32(&g_shutdown, xtc_mo_seq_cst);
 	xtc_atomic_store_i32(&g_shutdown, 1, xtc_mo_seq_cst);
-	if (g_listening) {
-		if (g_listen_loop)
-			(void)xtc_loop_stop(g_listen_loop);
+	if (g_listening)
 		pthread_join(g_listen_thread, NULL);
-	}
 	close(g_listen_fd);
 	if (rc)
 		fprintf(stderr, "echo: failed to start\n");
