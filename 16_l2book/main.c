@@ -274,7 +274,7 @@ self_test(void *arg)
 {
 	int a = -1, b = -1, md = -1;
 	unsigned char rec[256];
-	int n, i, saw_level = 0, saw_trade = 0;
+	int n, i, saw_level = 0, saw_trade = 0, burst;
 	uint64_t shard_cmds[VENUE_MAX_SHARDS];
 	(void)arg;
 
@@ -331,6 +331,24 @@ self_test(void *arg)
 			break;
 	}
 	T(i < 200);
+	/* A burst on one book: the feed puts every update that is waiting
+	 * into one write, and each must still arrive, in the order the
+	 * book made them. */
+	for (i = 0; i < 32; i++)
+		T(order(a, 300 + (uint64_t)i, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC,
+		    9900 - i, 10) == 0);
+	T(expect_all(a, 'A', 300, 32, 0) == 0);
+	for (i = 0, burst = 0; i < 400 && burst < 32; i++) {
+		n = recv_rec(md, rec, sizeof rec, 2000);
+		T(n > 0);
+		if (rec[0] == 'B' && rec[1] == 0 && rec[2] == 0 &&
+		    (int64_t)g64(rec + 4) <= 9900 &&
+		    (int64_t)g64(rec + 4) > 9900 - 32) {
+			T((int64_t)g64(rec + 4) == 9900 - burst);
+			burst++;
+		}
+	}
+	T(burst == 32);
 	/* Every symbol, so every shard: A rests a sell on each book, B
 	 * crosses each, all sent before any reply is read, so the books on
 	 * different shards run at the same time; every fill comes back to
