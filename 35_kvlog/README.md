@@ -79,6 +79,12 @@ than asked without an error, as the kernel may.  The first version of
 record after it; the DST sweep found that at seed 12, and `full_io` now
 re-issues the rest.
 
+`kv_open` replays the log a block of records at a time
+(`KV_REPLAY_RECS`, 128 in the store).  A writer here makes at most 64
+puts, so with that block no replay under the simulator would read a
+second one; the Makefile builds the harness's copy of the store with a
+block of 4, and every replay then crosses blocks under the faults.
+
 After the run, `xtc_sim_io_ns_crash` applies the power cut: with the
 write-back model (`xtc_sim_io_wb_enable`) each file keeps only what its
 last fsync covered, and with the namespace model (`xtc_sim_io_ns_enable`)

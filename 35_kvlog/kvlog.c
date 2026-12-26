@@ -23,6 +23,13 @@
  * so a crash can lose the file and every put in it. */
 #define KV_BUG_NODIRSYNC 2
 
+/* Records kv_open reads per call when it replays the log: 4 KiB, which
+ * sits on a proc's stack.  dst.c's build makes it 4 (see the Makefile),
+ * so that every replay the simulator runs has to cross blocks. */
+#ifndef KV_REPLAY_RECS
+#define KV_REPLAY_RECS 128
+#endif
+
 /* FNV-1a over the record's first 24 bytes. */
 static uint64_t
 rec_sum(const unsigned char *r)
@@ -104,7 +111,7 @@ full_io(int fd, void *buf, int n, int64_t off, int write)
 int
 kv_open(struct kv *kv, const char *path)
 {
-	unsigned char r[KV_REC];
+	unsigned char blk[KV_REPLAY_RECS * KV_REC], *r;
 	int rc;
 
 	memset(kv, 0, sizeof *kv);
@@ -117,23 +124,26 @@ kv_open(struct kv *kv, const char *path)
 		return rc;
 	}
 	/* Replay: each record in order, until the end or the first one
-	 * that does not check out (a write the crash cut short). */
-	for (;;) {
-		rc = full_io(kv->fd, r, KV_REC, kv->end, 0);
+	 * that does not check out (a write the crash cut short).  The log
+	 * is read a block of records at a time: a read per record would
+	 * make the replay of a long log one trip to the kernel for every
+	 * 32 bytes. */
+	do {
+		rc = full_io(kv->fd, blk, (int)sizeof blk, kv->end, 0);
 		if (rc < 0)
 			return rc;
-		if (rc < KV_REC)
-			break;
-		if (rec_sum(r) != get64(r + 24) || get64(r) >= KV_KEYS ||
-		    get64(r + 16) != kv->seq + 1) {
-			kv->torn++;
-			break;
+		for (r = blk; r + KV_REC <= blk + rc; r += KV_REC) {
+			if (rec_sum(r) != get64(r + 24) || get64(r) >= KV_KEYS ||
+			    get64(r + 16) != kv->seq + 1) {
+				kv->torn++;
+				return XTC_OK;
+			}
+			kv->val[get64(r)] = get64(r + 8);
+			kv->present[get64(r)] = 1;
+			kv->seq = get64(r + 16);
+			kv->end += KV_REC;
 		}
-		kv->val[get64(r)] = get64(r + 8);
-		kv->present[get64(r)] = 1;
-		kv->seq = get64(r + 16);
-		kv->end += KV_REC;
-	}
+	} while (rc == (int)sizeof blk);
 	return XTC_OK;
 }
 
