@@ -1024,8 +1024,9 @@ main(int argc, char **argv)
 "  --devices=N             number of groups/GPUs (default 1, max 2)\n"
 "  --mode=continuous|static  batching mode (default continuous)\n"
 "  --width=N --height=N    image size in pixels (default 256x256)\n"
-"  --tiles=N               tiles per axis (NxN tiles total; default 4)\n"
-"  --maxiter=N             escape-iteration cap (default 256)\n"
+"  --tiles=N               tiles per axis, 1..16 (NxN tiles total; default\n"
+"                          4); a tile is at most 4096 pixels (64x64)\n"
+"  --maxiter=N             escape-iteration cap, at least 1 (default 256)\n"
 "  --self-test             deterministic fake-backend checks, no GPU\n"
 "  --help                  this message\n"
 "Build the opencl backend with XTC_WITH_OPENCL=1 (links -lOpenCL).\n"
@@ -1058,6 +1059,15 @@ main(int argc, char **argv)
 	}
 	if (devices < 1 || devices > MAX_GROUPS) {
 		fprintf(stderr, "--devices must be 1..%d\n", MAX_GROUPS);
+		return 2;
+	}
+	/* The tile table and each tile's pixel buffer are fixed arrays.
+	 * Written as divisions so a huge argument cannot overflow. */
+	if (tiles < 1 || tiles > MAX_TILES / tiles || w < tiles || h < tiles ||
+	    w / tiles > TILE_PX_MAX / (h / tiles) || maxiter < 1) {
+		fprintf(stderr, "--tiles must be 1..16, a tile (width/tiles by "
+		    "height/tiles) 1..%d pixels, --maxiter at least 1\n",
+		    TILE_PX_MAX);
 		return 2;
 	}
 	d = demo_new(continuous, devices, w, h, tiles, maxiter);
