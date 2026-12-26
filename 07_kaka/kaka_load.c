@@ -9,6 +9,7 @@
  *   kaka_load MODE [-h HOST] [-p PORT] [-t TOPIC] [-P PARTITIONS]
  *       [-c CONNECTIONS] [-C CONSUMERS] [-s SECS] [-w WARMUP_SECS]
  *       [-n RECORDS] [-v VALUE_BYTES] [-b BATCH] [-f FETCH_BYTES]
+ *       [-i THINK_US]
  *
  * MODE is one of:
  *   produce  CONNECTIONS producers, producer i on partition i mod
@@ -17,7 +18,10 @@
  *            for WARMUP_SECS + SECS seconds; or, with -n, until each
  *            producer has sent RECORDS records (a log of a known size
  *            for a consume or a restart measurement), and the whole run
- *            is counted.
+ *            is counted.  With -i a producer waits a random time, THINK_US
+ *            on average, between an ack and its next request: producers
+ *            that are not waiting on the broker, as most real ones are
+ *            not.
  *   consume  CONNECTIONS consumers, consumer i on partition i mod
  *            PARTITIONS.  Each reads its partition from offset 0 to the
  *            end, FETCH_BYTES per request, and checks every offset.
@@ -35,6 +39,10 @@
  * one line of name=value pairs: the rate, and the latency quantiles of
  * one request (a PRODUCE to its ack, a FETCH to its RECORDS, a COMMIT to
  * its ack) in microseconds.  MiB_s counts key and value bytes.
+ * client_cpu is the CPU time this program used over the run (warm-up
+ * included), in cores: when it nears the cores the program was given, or
+ * its thread count, the number measured is the load generator's, not
+ * the broker's.
  *
  * A plain blocking client, one thread per connection (no libxtc beyond
  * the header-only xtc_atomic.h): it measures the broker.
@@ -51,6 +59,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -81,6 +90,7 @@ static int g_port = 9092, g_parts = 1, g_conns = 1, g_cons, g_mode;
 static uint32_t g_vlen = 100, g_batch = 1, g_fbytes = 1u << 20;
 static double g_secs = 10, g_warm = 2;
 static uint64_t g_count;              /* -n: records per producer */
+static uint32_t g_think_us;           /* -i: mean wait between requests */
 static uint64_t g_begin, g_end;       /* the measured window, ns */
 static uint64_t g_acked[MAX_PART];    /* records acked per partition */
 static int g_prod_done, g_err;
@@ -246,6 +256,16 @@ sample(struct worker *w, uint64_t t0, uint64_t t1)
 	w->hist[hist_slot(t1 - t0)]++;
 }
 
+/* CPU time this process has used so far (user and system), seconds. */
+static double
+cpu_s(void)
+{
+	struct rusage ru;
+	getrusage(RUSAGE_SELF, &ru);
+	return (double)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+	    (double)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+}
+
 static double
 quantile_us(const uint64_t *hist, double q)
 {
@@ -286,7 +306,7 @@ producer(void *arg)
 	struct reply r = { 0 };
 	uint8_t *p;
 	uint64_t t0, sent = 0;
-	uint32_t k;
+	uint32_t k, seed = (uint32_t)w->id * 2654435761u + 1;
 
 	if ((p = malloc(64 + strlen(g_topic) + g_batch * rec)) == NULL) {
 		fail("out of memory", w->id, 0, NULL);
@@ -316,6 +336,11 @@ producer(void *arg)
 		    xtc_mo_seq_cst);
 		sent += g_batch;
 		sample(w, t0, now_ns());
+		if (g_think_us > 0) {           /* uniform in [0, 2 * mean) */
+			seed = seed * 1664525u + 1013904223u;
+			usleep((useconds_t)(((uint64_t)(seed >> 8) * 2 *
+			    g_think_us) >> 24));
+		}
 	}
 	free(p);
 	free(r.buf);
@@ -467,7 +492,8 @@ usage(const char *prog)
 	fprintf(stderr, "usage: %s produce|consume|tail|commit [-h HOST] "
 	    "[-p PORT] [-t TOPIC]\n    [-P PARTITIONS] [-c CONNECTIONS] "
 	    "[-C CONSUMERS] [-s SECS] [-w WARMUP_SECS]\n    [-n RECORDS] "
-	    "[-v VALUE_BYTES] [-b BATCH] [-f FETCH_BYTES]\n", prog);
+	    "[-v VALUE_BYTES] [-b BATCH] [-f FETCH_BYTES] [-i THINK_US]\n",
+	    prog);
 	return 2;
 }
 
@@ -479,7 +505,7 @@ main(int argc, char **argv)
 	static struct worker prod, cons;      /* totals */
 	const double mib = 1024.0 * 1024.0;
 	uint64_t t0, t1;
-	double secs;
+	double secs, cpu0;
 	int c;
 
 	for (g_mode = 0; g_mode < 4; g_mode++)
@@ -488,7 +514,7 @@ main(int argc, char **argv)
 	if (g_mode == 4)
 		return usage(argv[0]);
 	optind = 2;
-	while ((c = getopt(argc, argv, "h:p:t:P:c:C:s:w:n:v:b:f:")) != -1) {
+	while ((c = getopt(argc, argv, "h:p:t:P:c:C:s:w:n:v:b:f:i:")) != -1) {
 		switch (c) {
 		case 'h': g_host = optarg; break;
 		case 'p': g_port = atoi(optarg); break;
@@ -502,6 +528,7 @@ main(int argc, char **argv)
 		case 'v': g_vlen = (uint32_t)strtoul(optarg, NULL, 10); break;
 		case 'b': g_batch = (uint32_t)strtoul(optarg, NULL, 10); break;
 		case 'f': g_fbytes = (uint32_t)strtoul(optarg, NULL, 10); break;
+		case 'i': g_think_us = (uint32_t)strtoul(optarg, NULL, 10); break;
 		default: return usage(argv[0]);
 		}
 	}
@@ -513,6 +540,7 @@ main(int argc, char **argv)
 		return usage(argv[0]);
 
 	t0 = now_ns();
+	cpu0 = cpu_s();
 	g_begin = t0 + (uint64_t)(g_warm * 1e9);
 	g_end = g_begin + (uint64_t)(g_secs * 1e9);
 	if (g_count > 0) {                    /* count everything */
@@ -560,6 +588,8 @@ main(int argc, char **argv)
 		    (unsigned long long)prod.reqs, (double)prod.reqs / g_secs);
 		print_quantiles("", prod.hist);
 	}
-	printf(" errors=%d\n", xtc_atomic_load_i32(&g_err, xtc_mo_seq_cst));
+	printf(" client_cpu=%.2f errors=%d\n",
+	    (cpu_s() - cpu0) / ((double)(now_ns() - t0) / 1e9),
+	    xtc_atomic_load_i32(&g_err, xtc_mo_seq_cst));
 	return xtc_atomic_load_i32(&g_err, xtc_mo_seq_cst) ? 1 : 0;
 }
