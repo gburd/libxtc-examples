@@ -492,7 +492,7 @@ struct session {
 static struct session sessions[MAX_SESSIONS];
 static int n_loops = N_LOOPS, n_sessions = N_SESSIONS;
 static long overlap = OVERLAP; /* argv may raise it, to time the lookups */
-static int64_t feed_ns;        /* how long the feed ran */
+static int64_t feed_ns;        /* from the feed's start to its last update */
 static xtc_barrier_t *barrier;
 static uint32_t v_started, v_done; /* feed versions, xtc_atomic */
 static int feed_done;              /* xtc_atomic */
@@ -646,11 +646,15 @@ feed_proc(void *arg)
 		if (table_apply(&feed[i]) != XTC_OK)
 			feed_errors++;
 		xtc_atomic_store_u32(&v_done, (uint32_t)i + 1, xtc_mo_release);
+		/* A session counts a lookup as made during the feed until
+		 * it sees the last version done, so the clock that count
+		 * is divided by stops here, not after the wait below. */
+		if (i + 1 == n_feed)
+			feed_ns = xtc_clock_mono() - t0;
 		if ((i + 1) % RECLAIM_EVERY == 0)
 			xtc_rcu_synchronize();
 		feed_wait_for_readers();
 	}
-	feed_ns = xtc_clock_mono() - t0;
 	xtc_atomic_store_i32(&feed_done, 1, xtc_mo_release);
 	(void)xtc_barrier_wait(barrier); /* 2 */
 	(void)xtc_barrier_wait(barrier); /* 3 */

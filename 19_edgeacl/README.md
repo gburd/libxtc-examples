@@ -169,6 +169,11 @@ loop, ten runs per point (median; the runs differ by under 0.5%):
 | 12 | 24 | 94.6 | 7.88 |
 | 16 | 32 | 126.0 | 7.88 |
 
+These rates read about 2% low: they were measured with a clock that
+also covered the wait after the feed's last update, which the count
+does not (45 waits against 46).  The ratios between the rows are not
+affected.
+
 The read side scales with the loops, 16.05 times the work on 16, while
 the feed applies its 46 updates and reclaims what it retired: a lookup
 takes no lock, so the loops do not wait on each other or on the feed.
