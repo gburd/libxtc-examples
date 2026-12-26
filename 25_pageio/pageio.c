@@ -15,8 +15,10 @@
  * the fiber waits on the device:
  *
  *   setup    xtc_fs_mkstemp makes a unique page file, which is reopened
- *            direct; xtc_fs_ftruncate sizes it and xtc_fs_fdatasync
- *            makes the size durable; xtc_fs_fstat checks it.
+ *            direct; xtc_aio_fallocate gives it its size and blocks
+ *            (xtc_fs_ftruncate where the platform cannot preallocate)
+ *            and xtc_fs_fdatasync makes that durable; xtc_fs_fstat
+ *            checks it.
  *   load     every page is built in its frame and queued on an
  *            xtc_iosched write-behind queue, which issues the queued
  *            writes when the batch fills (and once more at the end).
@@ -438,8 +440,8 @@ make_temp(char *tmpl)
  * Setup, off the loop (blocking calls are fine here): a unique page
  * file, reopened direct (a file system without direct I/O, such as
  * tmpfs, refuses that, and the program falls back to a buffered
- * descriptor), sized, and the size made durable.  The default backup
- * image is a second temp file of the same size.
+ * descriptor), sized and preallocated, and the size made durable.  The
+ * default backup image is a second temp file of the same size.
  */
 static int
 setup(void)
@@ -459,8 +461,17 @@ setup(void)
 	    (rc = xtc_fs_open(g_path, XTC_FS_READ | XTC_FS_WRITE, &g_fd)) !=
 	    XTC_OK)
 		return rc;
-	if ((rc = xtc_fs_ftruncate(g_fd, FILE_BYTES)) != XTC_OK ||
-	    (rc = xtc_fs_fdatasync(g_fd)) != XTC_OK ||
+	/* Give the file its blocks now, where the platform can.  A direct
+	 * write into a hole allocates its blocks under the file's lock, so
+	 * the writes of a batch would queue behind each other instead of
+	 * being in flight together.  Preallocating is an optimisation, so
+	 * whatever makes it fail (a platform or file system without it, a
+	 * full disk, an I/O error) the file is sized sparse instead; an
+	 * error that matters then fails the load's writes. */
+	if (xtc_aio_fallocate(g_fd, 0, FILE_BYTES, 0) != 0 &&
+	    (rc = xtc_fs_ftruncate(g_fd, FILE_BYTES)) != XTC_OK)
+		return rc;
+	if ((rc = xtc_fs_fdatasync(g_fd)) != XTC_OK ||
 	    (rc = xtc_fs_fstat(g_fd, &st)) != XTC_OK)
 		return rc;
 	check(st.bytes == FILE_BYTES && st.kind == XTC_FS_KIND_REGULAR,
