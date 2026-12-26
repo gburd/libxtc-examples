@@ -15,7 +15,7 @@ Three orders go through.  Three fail at a different step each, so each
 failure unwinds a different prefix:
 
 ```
-order 1004 dave: 3 x widget to Antarctica: FAILED at ship (no carrier) after 3 completed steps
+order 1004 dave: 3 x widget to Antarctica: FAILED at ship (no carrier, invalid argument) after 3 of 4 steps
   [8191422c] quote: 3 x widget = $37.50
   [8191422c] reserve 3 x widget: ok
   [8191422c] charge dave $37.50: ok
