@@ -15,10 +15,11 @@
 #   2. a SIGTERM sent the moment the port accepts stops the server, with
 #      exit status 0.
 #
-# Before the listener was started from a boot Isolate, most starts lost
-# the connection (xtc_tnt_spawn_on fails until the runtime is up, and the
-# listener closed what it could not hand over) and lost the signal
-# (xtc_tnt_stop does nothing until then, so the server ran until killed).
+# A listener that accepts before the runtime is up fails the first:
+# xtc_tnt_spawn_on is valid only while the system runs, so that listener
+# can only close what it accepted.  A server whose only stop request is
+# its signal handler's can fail the second: if a request made before the
+# runtime is up is not kept, that server runs until killed.
 #
 # Every wait here is bounded.  A server that does not exit within five
 # seconds is killed and counted as a failure, and so is one that exits

@@ -11,9 +11,9 @@
  *	RECV_COMPLETE -> send, SEND_COMPLETE -> recv, CLOSE_COMPLETE ->
  *	done.  A listener proc accepts and spawns one EchoConnection
  *	Isolate per accepted connection (round-robin across shards).  A
- *	boot Isolate (spec.boot_type) starts that listener, because only
- *	then is the runtime up: before it, xtc_tnt_spawn_on fails and
- *	xtc_tnt_stop does nothing.
+ *	boot Isolate (spec.boot_type) starts that listener:
+ *	xtc_tnt_spawn_on is valid only while the system runs, and the
+ *	boot Isolate's init is where a program first knows that it does.
  *
  *	--self-test checks the server without a port: a boot Isolate
  *	(spec.boot_type) makes a socketpair, spawns an EchoConnection on
@@ -197,13 +197,12 @@ listener_proc(void *arg)
 static void *listen_thread(void *arg);
 
 /*
- * The runtime spawns one Isolate of spec.boot_type on shard 0 when it is
- * up, and this is the first moment the program may hand it work.  Until
- * xtc_tnt_run has built its shards, xtc_tnt_spawn_on fails and
- * xtc_tnt_stop does nothing.  So the accept loop starts here and not in
- * main (a connection accepted earlier could only be closed), and a
- * SIGINT or SIGTERM that came during start-up, whose xtc_tnt_stop was
- * lost, is acted on here.  The Isolate keeps no state and ends at once.
+ * The runtime spawns one Isolate of spec.boot_type on shard 0 once every
+ * shard exists, and its init is the first moment the program may hand
+ * the runtime work: xtc_tnt_spawn_on is valid only while the system
+ * runs, and code outside it cannot see when that begins.  So the accept
+ * loop starts here and not in main, where a connection accepted early
+ * could only be closed.  The Isolate keeps no state and ends at once.
  */
 static xtc_tnt_transition_t
 boot_init(void *self_raw, const void *args, size_t args_size)
@@ -211,11 +210,24 @@ boot_init(void *self_raw, const void *args, size_t args_size)
 	(void)self_raw;
 	(void)args;
 	(void)args_size;
-	if (xtc_atomic_load_i32(&g_shutdown, xtc_mo_seq_cst) ||
-	    pthread_create(&g_listen_thread, NULL, listen_thread, NULL) != 0)
+
+	/* If a SIGINT or SIGTERM arrived while the runtime was starting,
+	 * start no listener and ask for the stop again, from inside the
+	 * runtime.  The signal handler asked already; a second request is
+	 * harmless, and with it the example does not depend on what
+	 * becomes of a request made before the system was up. */
+	if (xtc_atomic_load_i32(&g_shutdown, xtc_mo_seq_cst)) {
 		xtc_tnt_stop();
-	else
-		g_listening = 1;
+		return XTC_TNT_TRANSITION_DONE;
+	}
+
+	/* If the listener thread cannot be started there is nothing to
+	 * serve: stop, and main reports the failure. */
+	if (pthread_create(&g_listen_thread, NULL, listen_thread, NULL) != 0) {
+		xtc_tnt_stop();
+		return XTC_TNT_TRANSITION_DONE;
+	}
+	g_listening = 1;
 	return XTC_TNT_TRANSITION_DONE;
 }
 

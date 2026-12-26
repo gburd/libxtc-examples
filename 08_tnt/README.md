@@ -94,22 +94,24 @@ A plain listener proc accepts connections and spawns one EchoConnection
 Isolate per connection (round-robin across shards) via
 `xtc_tnt_spawn_on`.
 
-**The listener starts from a boot Isolate, not from `main`.**  Until
-`xtc_tnt_run` has built its shards there is no runtime to hand work to:
-`xtc_tnt_spawn_on` fails, and `xtc_tnt_stop` does nothing.  `xtc_tnt_run`
-blocks, so `main` cannot do anything "after the runtime is up"; the
-place that can is the init of the Isolate named by `spec.boot_type`,
-which the runtime spawns on shard 0 once it is.  `boot_init` starts the
-listener thread there, and it also acts on a SIGINT or SIGTERM that
-arrived during start-up, whose `xtc_tnt_stop` in the signal handler was
-lost.  The port is bound earlier, in `main`, so a client that connects
-at once waits in the listen backlog instead of being refused.
+**The listener starts from a boot Isolate, not from `main`.**
+`xtc_tnt_spawn_on` is valid only while the system runs, and
+`xtc_tnt_run` blocks, so `main` cannot do anything "after the runtime
+is up".  The place that can is the init of the Isolate named by
+`spec.boot_type`, which the runtime spawns on shard 0 once every shard
+exists.  `boot_init` starts the listener thread there.  A listener
+started in `main` before `xtc_tnt_run` can only close the connections
+it accepts until the runtime is up.  The port is bound earlier, in
+`main`, so a client that connects at once waits in the listen backlog
+instead of being refused.
 
-An earlier version started the listener in `main` before `xtc_tnt_run`.
-Measured 2026-12-26 on a 48-core x86-64 Linux host, 20 fresh starts on
-io_uring and 20 on epoll: it closed the first connection, made as soon
-as the port accepted, in 40 of 40, and ignored a SIGTERM sent at that
-moment in 40 of 40.  `make start-test` checks both.
+`boot_init` also reads the flag the signal handler sets.  If it finds
+that a SIGINT or SIGTERM arrived during start-up, it starts no listener
+and calls `xtc_tnt_stop`.  The handler has called it already; a second
+request from inside the runtime is harmless, and with it the example
+does not depend on what becomes of a request made before the system
+was up.  `make start-test` checks both: the first connection is
+echoed, and a SIGTERM during start-up stops the server.
 
 **Shutdown.**  On SIGINT or SIGTERM the handler sets a flag and calls
 `xtc_tnt_stop`; `xtc_tnt_run` returns, and `main` joins the listener's
