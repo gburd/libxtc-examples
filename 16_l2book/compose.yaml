@@ -7,6 +7,10 @@
 # the image builds libxtc and the example from one tree).  Only the
 # console is published, on 127.0.0.1: order entry and market data stay
 # on the compose network.
+#
+# The venue runs 2 shards and 2 fiber loops.  Given fewer than 4 CPUs
+# (a small host, or a `cpus:` limit here) it turns its busy-polling off
+# by itself and says so in its log; see --spin-us in the README.
 name: l2book
 
 services:

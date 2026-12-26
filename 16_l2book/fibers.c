@@ -313,6 +313,18 @@ session_drain(int fd, int *wrote)
  * yielding between looks so the loop's other sessions run, for as long
  * as --spin-us allows (the bound the shards' own busy-poll has; 0
  * parks at once).
+ *
+ * The look keeps this loop's thread on a CPU, as a shard's busy-poll
+ * keeps the shard's, so it pays only when every shard and every fiber
+ * loop has a CPU of its own.  With fewer, the session looks on the CPU
+ * the book needs to produce the report, and the venue does about half
+ * the work it does with no look at all.  So --spin-us defaults to 0
+ * unless the process has a CPU for every shard and every fiber loop
+ * (main.c, spin_ns_for).
+ *
+ * NB: this loop ends because the clock moves while it yields.  Under
+ * the simulator (xtc_sim) the virtual clock stands still while a fiber
+ * is runnable, so the same loop there never reaches `until`.
  */
 static int
 session_await(int fd)

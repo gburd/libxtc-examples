@@ -53,7 +53,8 @@ usage(FILE *f)
 	    "      --rate=R       flow commands/s per symbol (default 200)\n"
 	    "      --ref=TICKS    reference price in cents (default 10000)\n"
 	    "      --spin-us=U    busy-poll before parking: a shard for its next command,\n"
-	    "                     a session for its report (default 50; 0 = park)\n"
+	    "                     a session for its report; 0 = park at once (default\n"
+	    "                     50 with a CPU for every shard and fiber loop, else 0)\n"
 	    "      --self-test    run the end-to-end self-test and exit\n"
 	    "      --bench=N      loopback round-trip benchmark, N orders/client\n"
 	    "      --clients=C    bench clients, 1..64, one symbol each (default 4)\n"
@@ -221,7 +222,25 @@ mono_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/*
+ * The busy-poll a run uses: what --spin-us said (given_ns >= 0), or by
+ * default 50 us when the process has a CPU for every shard and every
+ * fiber loop, and none when it has fewer.  A thread that busy-polls
+ * holds a CPU, a shard for its next command and a fiber loop for a
+ * session's report (fibers.c, session_await); short of CPUs, the
+ * thread that polls is in the way of the one it is waiting for.
+ */
+static int64_t
+spin_ns_for(const venue_opts_t *o, int64_t given_ns, int ncpus)
+{
+	if (given_ns >= 0)
+		return given_ns;
+	return ncpus >= o->shards + o->fiber_loops ? 50000 : 0;
+}
+
 static int g_shards = 2;	/* the shard count the run started with */
+static const venue_opts_t *g_vopts;	/* the options it started with */
+static int64_t g_spin_arg = -1;	/* --spin-us in ns; -1: not given */
 static int failures;
 #define T(c) do { if (!(c)) { fprintf(stderr, "  self-test FAIL %s:%d: %s\n", \
 	__func__, __LINE__, #c); failures++; goto done; } } while (0)
@@ -272,6 +291,7 @@ expect_all(int fd, char want, uint64_t base, int n, uint64_t qty)
 static void *
 self_test(void *arg)
 {
+	static const venue_opts_t v22 = { .shards = 2, .fiber_loops = 2 };
 	int a = -1, b = -1, md = -1;
 	unsigned char rec[256];
 	int n, i, saw_level = 0, saw_trade = 0, burst;
@@ -279,6 +299,14 @@ self_test(void *arg)
 	(void)arg;
 
 	wait_ready();
+	/* Busy-polling is the default only with a CPU for every shard and
+	 * fiber loop, --spin-us wins either way, and this run got what
+	 * that rule gives it. */
+	T(spin_ns_for(&v22, -1, 3) == 0);
+	T(spin_ns_for(&v22, -1, 4) == 50000);
+	T(spin_ns_for(&v22, 0, 8) == 0);
+	T(spin_ns_for(&v22, 50000, 1) == 50000);
+	T(g_vopts->spin_ns == spin_ns_for(g_vopts, g_spin_arg, xtc_ncpus()));
 	a = dial(g_oe_port);
 	b = dial(g_oe_port);
 	T(a >= 0 && b >= 0);
@@ -525,7 +553,6 @@ main(int argc, char **argv)
 	o.symbols = "AAPL,MSFT,NVDA,AMZN,GOOG,META,TSLA,SPY";
 	o.flow_rate = 200;
 	o.ref_price = 10000;
-	o.spin_ns = 50000;
 	while ((c = getopt_long(argc, argv, "s:y:p:m:w:r:f", lo, NULL)) != -1) {
 		switch (c) {
 		case 's': o.shards = atoi(optarg); break;
@@ -537,7 +564,14 @@ main(int argc, char **argv)
 		case 'f': o.flow = 1; break;
 		case O_RATE: o.flow_rate = atof(optarg); break;
 		case O_REF: o.ref_price = atoll(optarg); break;
-		case O_SPIN: o.spin_ns = atoll(optarg) * 1000; break;
+		case O_SPIN:
+			g_spin_arg = atoll(optarg) * 1000;
+			if (g_spin_arg < 0) {
+				fprintf(stderr, "l2book: --spin-us must be 0 "
+				    "or more\n");
+				return 2;
+			}
+			break;
 		case O_SELF: o.self_test = 1; break;
 		case O_BENCH: o.bench_ops = atol(optarg); break;
 		case O_CLIENTS: g_bench_clients = atoi(optarg); break;
@@ -560,6 +594,12 @@ main(int argc, char **argv)
 		    VENUE_MAX_SHARDS);
 		return 2;
 	}
+	o.spin_ns = spin_ns_for(&o, g_spin_arg, xtc_ncpus());
+	g_vopts = &o;
+	if (g_spin_arg < 0 && o.spin_ns == 0)
+		fprintf(stderr, "l2book: fewer CPUs than %d shards + %d fiber "
+		    "loops: no busy-polling (see --spin-us)\n", o.shards,
+		    o.fiber_loops);
 	if (o.self_test || o.bench_ops > 0) {
 		/* Ephemeral-ish ports so a test does not collide with a
 		 * running venue; no web, no flow. */

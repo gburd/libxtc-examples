@@ -84,12 +84,42 @@ separate rule the venue turns on.
 - **One writer per book, no locks.**  Cross-core traffic is one SPSC ring
   per (sender, shard), and a busy shard costs its senders no system call:
   a sender writes the wake byte only to a shard that is parking.
-- **Busy-poll when idle** (`--spin-us`, default 50): a shard keeps checking
-  its rings before it parks, so a burst never pays a wake.  A session
-  that has just sent a command does the same for its report, yielding to
-  its loop's other sessions between looks: the book answers in about a
+- **Busy-poll when idle** (`--spin-us`): a shard keeps checking its rings
+  before it parks, so a burst never pays a wake.  A session that has
+  just sent a command does the same for its report, yielding to its
+  loop's other sessions between looks: the book answers in about a
   microsecond, and parking first would cost the book's thread a system
   call to wake the loop.
+
+  A thread that busy-polls holds a CPU, so this pays only when every
+  shard and every fiber loop has one of its own.  With fewer, the
+  thread that polls is in the way of the one it is waiting for.  So the
+  default follows the machine: 50 us when the process may use at least
+  `--shards` + `--fiber-loops` CPUs, and 0 (park at once, and say so on
+  stderr) when it may not.  The count is `xtc_ncpus()`, which follows
+  an affinity mask and a container's CPU quota.  A `--spin-us` on the
+  command line is used as given, whatever the count.
+
+  What that is worth, from `l2book --bench 20000` (the default venue, 2
+  shards and 2 fiber loops, with its 4 clients in the same process) held
+  to a set of CPUs with `taskset`.  Measured 2026-12 on a 24-core
+  x86-64 development host that had other work on it, not on the host
+  of the numbers below, so read the ratios.  Round trips/s, medians of
+  10 runs:
+
+  | CPUs | before 2026-12 (shards poll, sessions park) | polling always, sessions too | the default now | `--spin-us 0` |
+  |--:|--:|--:|--:|--:|
+  | 1 | 21.8k | 11.9k | 49.2k | 49.1k |
+  | 2 | 47.7k | 28.8k | 73.5k | 73.9k |
+  | 3 | 67.9k | 91.8k | 77.6k | 76.4k |
+  | 4 | 131k | 151k | 151k | 84.9k |
+  | 8 | 125k | 188k | 188k | 105k |
+
+  The first column run twice in a round differs by under 1% at 1 and 8
+  CPUs, by up to 8% at 2 and 3, and by up to 23% at 4.  With 3 CPUs for
+  4 threads the default gives up what polling would win there (92k
+  against 78k): it counts the CPUs, not the load.  Below 4 CPUs the
+  last two columns are the same configuration.
 
 ## Numbers (this host, measured; regenerate on yours)
 
@@ -135,8 +165,9 @@ medians of 8 runs):
 | session -> book hop | ingress timestamp to handler start | p50 1.03 us, p99 1.39 us (spinning shard); p50 4.2 us, p99 6.8 us with `--spin-us 0` (parked shard) |
 
 **The venue against an outside client**, on its own cores (the venue on
-12, a closed-loop client on 6 others, 16 symbols, 30 s runs).  With 4
-shards and 4 fiber loops:
+12, a closed-loop client on 6 others, 16 symbols, 30 s runs; a CPU for
+every thread, so the busy-polling default is on).  With 4 shards and 4
+fiber loops:
 
 | clients | round trips/s | p50 | p99 | p999 | with `--spin-us 0`: round trips/s | p50 | p99 | p999 |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -255,8 +286,8 @@ order ids, and the web port has no open-orders endpoint.
 - `l2book --self-test`: two TCP sessions and a market-data subscriber
   against a running venue -- rest, cross (both fills), ownership, cancel,
   level and trade on the feed, cancel-on-disconnect, a burst of 32 level
-  updates that must all arrive in order, and every symbol on every
-  shard.
+  updates that must all arrive in order, every symbol on every shard,
+  and the rule for the `--spin-us` default.
 - `smoke.sh`: the compose box, end to end.
 
 ## What it found in libxtc
