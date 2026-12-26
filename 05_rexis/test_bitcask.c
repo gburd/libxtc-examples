@@ -857,6 +857,45 @@ test_index_grows(void)
 	printf("  ok   index_grows\n");
 }
 
+/* bitcask_iterate callback: append each key and a space to the string
+ * at u. */
+static int
+__order_iter(const void *k, size_t kl, void *u)
+{
+	strncat(u, k, kl);
+	strcat(u, " ");
+	return 0;
+}
+
+/*
+ * Every open draws the index hash's key anew: the same log, opened
+ * twice, lists its 64 keys in different orders (bitcask_iterate walks
+ * the index's buckets, and a key's bucket is its hash's low bits).
+ */
+static void
+test_index_draws_own_key(void)
+{
+	const char *dir = mkdir_temp();
+	char a[64 * 4 + 1] = "", b[64 * 4 + 1] = "", k[8];
+	bitcask_t *bc;
+	int i, n;
+
+	ASSERT(bitcask_open(dir, &bc) == 0);
+	for (i = 0; i < 64; i++) {
+		n = snprintf(k, sizeof k, "k%d", i);
+		ASSERT(bitcask_put(bc, k, (size_t)n, "v", 1) == 0);
+	}
+	ASSERT(bitcask_iterate(bc, __order_iter, a) == 0);
+	bitcask_close(bc);
+	ASSERT(bitcask_open(dir, &bc) == 0);
+	ASSERT(bitcask_iterate(bc, __order_iter, b) == 0);
+	bitcask_close(bc);
+	ASSERT(strlen(a) == strlen(b) && strlen(a) >= 64 * 3);
+	ASSERT(strcmp(a, b) != 0);
+	rmrf(dir);
+	printf("  ok   index_draws_own_key\n");
+}
+
 int
 main(void)
 {
@@ -874,6 +913,7 @@ main(void)
 	test_flip_sweep();
 	test_scan_fault();
 	test_index_grows();
+	test_index_draws_own_key();
 	printf("All bitcask tests passed.\n");
 	return 0;
 }

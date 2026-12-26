@@ -384,10 +384,64 @@ test_hash_is_keyed(void)
 	printf("  ok   hash_is_keyed\n");
 }
 
+/* db_keys visitor: append each key and a space to the string at user. */
+static void
+order_visit(const char *a, size_t alen, const char *b, size_t blen,
+    void *user)
+{
+	(void)b; (void)blen;
+	if (a != NULL) {
+		strncat(user, a, alen);
+		strcat(user, " ");
+	}
+}
+
+/* The order in which a new table holding keys k0 .. k63 lists them
+ * (KEYS walks the buckets, and a key's bucket is its hash's low bits). */
+static void
+key_order(char *out)
+{
+	db_t *db = NULL;
+	char k[32];
+	int i, n;
+
+	ASSERT(db_create(NULL, &db) == 0);
+	db_write_begin(db);
+	for (i = 0; i < 64; i++) {
+		n = mk(k, sizeof k, "k", i);
+		ASSERT(db_set(db, k, (size_t)n, "v", 1) == 0);
+	}
+	db_write_end(db);
+	out[0] = '\0';
+	db_read_begin(db);
+	ASSERT(db_keys(db, "*", 1, order_visit, out) == 64);
+	db_read_end(db);
+	db_destroy(db);
+}
+
+/*
+ * Every table draws its own key: two tables given the same 64 keys
+ * hold them in different orders.  Under one key for every table, a
+ * zero one say, the orders are the same, and a client could work out
+ * colliding keys once for every server.
+ */
+static void
+test_tables_draw_own_key(void)
+{
+	char a[64 * 4 + 1], b[64 * 4 + 1];
+
+	key_order(a);
+	key_order(b);
+	ASSERT(strlen(a) == strlen(b) && strlen(a) >= 64 * 3);
+	ASSERT(strcmp(a, b) != 0);
+	printf("  ok   tables_draw_own_key\n");
+}
+
 int
 main(void)
 {
 	test_hash_is_keyed();
+	test_tables_draw_own_key();
 	test_grows_and_stays_fast();
 	test_growth_is_budgeted();
 	test_expiry_covers_table();
