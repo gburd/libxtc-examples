@@ -171,25 +171,25 @@ The setup:
 - **l2book:** 4 book shards and the default 2 session-fiber loops, plus
   rows with 1, 4, and 8 fiber loops (`--fiber-loops`).
 - **Client:** pinned to 6 other cores of the same socket.
-- **Rounds:** 5, interleaved across venues and client counts, each run
+- **Rounds:** 3, interleaved across venues and client counts, each run
   20 s after a 2 s warm-up; the table shows medians.
 
 | venue | clients | round trips/s | p50 | p99 | p99.9 | p99.99 |
 |---|--:|--:|--:|--:|--:|--:|
-| **l2book** | 1 | 48,780 | 19.5 us | 25.6 us | 43.0 us | 53.2 us |
-| **l2book** | 4 | 163,824 | 23.6 us | 30.7 us | 47.1 us | 61.4 us |
-| **l2book** | 16 | 182,649 | 73.7 us | 127 us | 139 us | 172 us |
-| l2book `--spin-us 0` | 1 | 31,463 | 30.7 us | 36.9 us | 55.3 us | 63.5 us |
-| l2book `--spin-us 0` | 16 | 150,021 | 94.2 us | 148 us | 172 us | 205 us |
-| l2book, 1 fiber loop | 16 | 94,827 | 156 us | 221 us | 238 us | 262 us |
-| l2book, 4 fiber loops | 16 | 343,584 | 34.8 us | 77.8 us | 86.0 us | 107 us |
-| **l2book, 8 fiber loops** | 16 | 445,736 | 34.8 us | 49.2 us | 63.5 us | 81.9 us |
-| obgw, outbound poll 20 us | 1 | 7,077 | 107 us | 1.05 ms | 1.05 ms | 1.11 ms |
-| obgw, outbound poll 20 us | 4 | 21,408 | 180 us | 279 us | 344 us | 1.64 ms |
-| obgw, outbound poll 20 us | 16 | 20,667 | 754 us | 885 us | 1.97 ms | 6.55 ms |
+| **l2book** | 1 | 49,360 | 19.5 us | 24.6 us | 38.9 us | 47.1 us |
+| **l2book** | 4 | 164,792 | 23.6 us | 29.7 us | 45.1 us | 57.3 us |
+| **l2book** | 16 | 184,545 | 73.7 us | 127 us | 131 us | 156 us |
+| l2book `--spin-us 0` | 1 | 31,579 | 30.7 us | 36.9 us | 53.2 us | 59.4 us |
+| l2book `--spin-us 0` | 16 | 150,095 | 94.2 us | 148 us | 172 us | 188 us |
+| l2book, 1 fiber loop | 16 | 95,411 | 156 us | 221 us | 238 us | 254 us |
+| l2book, 4 fiber loops | 16 | 345,466 | 34.8 us | 77.8 us | 86.0 us | 102 us |
+| **l2book, 8 fiber loops** | 16 | 445,401 | 34.8 us | 49.2 us | 61.4 us | 77.8 us |
+| obgw, outbound poll 20 us | 1 | 7,194 | 107 us | 1.05 ms | 1.05 ms | 1.11 ms |
+| obgw, outbound poll 20 us | 4 | 21,404 | 180 us | 279 us | 328 us | 1.64 ms |
+| obgw, outbound poll 20 us | 16 | 20,699 | 754 us | 852 us | 2.23 ms | 6.55 ms |
 | obgw as shipped | 1 | 500 | 2.10 ms | 2.10 ms | 2.23 ms | 2.23 ms |
-| obgw as shipped | 4 | 2,000 | 2.10 ms | 2.23 ms | 2.36 ms | 2.36 ms |
-| obgw as shipped | 16 | 7,995 | 2.23 ms | 2.75 ms | 3.01 ms | 6.29 ms |
+| obgw as shipped | 4 | 2,000 | 2.10 ms | 2.23 ms | 2.23 ms | 2.36 ms |
+| obgw as shipped | 16 | 7,996 | 2.23 ms | 2.75 ms | 3.01 ms | 6.03 ms |
 
 Measured 2026-12-26 on libxtc 2026.12.25 (`6432432d`), on the host
 described at the top; obgw built from `3fffc25` with Go 1.26.10. Every
@@ -212,9 +212,9 @@ path, the second obgw build sets that poll to 20 us. It is the only line
 changed. The remaining differences:
 
 - **One client:** p50 is 107 us against l2book's 19.5 us, 5.5x.
-- **Throughput:** 6.9x-8.8x lower than l2book at its default, and 21.6x
+- **Throughput:** 6.9x-8.9x lower than l2book at its default, and 21.5x
   lower than l2book with 8 fiber loops at 16 clients.
-- **Tail:** p99 is 0.28-1.05 ms where l2book's is 26-127 us.
+- **Tail:** p99 is 0.28-1.05 ms where l2book's is 25-127 us.
 
 **l2book.** One client sees 19.5 us, of which the plain echo is 15.0 us,
 so l2book's own share of a round trip is about 4.5 us. That share is:
@@ -236,7 +236,7 @@ gave one client a p50 of 26.1 us before and 20.0 us after.
 
 **More clients.** The session fibers run on an `xtc_exec` of their own
 (`--fiber-loops`, default 2), each connection pinned to one loop. With
-16 clients, 1, 2, 4, and 8 fiber loops give 95k, 183k, 344k, and 446k
+16 clients, 1, 2, 4, and 8 fiber loops give 95k, 185k, 345k, and 445k
 round trips/s, and the p50 falls from 156 us to 35 us. Up to 4 loops
 each doubling nearly doubles the rate: a loop carries about 90,000
 round trips a second, which takes all of its thread's time, and about
@@ -257,7 +257,7 @@ not found. It was the engine: `book_expire` and `book_cancel_all` each
 walked the whole 131,072-slot order pool, 0.7 ms a walk, and the venue
 calls the first on every book every 100 ms. Both walks are bounded now
 (by the highest slot ever used, and by the earliest deadline), and the
-p99.99 is 53-262 us in the rows above, within 1.3x of the p99.9.
+p99.99 is 47-254 us in the rows above, within 1.3x of the p99.9.
 
 ## What the numbers do not say
 

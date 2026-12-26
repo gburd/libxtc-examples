@@ -187,7 +187,7 @@ the engine this one takes its feature set from, on the same host
   scenarios; theirs is 2.4-12 us in all but one.
 - **End to end over loopback TCP, one closed-loop client.** l2book's
   p50 is 19.5 us (49k round trips/s); with 8 fiber loops and 16 clients
-  it carries 446k round trips/s at a 35 us p50. Their gateway as shipped
+  it carries 445k round trips/s at a 35 us p50. Their gateway as shipped
   is 2.1 ms (500 round trips/s), because it polls each session's
   outbound stream every 2 ms. With that poll set to 20 us it is 107 us.
   The two venues do not do the same work per order; see COMPARISON.md.
@@ -265,8 +265,8 @@ in 2.2: a pid now names its loop by a process-wide id).  Until the fix
 the fibers ran on one standalone loop, which capped the venue near 140k
 round trips/s; they now run on an `xtc_exec` of their own
 (`--fiber-loops`, default 2), each connection pinned to one loop.  With
-8 fiber loops, 4 shards, and 16 clients: 446k round trips/s, p50 35 us
-(1, 2, and 4 loops: 95k, 183k, 344k; see `COMPARISON.md`).
+8 fiber loops, 4 shards, and 16 clients: 445k round trips/s, p50 35 us
+(1, 2, and 4 loops: 95k, 185k, 345k; see `COMPARISON.md`).
 
 ## Files
 
