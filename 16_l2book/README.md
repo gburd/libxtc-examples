@@ -119,8 +119,8 @@ fitting the cache.  At 200,000 orders the id map alone is 8 MB against a
 2 MB L2, and a profile puts most of `book_submit`'s time in one load,
 the map's first probe.  Per-operation figures include the cost of
 reading the clock, about 29 ns here; the median to tail shape is the
-signal.  The p9999 is not in the table because on this host it is the
-timer tick (COMPARISON.md).  The 200,000 rows depend on what else is
+signal.  The p9999 is not in the table because on this host it measures
+the timer tick more than the engine (COMPARISON.md).  The 200,000 rows depend on what else is
 using the socket's cache: two sessions hours apart differed by up to 8%.
 
 **The venue**, `l2book --bench 300000` (4 client threads in the venue's
@@ -155,15 +155,17 @@ the session layer, not the books:
 | fiber loops (4 shards, 16 clients) | 89.9k | 172k | 334k | 467k |
 | fiber loops (2 shards, 64 clients) | 90.7k | 183k | 344k | 598k |
 
-(The last row has the venue on 10 cores, one for each of its threads at
-8 loops, and the client on 9; its p50 at 8 loops is 98 us, its p99
-174 us.)
+(The last row is from 3 runs, with the venue on 10 cores, one for each
+of its threads at 8 loops, and the client on 9; its p50 at 8 loops is
+98 us, its p99 174 us.)
 
 Each fiber loop carries about 85,000 round trips a second, and at that
-rate its thread has no time left: about a fifth of it is user space
-(libxtc, and the example's decode, ring push, and encode) and the rest
-is the kernel, which is one receive and one send per round trip and the
-loopback delivery that the send itself runs.  More clients on the same
+rate its thread has no time left.  About a quarter of it is user space
+(libxtc, and the example's decode, ring push, and encode).  The rest is
+the kernel: mostly TCP (the receives and the send of each round trip,
+and the loopback delivery that the send itself runs), and under a tenth
+of the thread's time in the runtime's own system calls (the loop's
+poll, its wakes, and lock waits).  More clients on the same
 loops add nothing (64 give the 335k that 16 do).  More loops do: 8 carry
 6.6 times what 1 does.  One shard carries all 16 books at the full
 rate: a book call is 0.13-0.18 us, and the hop to a spinning shard about

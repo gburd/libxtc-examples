@@ -125,7 +125,8 @@ their other scenarios make. The 5 rounds gave 9,491-13,157 ns.
   and its p99.9 0.19-0.61 us in every scenario.
 - **p99.99:** on this host the column measures the timer tick as much as
   either engine (see **The timer tick** above). l2book's 6-10 us in
-  nine rows is one tick. 200,000 operations of about 100 ns are 20 ms
+  nine rows is the length of one of those gaps. 200,000 operations of
+  about 100 ns are 20 ms
   of timed calls, so about 20 ticks land in them, and 20 samples is
   what lies above the p99.99 of 200,000: the two rows with the shortest
   operations (CancelHeavy and Mixed, 0.35 and 1.8 us) fall on either
@@ -239,8 +240,8 @@ gave one client a p50 of 26.1 us before and 20.0 us after.
 round trips/s, and the p50 falls from 156 us to 35 us. Up to 4 loops
 each doubling nearly doubles the rate: a loop carries about 90,000
 round trips a second, which takes all of its thread's time, and about
-four fifths of that time is the kernel's TCP path (one receive and one
-small send per round trip, and the loopback delivery the send runs). The
+two thirds of that time is the kernel's TCP path (the receives and the
+send of each round trip, and the loopback delivery the send runs). The
 book shards are not the limit: in a separate sweep over 16 symbols, 1,
 2, 4, and 8 shards carried 16 clients at the same rate to within 4%,
 and a book handler takes 0.13-0.18 us at the median.
