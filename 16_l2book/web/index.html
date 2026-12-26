@@ -226,23 +226,23 @@
         <div class="prod">
           <h3>Fast, with real numbers</h3>
           <p>On their cross-engine tape (50,000 commands) all five engines produce the same digest; median
-          replay: <b>l2book 2.76&nbsp;ms</b>, CppTrader 4.26, geseq 5.93, intrepidkarthi 9.60,
-          OrderBook-rs 54.9. On their latency scenarios, ported operation for operation, l2book&rsquo;s
-          medians are <b>1.9&ndash;4.4&times;</b> lower and its p99.99 stays below <b>0.75&nbsp;&micro;s</b>;
-          theirs reaches 28&ndash;114&nbsp;&micro;s wherever an operation allocates. (One-socket 48-core
-          host. On a two-socket 64-core host the replay is 3.85 ms against their 13.67 ms and the medians are
-          2.1&ndash;4.7&times; lower.)
+          replay: <b>l2book 5.09&nbsp;ms</b>, CppTrader 7.34, geseq 15.05, intrepidkarthi 21.73,
+          OrderBook-rs 96.4. On their latency scenarios, ported operation for operation, l2book&rsquo;s
+          medians are <b>1.8&ndash;4.8&times;</b> lower and its p99.9 stays below <b>0.61&nbsp;&micro;s</b>;
+          theirs is 2.4&ndash;12&nbsp;&micro;s in all but one scenario. (A two-socket 112-core
+          host with turbo off, 2026-12. Two faster hosts measured the same ranking in 2026-11: replays of
+          2.76 and 3.85&nbsp;ms against their 9.60 and 13.67&nbsp;ms.)
           <a href="https://github.com/gburd/libxtc-examples/blob/main/16_l2book/COMPARISON.md">COMPARISON.md</a></p>
         </div>
         <div class="prod">
           <h3>End to end, over TCP</h3>
-          <p>One closed-loop client, loopback TCP, order + acknowledgement: l2book <b>p50 17.4&nbsp;&micro;s</b>,
-          55k round trips/s (a plain loopback echo costs about 13&nbsp;&micro;s of that). Their gateway as
+          <p>One closed-loop client, loopback TCP, order + acknowledgement: l2book <b>p50 19.5&nbsp;&micro;s</b>,
+          49k round trips/s (a plain loopback echo costs 15&nbsp;&micro;s of that). Their gateway as
           shipped is 2.1&nbsp;ms, because it polls each session&rsquo;s outbound stream every 2&nbsp;ms; with that
-          poll set to 20&nbsp;&micro;s it is 74&nbsp;&micro;s. With sessions on an <code>xtc_exec</code>
-          (<code>--fiber-loops</code>), 8 shards and 16 clients: 1/2/4/8 loops give
-          <b>54k/149k/313k/383k</b> round trips/s on the 48-core host, <b>86k/169k/324k/482k</b> on the
-          two-socket host with the client on the other socket.</p>
+          poll set to 20&nbsp;&micro;s it is 107&nbsp;&micro;s. With sessions on an <code>xtc_exec</code>
+          (<code>--fiber-loops</code>), 4 shards and 16 clients: 1/2/4/8 loops give
+          <b>95k/183k/344k/446k</b> round trips/s, the venue on 12 cores of one socket and the client on
+          6 others.</p>
         </div>
         <div class="prod">
           <h3>Tested hard</h3>

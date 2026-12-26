@@ -73,9 +73,10 @@ separate rule the venue turns on.
   not ladder indices, so no order is touched, and L2 events carry
   prices, so nothing outside the engine can see it.  A US-equity book
   near its touch never leaves the window; there the overflow costs a few
-  well-predicted tests per command (about 30 instructions on
-  `bench_book`'s flows, +5.7%, with no wall-time difference this host
-  could resolve).  A re-base over a 5,000-level book takes about 11 us.
+  well-predicted tests per command (when it was added, 2026-11: about 30
+  instructions more per operation on `bench_book`'s flows as they then
+  were, +5.7%, with no wall-time difference that host could resolve).
+  A re-base over a 5,000-level book takes about 20 us.
   The overflow is sized at `book_init` from `max_orders` (every level
   holds at least one order), so it never allocates: 40 bytes per order.
 - **Pointer-free pool.**  Orders live in a fixed pool indexed by `uint32`,
@@ -92,45 +93,107 @@ separate rule the venue turns on.
 
 ## Numbers (this host, measured; regenerate on yours)
 
-Measured on libxtc 2.1.1-37 (`a2134a08`), examples `7748ab9` plus the
-order-id map fix, in 2026-11, on a two-socket 64-core x86-64 bare-metal
-host (128 threads), Debian 13, everything on NUMA node 0; medians of
-5 runs (`make bench`) and 3 runs (the rest).
+Measured 2026-12 on libxtc 2026.12.25 (`6432432d`), on a 2-socket
+112-core x86-64 Linux host, turbo off (every core at 1.9 GHz), all of it
+on one socket.  Medians of 10 runs (`bench_book`) and of 5 (the rest).
+
+**The bare engine**, one pinned core, `-O3`: `./bench_book 2000000 DEPTH`
+holds the book at DEPTH resting orders (`make bench` is the 20,000 rows).
+A flow is its share of marketable orders: cancel-heavy 2%, mixed 15%,
+sweep 40%; the rest are adds and cancels.
+
+| resting orders | flow | M ops/s | p50 | p99 | p999 |
+|--:|---|--:|--:|--:|--:|
+| 2,000 | cancel-heavy | 14.1 | 76 ns | 148 ns | 224 ns |
+| 2,000 | mixed | 11.4 | 80 ns | 216 ns | 304 ns |
+| 2,000 | sweep | 8.9 | 88 ns | 264 ns | 352 ns |
+| 20,000 | cancel-heavy | 11.5 | 92 ns | 192 ns | 288 ns |
+| 20,000 | mixed | 9.3 | 102 ns | 256 ns | 376 ns |
+| 20,000 | sweep | 8.3 | 100 ns | 296 ns | 392 ns |
+| 200,000 | cancel-heavy | 8.9 | 118 ns | 248 ns | 360 ns |
+| 200,000 | mixed | 7.5 | 126 ns | 308 ns | 452 ns |
+| 200,000 | sweep | 6.7 | 120 ns | 356 ns | 492 ns |
+
+No operation does more work on a deeper book; the book's memory stops
+fitting the cache.  At 200,000 orders the id map alone is 8 MB against a
+2 MB L2, and a profile puts most of `book_submit`'s time in one load,
+the map's first probe.  Per-operation figures include the cost of
+reading the clock, about 29 ns here; the median to tail shape is the
+signal.  The p9999 is not in the table because on this host it is the
+timer tick (COMPARISON.md).  The 200,000 rows depend on what else is
+using the socket's cache: two sessions hours apart differed by up to 8%.
+
+**The venue**, `l2book --bench 300000` (4 client threads in the venue's
+own process, 2 shards, 2 fiber loops, the whole process on 12 cores):
 
 | what | how | result |
 |---|---|---|
-| bare engine | `make bench` (one pinned core, warm 20k-order book, -O3) | cancel-heavy 18.9 M ops/s, p50 59 ns, p99 160 ns, p999 288 ns; mixed 7.8 M ops/s, p50 116 ns; sweep 8.3 M ops/s, p50 108 ns |
-| book handler | `l2book --bench`, the Isolate's `book_*` call | p50 ~105 ns, p99 ~600 ns |
-| session -> book hop | ingress timestamp to handler start, `l2book --bench` | p50 0.66 us, p99 0.85 us (spinning shard); p50 4.2-4.4 us with `--spin-us 0` (parked shard) |
-| round trip | `l2book --bench`: 4 TCP clients, order + cancel, loopback | 174k round trips/s, p50 22 us, p99 27 us; a plain loopback TCP echo is p50 9.9 us on this socket |
+| round trip | 4 TCP clients, order + cancel, loopback | 160k round trips/s, p50 24.6 us, p99 31.2 us, p999 38.4 us |
+| book handler | the Isolate's `book_*` call | p50 128 ns, p99 220 ns, p999 350 ns |
+| session -> book hop | ingress timestamp to handler start | p50 1.03 us, p99 1.38 us (spinning shard); p50 4.3 us, p99 7.4 us with `--spin-us 0` (parked shard) |
 
-Per-operation figures include a ~18 ns `clock_gettime` pair; the median to
-tail shape is the signal.  None includes a log: there is no WAL here.
+**The venue against an outside client**, on its own cores (the venue on
+12, a closed-loop client on 6 others, 16 symbols, 30 s runs).  With 4
+shards and 4 fiber loops:
+
+| clients | round trips/s | p50 | p99 | p999 | with `--spin-us 0`: round trips/s | p50 | p99 | p999 |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 49.2k | 20.0 us | 26.6 us | 43 us | 31.6k | 31.2 us | 38.4 us | 56 us |
+| 4 | 188k | 20.7 us | 27.9 us | 34 us | 123k | 32.0 us | 39.9 us | 48 us |
+| 16 | 334k | 37.4 us | 81.9 us | 92 us | 275k | 45.1 us | 97.3 us | 111 us |
+| 64 | 335k | 178 us | 260 us | 274 us | 281k | 215 us | 311 us | 332 us |
+
+A plain loopback TCP echo between two cores of this host is p50 15.0 us,
+so at one client the venue adds 5 us to the kernel's round trip.  It
+stops at about 335k round trips/s with 16 clients, and what stops it is
+the session layer, not the books:
+
+| round trips/s | 1 | 2 | 4 | 8 |
+|---|--:|--:|--:|--:|
+| shards (4 fiber loops, 16 clients) | 339k | 335k | 334k | 326k |
+| fiber loops (4 shards, 16 clients) | 89.9k | 172k | 334k | 467k |
+| fiber loops (2 shards, 64 clients) | 90.7k | 183k | 344k | 598k |
+
+(The last row has the venue on 10 cores, one for each of its threads at
+8 loops, and the client on 9; its p50 at 8 loops is 98 us, its p99
+174 us.)
+
+Each fiber loop carries about 85,000 round trips a second, and at that
+rate its thread has no time left: about a fifth of it is user space
+(libxtc, and the example's decode, ring push, and encode) and the rest
+is the kernel, which is one receive and one send per round trip and the
+loopback delivery that the send itself runs.  More clients on the same
+loops add nothing (64 give the 335k that 16 do).  More loops do: 8 carry
+6.6 times what 1 does.  One shard carries all 16 books at the full
+rate: a book call is 0.13-0.18 us, and the hop to a spinning shard about
+1 us (about 6 us to a parked one).  `--shards` goes to 8, the most
+`xtc_tnt` runs.
+
+None of these includes a log: there is no WAL here.
 
 Against [intrepidkarthi/orderbook](https://github.com/intrepidkarthi/orderbook),
-the engine this one takes its feature set from, on one bare-metal host
+the engine this one takes its feature set from, on the same host
 (COMPARISON.md has the method and every number):
 
 - **Same tape, same checksum.** On their cross-engine tape (50,000
   commands) all five engines produce the same OBDG digest. Median replay
-  time: l2book 3.85 ms, CppTrader 5.75, geseq 8.33, theirs 13.67,
-  OrderBook-rs 68.0.
+  time: l2book 5.09 ms, CppTrader 7.34, geseq 15.05, theirs 21.73,
+  OrderBook-rs 96.4.
 - **Their latency scenarios, ported operation for operation.** l2book's
-  medians are 2.1x-4.7x lower. Its p99.99 stays below 1.3 us in every
-  scenario; theirs reaches 23-183 us wherever an operation allocates.
-- **End to end over loopback TCP, one closed-loop client** (client on
-  the other socket). l2book's p50 is 26.6 us (36k round trips/s); with
-  8 shards, 8 fiber loops and 16 clients it carries 482k round trips/s
-  at a 31 us p50. Their gateway as shipped is 2.1 ms (500 round
-  trips/s), because it polls each session's outbound stream every 2 ms.
-  With that poll set to 20 us it is 94 us. The two venues do not do the
-  same work per order; see COMPARISON.md.
+  medians are 1.8x-4.8x lower. Its p99.9 is 0.19-0.61 us across the
+  scenarios; theirs is 2.4-12 us in all but one.
+- **End to end over loopback TCP, one closed-loop client.** l2book's
+  p50 is 19.5 us (49k round trips/s); with 8 fiber loops and 16 clients
+  it carries 446k round trips/s at a 35 us p50. Their gateway as shipped
+  is 2.1 ms (500 round trips/s), because it polls each session's
+  outbound stream every 2 ms. With that poll set to 20 us it is 107 us.
+  The two venues do not do the same work per order; see COMPARISON.md.
 
 ## Run it
 
 ```
 make XTC_BUILD=../../build_unix check     # engine + console tests, venue self-test
-make bench                                 # the bare engine
+make bench                                 # the bare engine (./bench_book OPS DEPTH)
 ./l2book --flow                            # venue + flow; pages on :8080
 ./l2book --bench 20000                     # loopback round-trip latency
 make wasm WASM_CC=clang                    # web/book.wasm for the console
@@ -182,7 +245,9 @@ order ids, and the web port has no open-orders endpoint.
   `book.wasm` before every Pages deploy.
 - `l2book --self-test`: two TCP sessions and a market-data subscriber
   against a running venue -- rest, cross (both fills), ownership, cancel,
-  level and trade on the feed, cancel-on-disconnect.
+  level and trade on the feed, cancel-on-disconnect, a burst of 32 level
+  updates that must all arrive in order, and every symbol on every
+  shard.
 - `smoke.sh`: the compose box, end to end.
 
 ## What it found in libxtc
@@ -197,9 +262,8 @@ in 2.2: a pid now names its loop by a process-wide id).  Until the fix
 the fibers ran on one standalone loop, which capped the venue near 140k
 round trips/s; they now run on an `xtc_exec` of their own
 (`--fiber-loops`, default 2), each connection pinned to one loop.  With
-8 fiber loops, 8 shards and 16 clients on a two-socket 64-core host:
-482k round trips/s, p50 31 us (1, 2 and 4 loops: 86k, 169k, 324k; see
-`COMPARISON.md`).
+8 fiber loops, 4 shards, and 16 clients: 446k round trips/s, p50 35 us
+(1, 2, and 4 loops: 95k, 183k, 344k; see `COMPARISON.md`).
 
 ## Files
 

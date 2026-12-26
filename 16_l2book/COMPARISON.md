@@ -3,7 +3,7 @@
 l2book was built to the feature set of
 [intrepidkarthi/orderbook](https://github.com/intrepidkarthi/orderbook)
 (at `3fffc25`, v0.30.0). This page compares the two at three levels, all
-on one machine in one session (2026-11-05):
+on one machine in one session (2026-12-26):
 
 1. the matching engine;
 2. single operations;
@@ -15,25 +15,34 @@ safe to run in production first, and to be fast second; the
 [What the numbers do not say](#what-the-numbers-do-not-say) section says
 what that costs it here.
 
-**Host:** a bare-metal x86-64 server.
+**Host:** a 2-socket 112-core x86-64 Linux host, turbo off.
 
-- **CPU:** two x86-64 sockets (64 cores, 128 threads, 1 TiB), two
-  NUMA nodes. Everything below runs on node 0 unless a section says
-  otherwise.
-- **OS:** Debian 13, kernel 6.12.
-- **Tuning:** CPU governor set to `performance`, transparent huge pages
-  off, idle states C1E and C6 disabled, NUMA balancing off, and nothing
-  else running.
-- **Compilers:** gcc 14.2, Go 1.24.4, Rust 1.99.1.
-- **Code:** libxtc 2.1.1-37 (`a2134a08`) and examples `7748ab9`, plus the
-  engine fix that makes the order-id map reclaim the slots of deleted
-  orders (before it, a book refused every order once three quarters of
-  the map had ever been used, live or not).
+- **CPU:** two sockets of 56 cores (SMT off), 125 GB, two NUMA nodes.
+  Turbo is off, so every core runs at its base clock, 1.9 GHz.
+  Everything below runs on one socket, memory bound to its node.
+- **OS:** Linux 7.3.
+- **Tuning:** CPU governor and energy preference `performance`, idle
+  states deeper than C1E disabled (and every idle state off on the
+  measured cores for the length of a run), transparent huge pages
+  `madvise`, NUMA balancing off. Other benchmarks ran on other cores of
+  the host at the same time, each pinned to its own, so the socket's
+  cache and memory bandwidth were shared.
+- **The timer tick:** each core takes a timer interrupt 1,000 times a
+  second. A loop that only reads the clock, pinned to the core the
+  engine sections use, sees about 1,100 gaps a second of about 6 us each.
+  A timed operation of about 100 ns lands on one roughly once in every
+  7,000 to 10,000, so on this host the tick sets most of the p99.99
+  figures of sections 1 and 2.
+- **Compilers:** gcc 14.2 (l2book, `-O3`), g++ 15.3 (CppTrader), Go
+  1.26.10, Rust 1.95.0.
+- **Code:** libxtc 2026.12.25 (`6432432d`) and this example as of the
+  change that carries these numbers.
 
-Each engine runs pinned to one core. An earlier run of the same
-comparison on a one-socket 48-core x86-64 host (2026-11-04), with the engine
-before that fix, gave the same ranking at every level; its numbers were
-lower across the board (l2book's replay 2.76 ms, theirs 9.60 ms).
+Each engine runs pinned to one core. Two earlier runs of the same
+comparison, on a one-socket 48-core host (2026-11-04) and on a
+two-socket 64-core host (2026-11-05), gave the same ranking at every
+level. Their clocks were faster, so their absolute figures were lower
+(l2book's replay 2.76 ms and 3.85 ms, theirs 9.60 ms and 13.67 ms).
 
 ## 1. The engine: one tape, one digest
 
@@ -57,15 +66,15 @@ Results: 21 rounds, interleaved, with the engine order rotated each round.
 
 | engine | language | core digest | median replay | fastest | slowest |
 |---|---|---|--:|--:|--:|
-| **l2book** | C | agrees | **3.85 ms** | 3.83 | 3.92 |
-| [CppTrader](https://github.com/chronoxor/CppTrader) | C++ | agrees | 5.75 ms | 5.72 | 5.79 |
-| [geseq/orderbook](https://github.com/geseq/orderbook) | Go | agrees | 8.33 ms | 8.11 | 19.72 |
-| intrepidkarthi/orderbook | Go | agrees | 13.67 ms | 13.37 | 32.29 |
-| [OrderBook-rs](https://github.com/joaquinbejar/OrderBook-rs) | Rust | agrees | 67.96 ms | 67.51 | 68.50 |
+| **l2book** | C | agrees | **5.09 ms** | 5.03 | 5.29 |
+| [CppTrader](https://github.com/chronoxor/CppTrader) | C++ | agrees | 7.34 ms | 7.31 | 7.40 |
+| [geseq/orderbook](https://github.com/geseq/orderbook) | Go | agrees | 15.05 ms | 14.27 | 23.34 |
+| intrepidkarthi/orderbook | Go | agrees | 21.73 ms | 20.80 | 23.04 |
+| [OrderBook-rs](https://github.com/joaquinbejar/OrderBook-rs) | Rust | agrees | 96.36 ms | 95.81 | 107.57 |
 
 - All five engines produce the same digest: 21,856 trades and a
   3,975-order final book.
-- Per command, l2book takes 77 ns and intrepidkarthi's engine 273 ns: 3.5x.
+- Per command, l2book takes 102 ns and intrepidkarthi's engine 435 ns: 4.3x.
 
 ## 2. Single operations: their latency scenarios, ported
 
@@ -89,38 +98,45 @@ operation, median over the rounds.
 
 | scenario | Go p50 | l2book p50 | Go p99 | l2book p99 | Go p99.9 | l2book p99.9 | Go p99.99 | l2book p99.99 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| CancelHeavy (90% cancel) | 224 | 70 | 2175 | 275 | 2407 | 596 | 4840 (1) | 684 |
-| AddOnly | 415 | 88 | 2940 | 272 | 6435 | 581 | 71306 | 679 |
-| CancelOnly (201k book) | 178 | 86 | 680 | 151 | 64450 | 191 | 72830 | 446 |
-| AggressiveWalk (5-lot sweeps) | 1138 | 308 | 4420 | 577 | 4927 | 851 | 23064 | 1238 |
-| Mixed 70/20/10 | 359 | 90 | 2672 | 280 | 4215 | 586 | 50624 | 685 |
-| ThinBook (see note) | 343 | to re-measure | 2679 | to re-measure | 6480 | to re-measure | 183325 | to re-measure |
-| STP Allow | 286 | 101 | 2177 | 268 | 2310 | 547 | 5266 | 594 |
-| STP CancelNewest | 184 | 69 | 227 | 213 | 2098 | 508 | 2290 | 554 |
-| STP CancelOldest | 348 | 146 | 2348 | 523 | 2499 | 707 | 5827 | 984 |
-| STP CancelBoth | 240 | 102 | 2031 | 261 | 2204 | 543 | 3171 | 599 |
-| STP Decrement | 286 | 100 | 2079 | 258 | 2267 | 541 | 5059 | 591 |
+| CancelHeavy (90% cancel) | 273 | 78 | 479 | 153 | 2363 | 192 | 12487 (1) | 346 |
+| AddOnly | 435 | 98 | 3582 | 209 | 11213 | 267 | 43154 | 6366 |
+| CancelOnly (201k book) | 280 | 129 | 2933 | 250 | 3884 | 324 | 98022 | 7156 |
+| AggressiveWalk (5-lot sweeps) | 1417 | 296 | 5387 | 479 | 12396 | 607 | 38715 | 10182 |
+| Mixed 70/20/10 | 400 | 96 | 3170 | 201 | 7225 | 264 | 40352 | 1790 |
+| ThinBook (see note) | 349 | 161 | 3060 | 325 | 8814 | 379 | 59077 | 8174 |
+| STP Allow | 313 | 151 | 2739 | 359 | 2895 | 455 | 12772 | 8856 |
+| STP CancelNewest | 197 | 102 | 261 | 279 | 368 | 354 | 10076 | 6061 |
+| STP CancelOldest | 383 | 145 | 2392 | 350 | 2547 | 429 | 13282 | 9143 |
+| STP CancelBoth | 259 | 141 | 2364 | 361 | 2521 | 452 | 11509 | 8950 |
+| STP Decrement | 312 | 137 | 2400 | 356 | 2555 | 453 | 11719 | 8284 |
 
 (1) Their `BenchmarkLatency_CancelHeavy` (in `latency_test.go`, not the
 scenario file) reports p50, p99, p99.9 and max only. For this table one
 line was added to it, `b.ReportMetric(float64(pctl(lat, 0.9999)),
 "p9999-ns")`, their own `pctl` on their own samples, the same call
-their other scenarios make. The 5 rounds gave 3,740-5,344 ns.
+their other scenarios make. The 5 rounds gave 9,491-13,157 ns.
 
-- **Medians:** l2book is 2.1x-4.7x faster.
-- **Tails:** this is where the two differ most. The Go engine's p99 sits
-  around 2-3 us in nearly every scenario, and its p99.99 reaches 23-183 us
-  where operations allocate (1-3 allocations per operation in AddOnly,
-  Mixed, ThinBook and AggressiveWalk) and in CancelOnly's 201k-order
-  book. l2book allocates nothing after `book_init`, and its p99.99 stays
-  below 1.3 us in every scenario.
+- **Medians:** l2book is 1.8x-4.8x faster.
+- **Up to p99.9:** this is where the two differ most. The Go engine's
+  p99 sits around 2-5 us in nearly every scenario, and its p99.9 is
+  7-12 us in AddOnly, Mixed, ThinBook and AggressiveWalk (1-3
+  allocations per operation) and 2.4-3.9 us in all the others but one.
+  l2book allocates nothing after `book_init`: its p99 is 0.15-0.48 us
+  and its p99.9 0.19-0.61 us in every scenario.
+- **p99.99:** on this host the column measures the timer tick as much as
+  either engine (see **The timer tick** above). l2book's 6-10 us in
+  nine rows is one tick. 200,000 operations of about 100 ns are 20 ms
+  of timed calls, so about 20 ticks land in them, and 20 samples is
+  what lies above the p99.99 of 200,000: the two rows with the shortest
+  operations (CancelHeavy and Mixed, 0.35 and 1.8 us) fall on either
+  side of that from round to round. The two earlier hosts did not show
+  it: there l2book's p99.99 stayed below 1.3 us in every scenario. The
+  Go engine's column is 39-98 us in AddOnly, CancelOnly, AggressiveWalk,
+  Mixed and ThinBook, well above the tick, and 10-13 us in the others.
 - **ThinBook:** its 5,000 one-lot levels span more than l2book's
-  4,096-tick price window. When this table was measured the window did
-  not move, so l2book refused the top 904 levels at preload and held a
-  smaller book than the Go engine; its figures in this row are struck
-  until they are measured again. l2book now accepts every level: the
-  904 above the window wait in its overflow store, and `bench_scenarios`
-  prints 0 refused.
+  4,096-tick price window. l2book accepts every level: the 904 above
+  the window wait in its overflow store, and `bench_scenarios` prints 0
+  refused.
 - **What ThinBook times:** the scenario's taker is a good-till-cancelled
   buy of 10 limited at 3020, the same in their test and in this port.
   The first two take the asks at 3000-3020; every later one finds
@@ -129,9 +145,9 @@ their other scenarios make. The 5 rounds gave 3,740-5,344 ns.
   price; they do not walk 10 levels. Both engines run the same
   operations, so the row is still like for like. For a real 10-level
   walk across all 5,000 levels, with the taker priced above the book,
-  l2book on the 48-core development host takes about 450 ns at the
-  median. The window then moves once every 400 walks or so, and that
-  walk takes about 11 us (worst seen: 29 us).
+  l2book takes 568 ns at the median and 0.79 us at the p99 (5 runs).
+  The window then moves once every 400 walks or so, and that walk takes
+  about 20 us (worst seen: 30 us).
 
 ## 3. The venue, over TCP
 
@@ -148,52 +164,42 @@ obsoak's definition).
 
 The setup:
 
-- **Venues:** pinned to cores 0-15 of NUMA node 0 (memory bound to that
+- **Venues:** pinned to 12 cores of one socket (memory bound to its
   node), configured as their soak runs them: per-account rate limit
   lifted, no WAL, so neither side syncs a log.
 - **l2book:** 4 book shards and the default 2 session-fiber loops, plus
-  rows with 8 shards and 1, 2, 4 or 8 fiber loops (`--fiber-loops`).
-- **Client:** pinned to cores 32-47, on the other socket (node 1).
-- **Rounds:** 3, interleaved across venues and client counts; the table
-  shows medians.
+  rows with 1, 4, and 8 fiber loops (`--fiber-loops`).
+- **Client:** pinned to 6 other cores of the same socket.
+- **Rounds:** 5, interleaved across venues and client counts, each run
+  20 s after a 2 s warm-up; the table shows medians.
 
 | venue | clients | round trips/s | p50 | p99 | p99.9 | p99.99 |
 |---|--:|--:|--:|--:|--:|--:|
-| **l2book** | 1 | 36,455 | 26.6 us | 30.7 us | 34.8 us | 1.51 ms |
-| **l2book** | 4 | 133,890 | 28.7 us | 38.9 us | 43.0 us | 1.57 ms |
-| **l2book** | 16 | 166,338 | 90.1 us | 131 us | 1.51 ms | 1.57 ms |
-| l2book `--spin-us 0` | 1 | 31,993 | 29.7 us | 34.8 us | 38.9 us | 1.51 ms |
-| l2book `--spin-us 0` | 16 | 162,353 | 94.2 us | 131 us | 1.51 ms | 1.64 ms |
-| l2book, 8 shards, 1 fiber loop | 16 | 86,261 | 180 us | 229 us | 819 us | 918 us |
-| l2book, 8 shards, 2 fiber loops | 16 | 168,974 | 90.1 us | 127 us | 786 us | 885 us |
-| l2book, 8 shards, 4 fiber loops | 16 | 323,828 | 34.8 us | 69.6 us | 81.9 us | 918 us |
-| **l2book, 8 shards, 8 fiber loops** | 1 | 37,850 | 26.6 us | 30.7 us | 34.8 us | 754 us |
-| **l2book, 8 shards, 8 fiber loops** | 4 | 139,571 | 27.6 us | 32.8 us | 36.9 us | 786 us |
-| **l2book, 8 shards, 8 fiber loops** | 16 | 481,646 | 30.7 us | 41.0 us | 49.2 us | 852 us |
-| obgw, outbound poll 20 us | 1 | 2,262 | 94.2 us | 1.05 ms | 1.05 ms | 1.18 ms |
-| obgw, outbound poll 20 us | 4 | 28,091 | 123 us | 1.05 ms | 1.11 ms | 1.51 ms |
-| obgw, outbound poll 20 us | 16 | 41,862 | 426 us | 590 us | 1.11 ms | 4.72 ms |
-| obgw as shipped | 1 | 500 | 2.10 ms | 2.10 ms | 2.10 ms | 2.10 ms |
-| obgw as shipped | 4 | 2,000 | 2.10 ms | 2.23 ms | 2.23 ms | 2.75 ms |
-| obgw as shipped | 16 | 7,998 | 2.23 ms | 2.36 ms | 2.49 ms | 2.75 ms |
+| **l2book** | 1 | 48,780 | 19.5 us | 25.6 us | 43.0 us | 53.2 us |
+| **l2book** | 4 | 163,824 | 23.6 us | 30.7 us | 47.1 us | 61.4 us |
+| **l2book** | 16 | 182,649 | 73.7 us | 127 us | 139 us | 172 us |
+| l2book `--spin-us 0` | 1 | 31,463 | 30.7 us | 36.9 us | 55.3 us | 63.5 us |
+| l2book `--spin-us 0` | 16 | 150,021 | 94.2 us | 148 us | 172 us | 205 us |
+| l2book, 1 fiber loop | 16 | 94,827 | 156 us | 221 us | 238 us | 262 us |
+| l2book, 4 fiber loops | 16 | 343,584 | 34.8 us | 77.8 us | 86.0 us | 107 us |
+| **l2book, 8 fiber loops** | 16 | 445,736 | 34.8 us | 49.2 us | 63.5 us | 81.9 us |
+| obgw, outbound poll 20 us | 1 | 7,077 | 107 us | 1.05 ms | 1.05 ms | 1.11 ms |
+| obgw, outbound poll 20 us | 4 | 21,408 | 180 us | 279 us | 344 us | 1.64 ms |
+| obgw, outbound poll 20 us | 16 | 20,667 | 754 us | 885 us | 1.97 ms | 6.55 ms |
+| obgw as shipped | 1 | 500 | 2.10 ms | 2.10 ms | 2.23 ms | 2.23 ms |
+| obgw as shipped | 4 | 2,000 | 2.10 ms | 2.23 ms | 2.36 ms | 2.36 ms |
+| obgw as shipped | 16 | 7,995 | 2.23 ms | 2.75 ms | 3.01 ms | 6.29 ms |
 
-Measured on libxtc 2.1.1-37 (`a2134a08`) with examples `7748ab9` plus
-the fix that makes the order-id map reclaim deleted slots
-(backward-shift deletion; before it, a book refused every order once
-three quarters of the map had ever been used). Host: a two-socket
-64-core x86-64 bare-metal server (128 threads, 1 TiB),
-Debian 13, kernel 6.12, the same tuning as above; obgw built from
-`3fffc25` with Go 1.24.4. Every round of every cell is within 6% of its
-median for round trips per second.
+Measured 2026-12-26 on libxtc 2026.12.25 (`6432432d`), on the host
+described at the top; obgw built from `3fffc25` with Go 1.26.10. Every
+round of every cell is within 2.1% of its median for round trips per
+second.
 
-**The two sockets.** Every round trip above crosses the socket twice.
-A control run with the client on the venue's node (cores 16-31) gives,
-for one client, 54,189 round trips/s and an 18.4 us p50 for l2book
-(4 shards), 55,545 and 18.4 us for 8 shards and 8 fiber loops, and
-2,740 and 69.6 us for obgw with the 20 us poll. With 8 fiber loops and
-16 clients the rate is the same either way (482k). A plain blocking TCP
-echo of 32 bytes on this host takes 19.1 us across the sockets and 9.9 us
-within one (p50, 3 runs of 100,000).
+**The echo floor.** A plain blocking TCP echo of 32 bytes between two
+cores of that socket takes 15.0 us (p50; p99 18.6 us; 3 runs at 66,000
+round trips a second). The earlier two-socket run had the client on the
+other socket, where the echo took 19.1 us, and 9.9 us within one socket
+of that faster host.
 
 **obgw as shipped.** obgw sends replies by polling each session's outbound
 stream every 2 ms (`followStream`, `cmd/obgw/server.go`; their SOAK.md
@@ -204,50 +210,53 @@ client gets exactly 500 round trips per second.
 path, the second obgw build sets that poll to 20 us. It is the only line
 changed. The remaining differences:
 
-- **One client:** p50 is 94 us against l2book's 26.6 us, 3.5x.
-- **Throughput:** 4.0x-16x lower than l2book at its default, and 11.5x
-  lower with 8 fiber loops at 16 clients.
-- **Tail:** p99 and p99.9 stay near 1 ms.
+- **One client:** p50 is 107 us against l2book's 19.5 us, 5.5x.
+- **Throughput:** 6.9x-8.8x lower than l2book at its default, and 21.6x
+  lower than l2book with 8 fiber loops at 16 clients.
+- **Tail:** p99 is 0.28-1.05 ms where l2book's is 26-127 us.
 
-**l2book.** With the client on the venue's node, one client sees
-18.4 us, of which the plain echo is 9.9 us, so l2book's own share of a
-round trip is about 8.5 us; across the sockets it is 26.6 us against the
-echo's 19.1 us, about 7.5 us. That share is:
+**l2book.** One client sees 19.5 us, of which the plain echo is 15.0 us,
+so l2book's own share of a round trip is about 4.5 us. That share is:
 
 - decode;
-- the hop from the session fiber to the book's shard over a ring;
-- matching;
+- the hop from the session fiber to the book's shard over a ring (about
+  1 us at the median to a spinning shard, as the venue's own `/stats`
+  reports it);
+- matching (0.13 us);
 - the hop back;
-- encode;
-- waking the session fiber, which parks on its socket between orders
-  (the echo server does not park).
+- encode.
 
-The 48-core one-socket host measured 17.4 us against a 13 us echo, a
-4 us share; this host's share was not broken down further.
+The session fiber does not park between sending a command and writing
+its report: it looks for the report, yielding to its loop's other
+sessions, for up to `--spin-us`. Before it did that it parked on its
+socket at once and the book's thread had to wake the loop with a system
+call. The two builds interleaved, with 4 fiber loops and 16 symbols,
+gave one client a p50 of 26.1 us before and 20.0 us after.
 
 **More clients.** The session fibers run on an `xtc_exec` of their own
 (`--fiber-loops`, default 2), each connection pinned to one loop. With
-8 shards and 16 clients, 1, 2, 4 and 8 fiber loops give 86k, 169k,
-324k and 482k round trips/s: each doubling of the loops nearly doubles
-the rate, and the p50 falls from 180 us to 31 us. On the default 2
-loops the venue levels off at about 166k from 16 clients. Until libxtc
-2.2 a pid sent across two `xtc_exec`s reached the wrong process, and
-every session fiber ran on one standalone loop, which capped the venue
-near 140k. The book shards are not the limit: the slowest book handler
-measured is about 0.2 us.
+16 clients, 1, 2, 4, and 8 fiber loops give 95k, 183k, 344k, and 446k
+round trips/s, and the p50 falls from 156 us to 35 us. Up to 4 loops
+each doubling nearly doubles the rate: a loop carries about 90,000
+round trips a second, which fills its core, and about four fifths of
+that core is the kernel's TCP path (one receive and one small send per
+round trip, and the loopback delivery the send runs). The
+book shards are not the limit: in a separate sweep over 16 symbols, 1,
+2, 4, and 8 shards carried 16 clients at the same rate to within 4%,
+and a book handler takes 0.13-0.18 us at the median.
 
-**Busy-polling.** `--spin-us 0` turns off the shards' busy-poll before
-parking. That costs 3 us at the median with one client, and less as
-load keeps the shards awake.
+**Busy-polling.** `--spin-us 0` turns off both busy-polls: the shards'
+for their next command and the sessions' for their report. That costs
+11 us at the median with one client (the hop to a parked shard alone is
+5.8 us), and 20 us at 16 clients.
 
-**The far tail.** Each l2book row's p99.99 is one round trip in
-10,000, and it is 0.7-1.6 ms where the p99.9 is tens of microseconds.
-With 8 shards (at any fiber-loop count) it is 0.72-0.92 ms; with the
-4-shard default it is 1.5-1.6 ms. It is in every round, and in the
-control with the client on the venue's node, so it comes from the
-venue's side of the host, not from the path between the sockets. Its
-cause was not found in this run. The 48-core one-socket host measured
-0.38-0.48 ms for the same rows.
+**The far tail.** In the earlier runs each l2book row's p99.99 was
+0.7-1.6 ms where its p99.9 was tens of microseconds, and the cause was
+not found. It was the engine: `book_expire` and `book_cancel_all` each
+walked the whole 131,072-slot order pool, 0.7 ms a walk, and the venue
+calls the first on every book every 100 ms. Both walks are bounded now
+(by the highest slot ever used, and by the earliest deadline), and the
+p99.99 is 53-262 us in the rows above, within 1.3x of the p99.9.
 
 ## What the numbers do not say
 
