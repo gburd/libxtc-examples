@@ -244,6 +244,13 @@ typedef struct {
 	book_slot_t	*pool;
 	uint32_t	free_head;
 	uint32_t	n_live;
+	/* What bounds the two walks over the pool (book_cancel_all and
+	 * book_expire): no slot at or above pool_hi has ever held an
+	 * order, and no resting order has a GTD deadline before
+	 * next_expire (INT64_MAX: none has one at all). */
+	uint32_t	pool_hi;
+	uint32_t	_ppad;
+	int64_t		next_expire;
 	/* id map: open addressing, cap = 2 * max_orders rounded to pow2 */
 	uint64_t	*map_id;
 	uint32_t	*map_ix;
@@ -289,7 +296,8 @@ void	book_replace(book_t *b, uint64_t id, uint32_t account,
 	    book_out_t *out);
 uint32_t book_cancel_all(book_t *b, uint32_t account, book_out_t *out);
 /* GTD / DAY expiry: cancel every order whose deadline <= now (DAY
- * orders expire on the transition to CLOSED). */
+ * orders expire on the transition to CLOSED).  Cheap to call on a
+ * timer: it looks at no order until the earliest deadline is due. */
 uint32_t book_expire(book_t *b, int64_t now_ns, book_out_t *out);
 /* Session: PREOPEN -> CONTINUOUS runs the opening auction first. */
 void	book_set_phase(book_t *b, book_phase_t p, book_out_t *out);

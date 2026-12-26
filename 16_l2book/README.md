@@ -156,7 +156,7 @@ order ids, and the web port has no open-orders endpoint.
 
 ## Tests
 
-- `test_book`: 24 unit cases, two differential tests of 200,000 random
+- `test_book`: 25 unit cases, two differential tests of 200,000 random
   commands each against `refbook.h` (a naive reference matcher sharing no
   code, with no price window), and a determinism check.  The first
   differential keeps prices within +-20 ticks; the second spreads them

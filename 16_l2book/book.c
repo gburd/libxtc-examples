@@ -443,6 +443,11 @@ pool_get(book_t *b)
 		return BOOK_NONE;
 	b->free_head = b->pool[ix].next;
 	b->n_live++;
+	/* The free list starts in index order and a freed slot goes back
+	 * on its head, so the slots in use stay below the most orders the
+	 * book has held at once. */
+	if (ix >= b->pool_hi)
+		b->pool_hi = ix + 1;
 	return ix;
 }
 
@@ -453,6 +458,15 @@ pool_put(book_t *b, uint32_t ix)
 	b->pool[ix].next = b->free_head;
 	b->free_head = ix;
 	b->n_live--;
+}
+
+/* An order now rests (or is held as a stop) in slot s: if it has a GTD
+ * deadline, book_expire has work to do once that deadline is due. */
+static inline void
+note_deadline(book_t *b, const book_slot_t *s)
+{
+	if (s->tif == BOOK_GTD && s->expire_ns < b->next_expire)
+		b->next_expire = s->expire_ns;
 }
 
 /* ---- overflow slots ------------------------------------------------ */
@@ -1255,6 +1269,7 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 	s->tif = o->tif;
 	s->stp = o->stp;
 	s->live = 1;
+	note_deadline(b, s);
 	li = lv_get(b, o->side, price);
 	level_push(b, o->side, li, ix);
 	emit_order(b, out, BOOK_EV_ACCEPTED, s, BOOK_R_NONE);
@@ -1323,6 +1338,7 @@ enter_stop(book_t *b, const book_order_t *o, book_out_t *out)
 	s->tif = o->tif;
 	s->stp = o->stp;
 	s->live = 2;
+	note_deadline(b, s);
 	if (o->type == BOOK_TRAILING_STOP) {
 		int64_t ref = b->last_price != BOOK_NO_PRICE ? b->last_price :
 		    b->ref;
@@ -1625,11 +1641,18 @@ book_replace(book_t *b, uint64_t id, uint32_t account, uint64_t new_id,
 	settle(b);
 }
 
+/*
+ * The orders are not indexed by account, so this walks the pool: every
+ * slot that has ever held an order (pool_hi), not the whole of it.
+ * shortcut: O(the most orders the book has held at once) per call; a
+ * venue whose accounts cancel-all often would link each account's
+ * orders instead.
+ */
 uint32_t
 book_cancel_all(book_t *b, uint32_t account, book_out_t *out)
 {
 	uint32_t ix, n = 0;
-	for (ix = 0; ix < b->cfg.max_orders; ix++)
+	for (ix = 0; ix < b->pool_hi; ix++)
 		if (b->pool[ix].live && b->pool[ix].account == account) {
 			cancel_ix(b, ix, BOOK_R_USER, out);
 			n++;
@@ -1642,7 +1665,18 @@ uint32_t
 book_expire(book_t *b, int64_t now_ns, book_out_t *out)
 {
 	uint32_t ix, n = 0;
-	for (ix = 0; ix < b->cfg.max_orders; ix++) {
+
+	/* The venue calls this on a timer.  Until the earliest GTD
+	 * deadline is due there is nothing to find (DAY orders go at the
+	 * close), and walking the pool to learn that would stall the
+	 * book's every command behind it for the length of the walk. */
+	if (now_ns < b->next_expire && b->phase != BOOK_CLOSED)
+		return 0;
+	/* Cancel what is due, and find the earliest deadline left.
+	 * next_expire may be earlier than that (its order has since traded
+	 * or been cancelled): then this walk finds nothing and corrects it. */
+	b->next_expire = INT64_MAX;
+	for (ix = 0; ix < b->pool_hi; ix++) {
 		book_slot_t *o = &b->pool[ix];
 		if (!o->live)
 			continue;
@@ -1650,7 +1684,8 @@ book_expire(book_t *b, int64_t now_ns, book_out_t *out)
 		    (o->tif == BOOK_DAY && b->phase == BOOK_CLOSED)) {
 			cancel_ix(b, ix, BOOK_R_EXPIRED, out);
 			n++;
-		}
+		} else
+			note_deadline(b, o);
 	}
 	settle(b);
 	return n;
@@ -1981,6 +2016,14 @@ book_check(const book_t *b)
 	}
 	if (live != b->n_live)
 		return 7;
+	/* What book_cancel_all and book_expire rely on to stop early: no
+	 * order above pool_hi, no GTD deadline before next_expire. */
+	for (k = 0; k < b->cfg.max_orders; k++) {
+		const book_slot_t *o = &b->pool[k];
+		if (o->live && (k >= b->pool_hi || (o->tif == BOOK_GTD &&
+		    o->expire_ns < b->next_expire)))
+			return 11;
+	}
 	/* Every live order has one id-map entry and nothing else does. */
 	if (b->map_used != b->n_live)
 		return 9;
@@ -2075,6 +2118,7 @@ book_init(book_t **out, void *mem, size_t len, const book_config_t *cfg)
 	for (i = 0; i < cfg->max_orders; i++)
 		b->pool[i].next = i + 1 < cfg->max_orders ? i + 1 : BOOK_NONE;
 	b->free_head = 0;
+	b->next_expire = INT64_MAX;
 	for (i = 0; i < cfg->max_orders; i++) {
 		lv_clear(&b->xlv[i].lv);
 		b->xlv[i].lv.xnext =

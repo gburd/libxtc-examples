@@ -498,6 +498,106 @@ t_gtd_day_expiry(void)
 	CHECK(book_check(b) == 0);
 }
 
+/*
+ * book_expire and book_cancel_all against a list kept here.  Neither
+ * walks the whole pool: expire returns at once until the earliest GTD
+ * deadline is due, and both stop at the highest slot ever used.  Orders
+ * come and go at random (nothing crosses, so only this test removes
+ * them), time advances, and every expire and cancel-all must take out
+ * exactly the orders the list says, however the deadlines and the
+ * slots have been reused.
+ */
+static void
+t_expire_cancel_all_bounds(void)
+{
+	enum { CAP = 512, STEPS = 60000 };
+	static struct {
+		uint64_t id;
+		uint32_t account;
+		int gtd;
+		int64_t expire;
+	} sh[CAP];
+	book_t *b = mkbook(CAP, 0, 0);
+	uint64_t r = 0x9e3779b97f4a7c15ull, id = 1;
+	int64_t now = 0;
+	int n = 0, step, i, want, expired = 0, swept = 0;
+
+	for (step = 0; step < STEPS; step++) {
+		int op;
+		r ^= r << 13;
+		r ^= r >> 7;
+		r ^= r << 17;
+		op = (int)(r % 100);
+		reset_out();
+		if (op < 55 && n < CAP) {
+			/* A new order: one in three GTD, some of them stops. */
+			int side = (int)(r >> 8 & 1);
+			book_order_t o = lim(id, side, side ? 10010 +
+			    (int64_t)(r >> 9 & 15) : 9990 - (int64_t)(r >> 9 & 15),
+			    10);
+			o.account = 1 + (uint32_t)(r >> 16 & 3);
+			if ((r >> 20) % 3 == 0) {
+				o.tif = BOOK_GTD;
+				o.expire_ns = now + 1 + (int64_t)(r >> 24 & 1023);
+			}
+			if ((r >> 40) % 8 == 0) {
+				o.type = BOOK_STOP_LIMIT;	/* held: no trades */
+				o.stop = side ? 5000 : 15000;
+			}
+			book_submit(b, &o, now, &out);
+			CHECK(count(BOOK_EV_ACCEPTED) == 1);
+			sh[n].id = id++;
+			sh[n].account = o.account;
+			sh[n].gtd = o.tif == BOOK_GTD;
+			sh[n++].expire = o.expire_ns;
+		} else if (op < 80 && n > 0) {
+			i = (int)((r >> 8) % (uint64_t)n);
+			book_cancel(b, sh[i].id, 0, &out);
+			CHECK(count(BOOK_EV_CANCELED) == 1);
+			sh[i] = sh[--n];
+		} else if (op < 82) {
+			uint32_t acct = 1 + (uint32_t)(r >> 16 & 3);
+			for (want = 0, i = 0; i < n; )
+				if (sh[i].account == acct) {
+					sh[i] = sh[--n];
+					want++;
+				} else
+					i++;
+			CHECK(book_cancel_all(b, acct, &out) == (uint32_t)want);
+			swept += want;
+		} else {
+			now += (int64_t)(r >> 8 & 63);
+			for (want = 0, i = 0; i < n; )
+				if (sh[i].gtd && sh[i].expire <= now) {
+					CHECK(book_find(b, sh[i].id) != NULL);
+					sh[i] = sh[--n];
+					want++;
+				} else
+					i++;
+			CHECK(book_expire(b, now, &out) == (uint32_t)want);
+			CHECK(count(BOOK_EV_CANCELED) == want);
+			expired += want;
+		}
+		CHECK(b->n_live == (uint32_t)n);
+		if (step % 512 == 0)
+			CHECK(book_check(b) == 0);
+	}
+	for (i = 0; i < n; i++)
+		CHECK(book_find(b, sh[i].id) != NULL);
+	CHECK(book_check(b) == 0);
+	CHECK(expired > 1000 && swept > 1000);
+	/* The close takes the DAY orders whatever the deadlines say. */
+	reset_out();
+	{
+		book_order_t o = lim(id, BOOK_BUY, 9000, 1);
+		o.tif = BOOK_DAY;
+		book_submit(b, &o, now, &out);
+	}
+	book_set_phase(b, BOOK_CLOSED, &out);
+	CHECK(book_find(b, id) == NULL);
+	CHECK(book_check(b) == 0);
+}
+
 static void
 t_phases_and_auction(void)
 {
@@ -1377,6 +1477,7 @@ main(int argc, char **argv)
 		{ "trailing_stop", t_trailing_stop },
 		{ "pegged", t_pegged },
 		{ "gtd_day_expiry", t_gtd_day_expiry },
+		{ "expire_cancel_all_bounds", t_expire_cancel_all_bounds },
 		{ "phases_and_auction", t_phases_and_auction },
 		{ "circuit_breaker", t_circuit_breaker },
 		{ "pro_rata", t_pro_rata },
