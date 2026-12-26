@@ -242,10 +242,16 @@ read_typed(backend_state_t *st, uint8_t *out_type,
  * reply being built at `p`, and return the byte after it.  A reply is
  * several messages and goes out in one write_full: a send per header
  * and per payload would be eight system calls for one query, and with
- * TCP_NODELAY eight segments. */
+ * TCP_NODELAY eight segments.
+ *
+ * Returns NULL if the message does not fit before `end`, and passes a
+ * NULL `p` through, so a caller appends its messages and checks once. */
 static uint8_t *
-put_typed(uint8_t *p, uint8_t type, const void *payload, uint32_t plen)
+put_typed(uint8_t *p, const uint8_t *end, uint8_t type, const void *payload,
+    uint32_t plen)
 {
+	if (p == NULL || (size_t)(end - p) < (size_t)plen + 5)
+		return NULL;
 	*p++ = type;
 	put_u32(p, plen + 4);
 	memcpy(p + 4, payload, plen);
@@ -262,6 +268,7 @@ static int
 send_startup_reply(backend_state_t *st)
 {
 	uint8_t out[128], *p = out;   /* the reply is 87 bytes */
+	const uint8_t *end = out + sizeof out;
 	uint8_t auth[4];
 	uint8_t keydata[8];
 	uint8_t rfq = 'I';   /* idle, not in a transaction */
@@ -270,17 +277,19 @@ send_startup_reply(backend_state_t *st)
 	static const char ps_enc[] = "client_encoding\0UTF8";
 
 	put_u32(auth, 0);   /* AuthenticationOk */
-	p = put_typed(p, 'R', auth, sizeof auth);
-	p = put_typed(p, 'S', ps_ver, (uint32_t)sizeof ps_ver);
-	p = put_typed(p, 'S', ps_enc, (uint32_t)sizeof ps_enc);
+	p = put_typed(p, end, 'R', auth, sizeof auth);
+	p = put_typed(p, end, 'S', ps_ver, (uint32_t)sizeof ps_ver);
+	p = put_typed(p, end, 'S', ps_enc, (uint32_t)sizeof ps_enc);
 
 	/* BackendKeyData: int32 pid + int32 secret key.  Values are
 	 * cosmetic in the mock. */
 	put_u32(keydata, 4242);
 	put_u32(keydata + 4, 0xC0FFEEu);
-	p = put_typed(p, 'K', keydata, sizeof keydata);
+	p = put_typed(p, end, 'K', keydata, sizeof keydata);
 
-	p = put_typed(p, 'Z', &rfq, 1);
+	p = put_typed(p, end, 'Z', &rfq, 1);
+	if (p == NULL)
+		return -1;   /* the reply outgrew out[] */
 	return write_full(st, out, (size_t)(p - out));
 }
 
@@ -294,6 +303,7 @@ static int
 send_select_1(backend_state_t *st)
 {
 	uint8_t out[128], *p = out;   /* the reply is 66 bytes */
+	const uint8_t *end = out + sizeof out;
 	uint8_t buf[64];
 	size_t off;
 	uint8_t rfq = 'I';
@@ -313,7 +323,7 @@ send_select_1(backend_state_t *st)
 	put_u16(buf + off, 4); off += 2;      /* typlen */
 	put_u32(buf + off, 0xffffffffu); off += 4;  /* typmod = -1 */
 	put_u16(buf + off, 0); off += 2;      /* format: text */
-	p = put_typed(p, 'T', buf, (uint32_t)off);
+	p = put_typed(p, end, 'T', buf, (uint32_t)off);
 
 	/* --- DataRow (D) ---
 	 * int16 column count = 1, then per column:
@@ -322,12 +332,14 @@ send_select_1(backend_state_t *st)
 	put_u16(buf + off, 1); off += 2;
 	put_u32(buf + off, 1); off += 4;      /* one byte of value */
 	buf[off++] = '1';
-	p = put_typed(p, 'D', buf, (uint32_t)off);
+	p = put_typed(p, end, 'D', buf, (uint32_t)off);
 
 	/* --- CommandComplete (C) --- tag string, NUL-terminated. */
-	p = put_typed(p, 'C', "SELECT 1", (uint32_t)sizeof "SELECT 1");
+	p = put_typed(p, end, 'C', "SELECT 1", (uint32_t)sizeof "SELECT 1");
 
-	p = put_typed(p, 'Z', &rfq, 1);
+	p = put_typed(p, end, 'Z', &rfq, 1);
+	if (p == NULL)
+		return -1;   /* the reply outgrew out[] */
 	return write_full(st, out, (size_t)(p - out));
 }
 
