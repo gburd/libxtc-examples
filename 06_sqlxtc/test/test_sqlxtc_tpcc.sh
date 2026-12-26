@@ -18,9 +18,8 @@ if ! python3 -c "import sqlite3" 2>/dev/null; then
 fi
 
 cd "$HERE"
-python3 "$HERE/test_sqlxtc_tpcc.py" > /tmp/sqlxtc-tpcc.$$ 2>&1
+out=$(python3 -B "$HERE/test_sqlxtc_tpcc.py" 2>&1)
 rc=$?
-grep -E -A4 "FAIL" /tmp/sqlxtc-tpcc.$$ | head -60
-grep -E "^tpcc|^TPCC" /tmp/sqlxtc-tpcc.$$
-rm -f /tmp/sqlxtc-tpcc.$$
+printf '%s\n' "$out" | grep -E -A4 "FAIL" | head -60
+printf '%s\n' "$out" | grep -E "^tpcc|^TPCC"
 exit $rc

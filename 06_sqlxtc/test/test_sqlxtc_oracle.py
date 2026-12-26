@@ -16,10 +16,12 @@
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 # --- helpers ----------------------------------------------------
@@ -330,24 +332,26 @@ def main():
         print("FAIL: %s not built" % server_bin)
         return 1
 
-    db = "/tmp/sqlxtc-oracle-%d.db" % os.getpid()
+    # Under $TMPDIR, removed at the end: the store is db.xstore,
+    # db.xstore.lock and the directory db.xstore-wal.
+    work = tempfile.mkdtemp(prefix="sqlxtc-oracle-")
+    db = os.path.join(work, "db")
     port = 16434
     # Clean up any stale process from the same port.
     subprocess.call(["pkill", "-9", "-f", "sqlxtc-server.*-p %d" % port],
                     stderr=subprocess.DEVNULL)
-    if os.path.exists(db):
-        os.unlink(db)
 
-    # Spawn server detached so even an unclean exit doesn't hang us.
-    log = open("/tmp/sqlxtc-oracle.log", "wb")
-    proc = subprocess.Popen(
-        [server_bin, "-p", str(port), "-d", db],
-        stdin=subprocess.DEVNULL,
-        stdout=log, stderr=log,
-        start_new_session=True,
-    )
+    log = open(os.path.join(work, "server.log"), "wb")
+    proc = None
     rc = 0
     try:
+        # Spawn server detached so even an unclean exit doesn't hang us.
+        proc = subprocess.Popen(
+            [server_bin, "-p", str(port), "-d", db],
+            stdin=subprocess.DEVNULL,
+            stdout=log, stderr=log,
+            start_new_session=True,
+        )
         try:
             qk = connect_ready(port)
         except Exception as e:
@@ -432,13 +436,14 @@ def main():
             pass
         ref.close()
     finally:
-        try:
-            os.killpg(os.getpgid(proc.pid), 9)
-        except Exception:
-            pass
-        if os.path.exists(db):
-            os.unlink(db)
         log.close()
+        if proc is not None:
+            try:
+                os.killpg(os.getpgid(proc.pid), 9)
+            except Exception:
+                pass
+            proc.wait(timeout=10)       # dead before its files are removed
+        shutil.rmtree(work)
 
     return rc
 

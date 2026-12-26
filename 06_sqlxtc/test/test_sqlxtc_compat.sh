@@ -29,6 +29,6 @@ if ! python3 -c "import sqlite3" 2>/dev/null; then
 fi
 
 cd "$HERE"
-python3 "$HERE/test_sqlxtc_compat.py" 2>&1 | \
+python3 -B "$HERE/test_sqlxtc_compat.py" 2>&1 | \
 	grep -E "FAIL|XBUG|xpass|CORPUS|XFAIL|compat" | tail -20
 exit ${PIPESTATUS[0]:-0}

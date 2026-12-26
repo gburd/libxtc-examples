@@ -1279,6 +1279,19 @@ test-oracle: $(TARGET)
 test-compat: $(TARGET)
 	bash test/test_sqlxtc_compat.sh
 
+# The server tests keep their files under TMPDIR and leave none there
+# (test/test_tmp_clean.sh; not part of make test).  A path spelled out
+# under /tmp would escape both TMPDIR and that check, so make test
+# refuses one.
+test: test-tmp-names
+test-tmp-names:
+	@if grep -n '/tmp/' test/*.sh test/*.py; then \
+	    echo "FAIL: the lines above name a path under /tmp; use TMPDIR"; \
+	    exit 1; \
+	fi
+test-tmp-clean: $(TARGET)
+	bash test/test_tmp_clean.sh
+
 test/test_quack: test/test_quack.c quack.o
 	$(CC) $(CFLAGS) -o $@ $< quack.o
 
@@ -1291,6 +1304,7 @@ test/test_sql_parse: test/test_sql_parse.c \
 
 .PHONY: test-rderr-sites test-legacy-reach
 .PHONY: test-quack test-quack-range test-sql-parse-par-ord-join-run test-oracle test-compat
+.PHONY: test-tmp-names test-tmp-clean
 
 # ---- NUMA buffer-pool sharing-degree PREMISE PROBE (research spike) ----
 # Builds bufmgr with the BM_ACCESS_PROBE hook enabled and links the probe.

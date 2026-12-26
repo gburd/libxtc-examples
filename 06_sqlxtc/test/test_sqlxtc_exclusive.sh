@@ -29,7 +29,7 @@ fi
 
 cleanup() {
     for p in $PIDS; do kill -9 "$p" 2>/dev/null || true; done
-    rm -f "$WORK"/*
+    find "$WORK" -mindepth 1 -delete 2>/dev/null
     rmdir "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT

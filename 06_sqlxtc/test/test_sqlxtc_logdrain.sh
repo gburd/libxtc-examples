@@ -27,7 +27,7 @@ SVR_PID=$!
 
 cleanup() {
     kill -9 "$SVR_PID" 2>/dev/null || true
-    rm -f "$WORK"/t.db* "$LOGFILE"
+    find "$WORK" -mindepth 1 -delete 2>/dev/null
     rmdir "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT

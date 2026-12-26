@@ -14,25 +14,24 @@ set -u
 PORT=${PORT:-15433}
 DIR=$(dirname "$0")
 SVR_BIN=${SQLXTC_SERVER:-$DIR/../sqlxtc-server}
-PIDFILE=/tmp/sqlxtc-smoke.pid
-LOGFILE=/tmp/sqlxtc-smoke.log
-
 if [ ! -x "$SVR_BIN" ]; then
     echo "FAIL: $SVR_BIN not built"
     exit 1
 fi
+# The server keeps an in-memory database's store under its TMPDIR.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/sqlxtc-smoke.XXXXXX")
+LOGFILE=$WORK/log
 
 # Kill stragglers from a previous run.
 pkill -9 -f "sqlxtc-server.*-p $PORT" 2>/dev/null || true
-rm -f "$PIDFILE" "$LOGFILE"
 
 # Background the server and capture its PID directly from $! (portable;
 # no setsid, no pgrep).
-nohup "$SVR_BIN" -p "$PORT" -d :memory: \
+TMPDIR=$WORK nohup "$SVR_BIN" -p "$PORT" -d :memory: \
     < /dev/null > "$LOGFILE" 2>&1 &
 SVR_PID=$!
-echo "$SVR_PID" > "$PIDFILE"
 
+# shellcheck disable=SC2317  # run by the EXIT trap
 cleanup() {
     # SIGTERM first: the server drains, closes its store and exits.
     kill -TERM "$SVR_PID" 2>/dev/null || true
@@ -41,13 +40,8 @@ cleanup() {
         sleep 0.1
     done
     kill -9 "$SVR_PID" 2>/dev/null || true
-    # A :memory: database's store is /tmp/sqlxtc-mem-<pid>.xstore plus
-    # its WAL directory; nothing reuses them.
-    rm -f "$PIDFILE" /tmp/sqlxtc-mem-"$SVR_PID".xstore \
-        /tmp/sqlxtc-mem-"$SVR_PID".xstore.dwb
-    if [ -d /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal ]; then
-        find /tmp/sqlxtc-mem-"$SVR_PID".xstore-wal -depth -delete
-    fi
+    find "$WORK" -mindepth 1 -delete 2>/dev/null
+    rmdir "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
 

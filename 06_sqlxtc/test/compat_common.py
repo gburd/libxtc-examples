@@ -17,8 +17,10 @@
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
+import tempfile
 import time
 
 
@@ -164,12 +166,6 @@ def split_statements(batch):
     return stmts
 
 
-# Every file a server run leaves next to its db path: the server's own
-# store (<db>.xstore, its log and lock) and SQLite-style names.
-DB_SUFFIXES = ("", "-wal", "-shm", ".xstore", ".xstore-wal",
-               ".xstore.lock")
-
-
 class Server:
     """One sqlxtc-server process.  fresh() returns a brand-new Quack
     connection backed by a fresh DB file, giving each caller an empty
@@ -184,7 +180,7 @@ class Server:
         self.log = None
         self._n = 0
         self._cur = None
-        self._db = None
+        self._dir = None
 
     def available(self):
         return os.access(self.bin, os.X_OK)
@@ -194,9 +190,9 @@ class Server:
             ["pkill", "-9", "-f", "sqlxtc-server.*-p %d" % self.port],
             stderr=subprocess.DEVNULL)
         time.sleep(0.05)
-        if os.path.exists(db):
-            os.unlink(db)
-        self.log = open("/tmp/sqlxtc-compat.log", "ab")
+        if self.log:
+            self.log.close()
+        self.log = open(os.path.join(self._dir, "server.log"), "ab")
         self.proc = subprocess.Popen(
             [self.bin, "-p", str(self.port), "-d", db],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
@@ -209,11 +205,27 @@ class Server:
                 return
             except Exception:
                 time.sleep(0.1)
-        raise RuntimeError("sqlxtc-server failed to come up")
+        with open(self.log.name, "rb") as f:
+            tail = f.read()[-2000:].decode(errors="replace")
+        raise RuntimeError("sqlxtc-server failed to come up:\n" + tail)
+
+    def _case_dir(self, n):
+        """Case n's own directory: its store is db.xstore, db.xstore.lock
+        and the directory db.xstore-wal in it."""
+        return os.path.join(self._dir, str(n))
+
+    def _spawn_case(self, n):
+        os.mkdir(self._case_dir(n))
+        self._spawn(os.path.join(self._case_dir(n), "db"))
 
     def start(self):
-        self._db = "/tmp/sqlxtc-compat-%d.db" % os.getpid()
-        self._spawn(self._db)
+        # Under $TMPDIR; stop() removes it with every case's store.
+        self._dir = tempfile.mkdtemp(prefix="sqlxtc-compat-")
+        try:
+            self._spawn_case(0)
+        except BaseException:
+            self.stop()                 # the callers' try starts after us
+            raise
 
     def fresh(self):
         """New empty schema.  We restart the server on a fresh DB file;
@@ -221,21 +233,14 @@ class Server:
         if self._cur is not None:
             self._cur.close()
         self._n += 1
-        db = "/tmp/sqlxtc-compat-%d-%d.db" % (os.getpid(), self._n)
         # kill previous and relaunch on the new file
         try:
             os.killpg(os.getpgid(self.proc.pid), 9)
         except Exception:
             pass
-        self._spawn(db)
-        # clean up the prior db file
-        prev = "/tmp/sqlxtc-compat-%d-%d.db" % (os.getpid(), self._n - 1)
-        for p in [prev + suf for suf in DB_SUFFIXES]:
-            if os.path.exists(p):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+        self._spawn_case(self._n)
+        # the previous case's store
+        shutil.rmtree(self._case_dir(self._n - 1))
         self._cur = Quack(self.port)
         return self._cur
 
@@ -246,14 +251,8 @@ class Server:
             os.killpg(os.getpgid(self.proc.pid), 9)
         except Exception:
             pass
-        for suf in DB_SUFFIXES:
-            for p in ([self._db + suf] if self._db else []) + [
-                    "/tmp/sqlxtc-compat-%d-%d.db%s" % (os.getpid(), k, suf)
-                    for k in range(self._n + 1)]:
-                if os.path.exists(p):
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
         if self.log:
             self.log.close()
+        if self.proc is not None:
+            self.proc.wait(timeout=10)  # dead before its files are removed
+        shutil.rmtree(self._dir)

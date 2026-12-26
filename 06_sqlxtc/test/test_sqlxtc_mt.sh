@@ -12,8 +12,6 @@ set -u
 PORT=${PORT:-15490}
 DIR=$(cd "$(dirname "$0")" && pwd)
 SVR_BIN=${SQLXTC_SERVER:-$DIR/../sqlxtc-server}
-DBFILE=${TMPDIR:-/tmp}/sqlxtc-mt.$$.db
-LOGFILE=${TMPDIR:-/tmp}/sqlxtc-mt.$$.log
 CLIENTS=${CLIENTS:-64}
 QUERIES=${QUERIES:-150}
 
@@ -33,7 +31,9 @@ fi
 [ "$CORES" -ge 1 ] 2>/dev/null || CORES=2
 
 pkill -9 -f "sqlxtc-server.*-p $PORT" 2>/dev/null || true
-rm -f "$DBFILE" "$DBFILE"-shm "$DBFILE"-wal "$LOGFILE"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/sqlxtc-mt.XXXXXX")
+DBFILE=$WORK/mt.db
+LOGFILE=$WORK/log
 
 nohup "$SVR_BIN" -p "$PORT" -d "$DBFILE" -t "$CORES" -n 256 \
     -m $((512*1024*1024)) < /dev/null > "$LOGFILE" 2>&1 &
@@ -44,9 +44,11 @@ SVR_PID=$!
 ( sleep 60; kill -9 "$SVR_PID" 2>/dev/null ) &
 WD_PID=$!
 
+# shellcheck disable=SC2317  # run by the EXIT trap
 cleanup() {
     kill -9 "$SVR_PID" "$WD_PID" 2>/dev/null || true
-    rm -f "$DBFILE" "$DBFILE"-shm "$DBFILE"-wal "$LOGFILE"
+    find "$WORK" -mindepth 1 -delete 2>/dev/null
+    rmdir "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
 

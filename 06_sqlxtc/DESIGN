@@ -615,6 +615,8 @@ Outside the in-process suite:
     connection is closed before the store, and no stop hangs.
   - test/test_sqlxtc_kill.sh -- a storage proc killed under a running
     server, and what the server does about each one.
+  - test/test_tmp_clean.sh -- every server test run with TMPDIR set to
+    an empty directory: none may leave a file there.
 
 
 ------------------------------------------------------------------------------

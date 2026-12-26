@@ -5,21 +5,22 @@ set -u
 PORT=${PORT:-15435}
 DIR=$(dirname "$0")
 SVR_BIN=$DIR/../sqlxtc-server
-LOGFILE=/tmp/sqlxtc-budget.log
-DBFILE=/tmp/sqlxtc-budget.db
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/sqlxtc-budget.XXXXXX")
+LOGFILE=$WORK/log
+DBFILE=$WORK/budget.db
 
 die() { echo "FAIL: $*"; cleanup; exit 1; }
 
 cleanup() {
     pkill -9 -f "sqlxtc-server.*-p $PORT" 2>/dev/null || true
-    rm -f "$DBFILE" "$DBFILE-shm" "$DBFILE-wal"
+    find "$WORK" -mindepth 1 -delete 2>/dev/null
+    rmdir "$WORK" 2>/dev/null || true
 }
 
 start_server() {
     local args="$@"
     pkill -9 -f "sqlxtc-server.*-p $PORT" 2>/dev/null || true
     sleep 0.2
-    rm -f "$DBFILE" "$DBFILE-shm" "$DBFILE-wal" "$LOGFILE"
     nohup "$SVR_BIN" -p "$PORT" -d "$DBFILE" $args \
         < /dev/null > "$LOGFILE" 2>&1 &
     SVR_PID=$!
