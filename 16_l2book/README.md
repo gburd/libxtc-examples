@@ -164,7 +164,7 @@ Each fiber loop carries about 85,000 round trips a second, and at that
 rate its thread has no time left.  About a quarter of it is user space
 (libxtc, and the example's decode, ring push, and encode).  The rest is
 the kernel: mostly TCP (the receives and the send of each round trip,
-and the loopback delivery that the send itself runs), and under a tenth
+and the loopback delivery that the send itself runs), and about a tenth
 of the thread's time in the runtime's own system calls (the loop's
 poll, its wakes, and lock waits).  More clients on the same
 loops add nothing (64 give the 335k that 16 do).  More loops do: 8 carry
