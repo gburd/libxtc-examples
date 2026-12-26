@@ -519,7 +519,8 @@ static int
 run_with_torn_write(rt_t *t, int kill_at, const char *const *cmd)
 {
 	const char *so = getenv("REXIS_KILLWRITE_SO");
-	char path[4096], at[16], out[4096];
+	const char *asan = getenv("ASAN_OPTIONS");
+	char path[4096], at[16], out[4096], asan_was[1024], asan_now[1100];
 	size_t len = 0, used = 0;
 	int argc = 0, i, answered;
 	char wire[4096];
@@ -530,11 +531,23 @@ run_with_torn_write(rt_t *t, int kill_at, const char *const *cmd)
 	snprintf(at, sizeof at, "%d", kill_at);
 	setenv("LD_PRELOAD", path, 1);
 	setenv("REXIS_KILL_WRITE", at, 1);
-	/* A gcc ASan server would refuse a preload ahead of libasan. */
-	setenv("ASAN_OPTIONS", "verify_asan_link_order=0", 0);
+	/* A gcc ASan server refuses a preload ahead of libasan unless
+	 * told not to check.  The option is added to whatever the caller
+	 * set (ASan takes the last value of an option given twice), for
+	 * this server only: a run that sets ASAN_OPTIONS of its own, as a
+	 * sanitizer job does, must not lose the preload to it. */
+	munit_assert_size(asan != NULL ? strlen(asan) : 0, <, sizeof asan_was);
+	snprintf(asan_was, sizeof asan_was, "%s", asan != NULL ? asan : "");
+	snprintf(asan_now, sizeof asan_now, "%s%sverify_asan_link_order=0",
+	    asan_was, asan != NULL && *asan != '\0' ? ":" : "");
+	setenv("ASAN_OPTIONS", asan_now, 1);
 	rt_start(t);
 	unsetenv("LD_PRELOAD");
 	unsetenv("REXIS_KILL_WRITE");
+	if (asan != NULL)
+		setenv("ASAN_OPTIONS", asan_was, 1);
+	else
+		unsetenv("ASAN_OPTIONS");
 
 	while (cmd[argc] != NULL)
 		argc++;
