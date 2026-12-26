@@ -1406,20 +1406,32 @@ durable_client(void *arg)
 	st->a = xtc_atomic_load_i32(&g_syncs, xtc_mo_seq_cst) - s0;
 	if (st->a < 1 || st->a > 2) { st->result = 5; goto done; }
 
-	/* (c) a failed sync fails the produce and every later one. */
+	/* (c) a failed sync fails every produce of its batch (st->b of
+	 *     them, queued together) and every later one. */
 	xtc_atomic_store_i32(&g_sync_fail, 1, xtc_mo_seq_cst);
 	kaka_put_u32(v, 99);
-	if (st_produce(st->part, 100, v, 4, &rep) != 0 || rep.ok ||
-	    rep.err != KAKA_ERR_STORAGE) { st->result = 6; goto done; }
+	for (i = 0; i < st->b; i++) {
+		uint8_t rec[16];
+		if (st_send_produce(st->part, 300 + (uint32_t)i, rec,
+		    st_rec(rec, NULL, 0, v, 4), 1) != 0) {
+			st->result = 6; goto done;
+		}
+	}
+	for (i = 0; i < st->b; i++)
+		if (await_reply(300 + (uint32_t)i, &rep, sizeof rep) != 0 ||
+		    rep.ok || rep.err != KAKA_ERR_STORAGE) {
+			st->result = 6; goto done;
+		}
 	xtc_atomic_store_i32(&g_sync_fail, 0, xtc_mo_seq_cst);
-	if (st_produce(st->part, 101, v, 4, &rep) != 0 || rep.ok ||
+	if (st_produce(st->part, 600, v, 4, &rep) != 0 || rep.ok ||
 	    rep.err != KAKA_ERR_STORAGE) { st->result = 7; goto done; }
 	/* Records synced before the failure are still served; the
-	 * unsynced one is not exposed. */
-	if (st_fetch(st->part, 102, 0, 65536, &rep) != 0 || !rep.ok ||
+	 * unsynced ones are not exposed. */
+	if (st_fetch(st->part, 601, 0, 65536, &rep) != 0 || !rep.ok ||
 	    st_count(&rep, 0, 1) != 201) { st->result = 8; goto done; }
 	free(rep.records);
 done:
+	xtc_atomic_store_i32(&g_sync_fail, 0, xtc_mo_seq_cst);
 	st_shutdown(st->part);
 }
 
@@ -1427,16 +1439,32 @@ int
 broker_durable_selftest(const char *dir)
 {
 	struct st st;
-	int rc;
-	memset(&st, 0, sizeof st);
-	broker_set_log_dir(dir);
+	char one[300];
+	int rc, syncs;
+
+	/* Twice, each on its own partition directory (a log whose sync
+	 * failed stays failed): the failed sync under a batch of 200
+	 * produces, then under a single one. */
 	broker_set_fsync_interval(0);
 	plog_set_sync_hook(st_sync_hook);
+	memset(&st, 0, sizeof st);
+	st.b = 200;
+	broker_set_log_dir(dir);
 	rc = st_run(durable_client, &st);
+	syncs = st.a;
+	if (rc == 0) {
+		snprintf(one, sizeof one, "%s/one", dir);
+		memset(&st, 0, sizeof st);
+		st.b = 1;
+		broker_set_log_dir(one);
+		if ((rc = st_run(durable_client, &st)) != 0)
+			rc += 20;               /* steps 21..28 */
+	}
 	plog_set_sync_hook(NULL);
 	broker_set_log_dir(NULL);
 	if (rc == 0)
-		printf("       (200 queued produces took %d fdatasync(s))\n", st.a);
+		printf("       (200 queued produces took %d fdatasync(s))\n",
+		    syncs);
 	return rc;
 }
 

@@ -63,7 +63,8 @@ main(void)
 	check("broker_metrics_selftest (stats move; over-cap produce "
 	    "answered KAKA_ERR_MEMORY)", broker_metrics_selftest());
 	check("broker_durable_selftest (ack after fdatasync, group commit, "
-	    "fail-stop on fsync error)", with_dir(broker_durable_selftest));
+	    "a failed fsync fails its whole batch, fail-stop)",
+	    with_dir(broker_durable_selftest));
 	check("broker_budget_selftest (budget = live RAM, not lifetime)",
 	    with_dir(broker_budget_selftest));
 	check("broker_timeout_selftest (abandoned request owns its payload)",
