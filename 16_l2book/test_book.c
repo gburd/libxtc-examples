@@ -576,6 +576,10 @@ t_expire_cancel_all_bounds(void)
 					i++;
 			CHECK(book_expire(b, now, &out) == (uint32_t)want);
 			CHECK(count(BOOK_EV_CANCELED) == want);
+			/* Every deadline left is later than now, and the book
+			 * must know it: a next_expire left in the past would
+			 * make every later call walk the pool again. */
+			CHECK(b->next_expire > now);
 			expired += want;
 		}
 		CHECK(b->n_live == (uint32_t)n);
