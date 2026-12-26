@@ -86,15 +86,19 @@ metrics_proc(void *arg)
 		 * to a /metrics HTTP endpoint or a periodic file. */
 		{
 			int64_t p50 = 0, p99 = 0;
+			uint64_t samples = 0;
 			if (rexis_stat_cmd_latency != NULL) {
 				p50 = xtc_hist_quantile(rexis_stat_cmd_latency, 0.50);
 				p99 = xtc_hist_quantile(rexis_stat_cmd_latency, 0.99);
+				samples = xtc_hist_count(rexis_stat_cmd_latency);
 			}
 			XTC_LOG_INFO_F("metrics: keys=%zu db_mem=%zu conns=%d "
-			               "cmd_p50_ns=%lld cmd_p99_ns=%lld",
+			               "cmd_p50_ns=%lld cmd_p99_ns=%lld "
+			               "cmd_samples=%llu",
 			    db_key_count(st->db), db_mem_used(st->db),
 			    xtc_atomic_load_i32(st->conn_count, xtc_mo_seq_cst),
-			    (long long)p50, (long long)p99);
+			    (long long)p50, (long long)p99,
+			    (unsigned long long)samples);
 		}
 	}
 	xtc_free(st);

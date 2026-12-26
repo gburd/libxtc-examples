@@ -765,6 +765,7 @@ cmd_info(cmd_ctx_t *ctx)
 	int n, i;
 	size_t keys, mem, clients;
 	long long cmd_total = 0, cmd_p50 = 0, cmd_p99 = 0;
+	unsigned long long cmd_samples = 0;
 
 	keys = db_key_count(ctx->db);
 	mem = db_mem_used(ctx->db);
@@ -777,6 +778,7 @@ cmd_info(cmd_ctx_t *ctx)
 	if (rexis_stat_cmd_latency != NULL) {
 		cmd_p50 = (long long)xtc_hist_quantile(rexis_stat_cmd_latency, 0.50);
 		cmd_p99 = (long long)xtc_hist_quantile(rexis_stat_cmd_latency, 0.99);
+		cmd_samples = xtc_hist_count(rexis_stat_cmd_latency);
 	}
 
 	n = snprintf(buf, sizeof buf,
@@ -797,13 +799,15 @@ cmd_info(cmd_ctx_t *ctx)
 	    "cmd_total:%lld\r\n"
 	    "cmd_latency_p50_ns:%lld\r\n"
 	    "cmd_latency_p99_ns:%lld\r\n"
+	    "cmd_latency_samples:%llu\r\n"
 	    "# Keyspace\r\n"
 	    "db0:keys=%zu,expires=0\r\n"
 	    "# Loops\r\n",
 	    conn_census_total(), (long long)conn_census_rejected(),
 	    conn_census_loops(), (long long)conn_idle_wakeups(),
 	    (long long)conn_ref_bytes(),
-	    mem + clients, mem, clients, cmd_total, cmd_p50, cmd_p99, keys);
+	    mem + clients, mem, clients, cmd_total, cmd_p50, cmd_p99,
+	    cmd_samples, keys);
 	/* Clients per loop: the per-loop proc ceiling applies to each. */
 	for (i = 0; i < conn_census_loops() && n > 0 &&
 	    (size_t)n < sizeof buf; i++)

@@ -357,12 +357,16 @@ test_info(const MunitParameter p[], void *d)
 	munit_assert_ptr_not_null(strstr(resp, "redis_version"));
 
 	/* Every command is counted.  The latency quantiles come from a
-	 * sample of them (cmd.c CMD_TIME_EVERY), and 100 commands are
-	 * enough for the sample to hold some. */
+	 * sample of them (cmd.c CMD_TIME_EVERY), INFO says how large a
+	 * sample, and 100 commands are enough for it to hold some. */
 	munit_assert_ptr_not_null(strstr(resp, "\r\ncmd_total:100\r\n"));
 	stat = strstr(resp, "cmd_latency_p50_ns:");
 	munit_assert_ptr_not_null(stat);
 	munit_assert_long(atol(strchr(stat, ':') + 1), >, 0);
+	stat = strstr(resp, "cmd_latency_samples:");
+	munit_assert_ptr_not_null(stat);
+	munit_assert_long(atol(strchr(stat, ':') + 1), >, 0);
+	munit_assert_long(atol(strchr(stat, ':') + 1), <, 100);
 
 	close(fd);
 	return MUNIT_OK;
