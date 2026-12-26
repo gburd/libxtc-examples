@@ -273,6 +273,35 @@ main(void)
 		quack_buf_free(&b);
 	}
 
+	/* 25b: runs between escapes; a string that starts and ends with an
+	 * escape; two escapes side by side; 0x1f is the last byte escaped
+	 * and a space the first that is not; bytes above 0x7f pass through;
+	 * a long run grows the buffer; the empty string (NULL, 0) is two
+	 * quotes. */
+	{
+		static const char in[] = "\"ab\\c\001d\037 \303\251\r\n";
+		static const char want[] =
+		    "\"\\\"ab\\\\c\\u0001d\\u001f \303\251\\r\\n\"";
+		char run[200];
+		quack_buf_t b;
+		quack_buf_init(&b, 64);
+		quack_append_jstring(&b, in, sizeof in - 1);
+		CHECK(b.len == sizeof want - 1 &&
+		      memcmp(b.p, want, sizeof want - 1) == 0,
+		      "encode_jstring_runs");
+		b.len = 0;
+		memset(run, 'x', sizeof run);
+		quack_append_jstring(&b, run, sizeof run);
+		CHECK(b.len == sizeof run + 2 && b.p[0] == '"' &&
+		      memcmp(b.p + 1, run, sizeof run) == 0 &&
+		      b.p[sizeof run + 1] == '"', "encode_jstring_long_run");
+		b.len = 0;
+		quack_append_jstring(&b, NULL, 0);
+		CHECK(b.len == 2 && memcmp(b.p, "\"\"", 2) == 0,
+		      "encode_jstring_empty");
+		quack_buf_free(&b);
+	}
+
 	/* 26: +-Inf / NaN / integral REAL */
 	CHECK(encode_double_specials(), "encode_double_specials");
 

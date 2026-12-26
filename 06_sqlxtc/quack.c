@@ -119,29 +119,36 @@ buf_putcstr(quack_buf_t *b, const char *s)
 int
 quack_append_jstring(quack_buf_t *b, const char *s, size_t n)
 {
-	size_t i;
+	size_t i, from = 0;
 	if (buf_putc(b, '"') < 0) return -1;
 	for (i = 0; i < n; i++) {
 		unsigned char c = (unsigned char)s[i];
 		char esc[8];
+		const char *e;
+		size_t en = 2;
 		switch (c) {
-		case '"':  if (quack_append_raw(b, "\\\"", 2) < 0) return -1; break;
-		case '\\': if (quack_append_raw(b, "\\\\", 2) < 0) return -1; break;
-		case '\b': if (quack_append_raw(b, "\\b",  2) < 0) return -1; break;
-		case '\f': if (quack_append_raw(b, "\\f",  2) < 0) return -1; break;
-		case '\n': if (quack_append_raw(b, "\\n",  2) < 0) return -1; break;
-		case '\r': if (quack_append_raw(b, "\\r",  2) < 0) return -1; break;
-		case '\t': if (quack_append_raw(b, "\\t",  2) < 0) return -1; break;
+		case '"':  e = "\\\""; break;
+		case '\\': e = "\\\\"; break;
+		case '\b': e = "\\b"; break;
+		case '\f': e = "\\f"; break;
+		case '\n': e = "\\n"; break;
+		case '\r': e = "\\r"; break;
+		case '\t': e = "\\t"; break;
 		default:
-			if (c < 0x20) {
-				int k = snprintf(esc, sizeof esc, "\\u%04x", c);
-				if (quack_append_raw(b, esc, (size_t)k) < 0)
-					return -1;
-			} else {
-				if (buf_putc(b, (char)c) < 0) return -1;
-			}
+			if (c >= 0x20)
+				continue;        /* needs no escape: part of a run */
+			en = (size_t)snprintf(esc, sizeof esc, "\\u%04x", c);
+			e = esc;
 		}
+		/* The run of plain bytes before this one in one copy (a text
+		 * value is nearly all run), then its escape. */
+		if (quack_append_raw(b, s + from, i - from) < 0 ||
+		    quack_append_raw(b, e, en) < 0)
+			return -1;
+		from = i + 1;
 	}
+	if (n > from && quack_append_raw(b, s + from, n - from) < 0)
+		return -1;
 	if (buf_putc(b, '"') < 0) return -1;
 	return 0;
 }
