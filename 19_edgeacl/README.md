@@ -177,3 +177,7 @@ affected.
 The read side scales with the loops, 16.05 times the work on 16, while
 the feed applies its 46 updates and reclaims what it retired: a lookup
 takes no lock, so the loops do not wait on each other or on the feed.
+The feed waits for every reader after each update, so its 46 updates
+are spread over the whole run (9.2 s on one loop, 2.3 s from four up,
+which is 5 to 20 writes a second): this is read scaling beside a slow
+writer, not under a heavy write load.
