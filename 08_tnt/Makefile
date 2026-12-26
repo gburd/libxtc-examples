@@ -11,6 +11,7 @@
 # Targets:
 #   make            build the echo server (tnt_echo)
 #   make echo-test  build and run the TCP echo round-trip test
+#   make start-test first connection and SIGTERM while the server starts
 #   make clean      remove the binary
 #
 # Override XTC_BUILD to point at a different libxtc build dir.
@@ -45,7 +46,7 @@ CFLAGS  += $(LIBURING_INC)
 LDFLAGS  = $(XTC_LDFLAGS) $(XTC_BUILD)/libxtc.a -pthread -ldl -lm \
            $(LIBURING_LDFLAGS)
 
-.PHONY: all clean echo-test
+.PHONY: all clean echo-test start-test
 
 all: tnt_echo
 
@@ -57,6 +58,11 @@ tnt_echo: echo.c
 # verifies echo).  Driven by the in-tree shell harness.
 echo-test: tnt_echo
 	XTC_BUILD_DIR=. bash ../../test/tnt/test_tnt_echo.sh
+
+# The server's first moments: a connection and a SIGTERM that arrive
+# as soon as the port accepts, before the tnt runtime is up.
+start-test: tnt_echo
+	bash start_test.sh ./tnt_echo
 
 clean:
 	rm -f tnt_echo

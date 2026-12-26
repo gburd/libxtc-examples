@@ -10,7 +10,10 @@
  *	lock.  echo_init sets up + submits a recv; echo_handler handles
  *	RECV_COMPLETE -> send, SEND_COMPLETE -> recv, CLOSE_COMPLETE ->
  *	done.  A listener proc accepts and spawns one EchoConnection
- *	Isolate per accepted connection (round-robin across shards).
+ *	Isolate per accepted connection (round-robin across shards).  A
+ *	boot Isolate (spec.boot_type) starts that listener, because only
+ *	then is the runtime up: before it, xtc_tnt_spawn_on fails and
+ *	xtc_tnt_stop does nothing.
  *
  *	--self-test checks the server without a port: a boot Isolate
  *	(spec.boot_type) makes a socketpair, spawns an EchoConnection on
@@ -37,6 +40,7 @@
 #endif
 #include <errno.h>
 #include <getopt.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,6 +141,8 @@ static int            g_port = 0;
 static int            g_shards = 1;
 static int g_next_shard;
 static int g_shutdown;
+static pthread_t g_listen_thread;
+static int g_listening;         /* g_listen_thread was started */
 
 static void
 listener_proc(void *arg)
@@ -184,9 +190,47 @@ listener_proc(void *arg)
 }
 
 
+/* ---- The boot Isolate: start listening once the runtime is up ----- */
+
+#define BOOT_TYPE 1
+
+static void *listen_thread(void *arg);
+
+/*
+ * The runtime spawns one Isolate of spec.boot_type on shard 0 when it is
+ * up, and this is the first moment the program may hand it work.  Until
+ * xtc_tnt_run has built its shards, xtc_tnt_spawn_on fails and
+ * xtc_tnt_stop does nothing.  So the accept loop starts here and not in
+ * main (a connection accepted earlier could only be closed), and a
+ * SIGINT or SIGTERM that came during start-up, whose xtc_tnt_stop was
+ * lost, is acted on here.  The Isolate keeps no state and ends at once.
+ */
+static xtc_tnt_transition_t
+boot_init(void *self_raw, const void *args, size_t args_size)
+{
+	(void)self_raw;
+	(void)args;
+	(void)args_size;
+	if (xtc_atomic_load_i32(&g_shutdown, xtc_mo_seq_cst) ||
+	    pthread_create(&g_listen_thread, NULL, listen_thread, NULL) != 0)
+		xtc_tnt_stop();
+	else
+		g_listening = 1;
+	return XTC_TNT_TRANSITION_DONE;
+}
+
+/* Never called: boot_init ends the Isolate. */
+static xtc_tnt_transition_t
+boot_handler(void *self_raw, xtc_tnt_message_t *msg)
+{
+	(void)self_raw;
+	(void)msg;
+	return XTC_TNT_TRANSITION_DONE;
+}
+
 /* ---- --self-test: a client Isolate against one EchoConnection ----- */
 
-#define CHECK_TYPE 1
+#define CHECK_TYPE 2
 #define TAG_FINISH (XTC_TNT_USER_TAG_BASE + 1)
 
 static const char greeting[] = "hello, isolate";
@@ -284,6 +328,17 @@ static const xtc_tnt_type_t echo_types[] = {
 		.handler_fn = echo_handler,
 	},
 	{
+		.id = BOOT_TYPE,
+		.name = "Boot",
+		.slot_count = 1,
+		.stride = 1,            /* no state */
+		.working_memory_size = 0,
+		.mailbox_capacity = 1,
+		.budget_weight = 1,
+		.init_fn = boot_init,
+		.handler_fn = boot_handler,
+	},
+	{
 		.id = CHECK_TYPE,
 		.name = "SelfTestClient",
 		.slot_count = 1,
@@ -304,14 +359,8 @@ on_signal(int sig)
 	xtc_tnt_stop();
 }
 
-/* The listener runs on a raw loop spawned alongside the shards.  We
- * use a dedicated proc on shard 0's loop via a bootstrap task is
- * overkill; instead we set up the listener after the runtime is up by
- * spawning it from a side thread that calls into the running loops.
- * For this slice the listener is spawned as a plain proc on a separate
- * standalone loop driven by its own thread. */
-
-#include <pthread.h>
+/* The listener is a plain proc on a loop of its own, driven by its own
+ * thread.  boot_init starts the thread, once the runtime is up. */
 
 static xtc_loop_t *g_listen_loop = NULL;
 
@@ -431,7 +480,6 @@ main(int argc, char **argv)
 {
 	xtc_tnt_spec_t spec = XTC_TNT_SPEC_INIT;
 	xtc_tcp_opts_t topts = XTC_TCP_OPTS_INIT;
-	pthread_t lt;
 	int port = 7777, shards = 1, rc;
 
 	if ((rc = parse_args(argc, argv, &port, &shards)) != 0)
@@ -446,7 +494,7 @@ main(int argc, char **argv)
 		/* The client boots on shard 0 and spawns its own server. */
 		spec.name = "tnt-echo-self-test";
 		spec.types = echo_types;
-		spec.n_types = 2;
+		spec.n_types = 3;
 		spec.shard_count = 1;
 		spec.scratch_size = 4096;
 		spec.recv_buf_size = ECHO_BUFSZ;
@@ -475,29 +523,30 @@ main(int argc, char **argv)
 	    g_port, g_shards, g_shards == 1 ? "" : "s");
 	fflush(stderr);
 
-	/* Start the listener thread (its own loop). */
-	if (pthread_create(&lt, NULL, listen_thread, NULL) != 0) {
-		fprintf(stderr, "echo: failed to start listener\n");
-		return 1;
-	}
-
-	/* Boot the tnt runtime (blocks until xtc_tnt_stop). */
+	/* Boot the tnt runtime (blocks until xtc_tnt_stop).  The port is
+	 * already listening; connections wait in its backlog until
+	 * boot_init starts the accept loop. */
 	spec.name = "tnt-echo";
 	spec.types = echo_types;
-	spec.n_types = 1;
+	spec.n_types = 2;
 	spec.shard_count = g_shards;
 	spec.scratch_size = 65536;
 	spec.recv_buf_size = ECHO_BUFSZ;
-	spec.boot_type = -1;   /* echo has no boot isolate; the listener
-	                        * spawns connections via xtc_tnt_spawn_on */
+	spec.boot_type = BOOT_TYPE;
 
 	(void)xtc_tnt_run(&spec);
 
-	/* Shutdown. */
+	/* Shutdown.  A run that ended with no listener and no signal did
+	 * not start: the runtime failed to boot, or the listener thread. */
+	rc = !g_listening && !xtc_atomic_load_i32(&g_shutdown, xtc_mo_seq_cst);
 	xtc_atomic_store_i32(&g_shutdown, 1, xtc_mo_seq_cst);
-	if (g_listen_loop)
-		(void)xtc_loop_stop(g_listen_loop);
-	pthread_join(lt, NULL);
+	if (g_listening) {
+		if (g_listen_loop)
+			(void)xtc_loop_stop(g_listen_loop);
+		pthread_join(g_listen_thread, NULL);
+	}
 	close(g_listen_fd);
-	return 0;
+	if (rc)
+		fprintf(stderr, "echo: failed to start\n");
+	return rc;
 }

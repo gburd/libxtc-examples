@@ -94,6 +94,23 @@ A plain listener proc accepts connections and spawns one EchoConnection
 Isolate per connection (round-robin across shards) via
 `xtc_tnt_spawn_on`.
 
+**The listener starts from a boot Isolate, not from `main`.**  Until
+`xtc_tnt_run` has built its shards there is no runtime to hand work to:
+`xtc_tnt_spawn_on` fails, and `xtc_tnt_stop` does nothing.  `xtc_tnt_run`
+blocks, so `main` cannot do anything "after the runtime is up"; the
+place that can is the init of the Isolate named by `spec.boot_type`,
+which the runtime spawns on shard 0 once it is.  `boot_init` starts the
+listener thread there, and it also acts on a SIGINT or SIGTERM that
+arrived during start-up, whose `xtc_tnt_stop` in the signal handler was
+lost.  The port is bound earlier, in `main`, so a client that connects
+at once waits in the listen backlog instead of being refused.
+
+An earlier version started the listener in `main` before `xtc_tnt_run`.
+Measured 2026-12-26 on a 48-core x86-64 Linux host, 20 fresh starts on
+io_uring and 20 on epoll: it closed the first connection, made as soon
+as the port accepted, in 40 of 40, and ignored a SIGTERM sent at that
+moment in 40 of 40.  `make start-test` checks both.
+
 ## Architecture
 
 The decisive choice is to map a **Shard to one
@@ -208,6 +225,7 @@ Or build just the demo from this directory against an existing build:
 ```sh
 make              # build tnt_echo, linking ../../build_unix/libxtc.a
 make echo-test    # run the end-to-end TCP echo round-trip test
+make start-test   # first connection and SIGTERM while the server starts
 make clean
 ```
 
@@ -250,6 +268,7 @@ The entire surface is in `<xtc_tnt.h>`; see `man xtc_tnt`:
 | File | What |
 |---|---|
 | `echo.c` | the canonical TCP echo server (this example) |
+| `start_test.sh` | `make start-test`: the server's first moments |
 | `Makefile` | links `../../build_unix/libxtc.a` |
 
 The layer itself lives in the library: `src/orc/tnt.c`,
