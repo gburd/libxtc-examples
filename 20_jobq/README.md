@@ -51,9 +51,10 @@ can rerun it, add a print, and watch it fail again.
 Because a run takes no real time, a seed costs milliseconds: this
 harness runs 300 seeds of a four-loop service, each twice, with 1,408
 injected crashes and 466 network cuts per pass, in about a second.
-Hours of simulated failure fit in a `make check`.  FoundationDB built its database this way; TigerBeetle
-built its ledger this way.  libxtc runs its own test suite this way
-(`make check-dst`), and `xtc_sim.h` lets you do it to your program.
+Hours of simulated failure fit in a `make check`.  FoundationDB built
+its database this way; TigerBeetle built its ledger this way.  libxtc
+runs its own test suite this way (`make check-dst`), and `xtc_sim.h`
+lets you do it to your program.
 
 ## The service
 

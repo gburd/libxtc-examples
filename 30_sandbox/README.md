@@ -113,14 +113,15 @@ the engine (`abort()`).  A real engine's crash writes a core wherever
 the core limit allows one, which is when the early notice matters; the
 crashes these two programs make on purpose (the parser's, the
 renderer's, the engine's) first set the child's core limit to zero, so
-that running them leaves no core file behind.  The client waits for the next incarnation with
-`xtc_reg_whereis_wait`, passing the dead pid so it does not get the old
-one back, and the last page goes through.  Then an operator thread
-drains the service with `xtc_app_shutdown`: the body forwards
-`XTC_APP_SHUTDOWN_MSG` to the engine, the engine returns, and the drain
-report shows nothing forced and nothing surviving.  The supervisor's
-counters come from `xtc_app_supervisor` (`xtc_sup_n_children`,
-`_n_alive`, `_n_restarts`, `_alive`, `_child_restarts`).
+that running them leaves no core file behind.  The client waits for the
+next incarnation with `xtc_reg_whereis_wait`, passing the dead pid so
+it does not get the old one back, and the last page goes through.  Then
+an operator thread drains the service with `xtc_app_shutdown`: the body
+forwards `XTC_APP_SHUTDOWN_MSG` to the engine, the engine returns, and
+the drain report shows nothing forced and nothing surviving.  The
+supervisor's counters come from `xtc_app_supervisor`
+(`xtc_sup_n_children`, `_n_alive`, `_n_restarts`, `_alive`,
+`_child_restarts`).
 
 ## Design choices
 
