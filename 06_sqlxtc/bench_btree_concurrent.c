@@ -64,6 +64,7 @@
 #include "xtc_thread.h"
 #include "bufmgr.h"
 #include "btree.h"
+#include "t_tmp.h"
 
 #define PAGE_SZ    4096
 #define N_FRAMES   4096          /* large enough to hold the whole warm set */
@@ -229,7 +230,7 @@ int
 main(int argc, char **argv)
 {
 	bm_opts_t bo = BM_OPTS_DEFAULT;
-	char path[256] = "/tmp/sqlxtc-btree-bench-XXXXXX";
+	char path[256];
 	int fd, i;
 	long n = argc > 1 ? atol(argv[1]) : 50000;
 	long iters = argc > 2 ? atol(argv[2]) : 2000000;
@@ -264,6 +265,7 @@ main(int argc, char **argv)
 		    "1" : "0 and 1 alternating", build_cpu, numa, bo.huge);
 	}
 
+	t_tmpl(path, sizeof path, "sqlxtc-btree-bench");   /* under TMPDIR */
 	fd = mkstemp(path);
 	if (fd < 0) { perror("mkstemp"); return 1; }
 	close(fd);

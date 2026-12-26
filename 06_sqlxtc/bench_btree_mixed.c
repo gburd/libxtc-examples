@@ -37,6 +37,7 @@
 #include "xtc_proc.h"
 #include "bufmgr.h"
 #include "btree.h"
+#include "t_tmp.h"
 
 #define NB 48          /* log2 ns buckets */
 
@@ -156,7 +157,7 @@ int
 main(int argc, char **argv)
 {
 	bm_opts_t bo = BM_OPTS_DEFAULT;
-	char path[256] = "/tmp/sqlxtc-btmix-XXXXXX";
+	char path[256];
 	long keys = argc > 1 ? atol(argv[1]) : 200000;
 	int secs = argc > 2 ? atoi(argv[2]) : 5;
 	int L = argc > 3 ? atoi(argv[3]) : 4;
@@ -170,6 +171,7 @@ main(int argc, char **argv)
 	double dt;
 
 	g_keys = keys;
+	t_tmpl(path, sizeof path, "sqlxtc-btmix");         /* under TMPDIR */
 	fd = mkstemp(path);
 	if (fd < 0) { perror("mkstemp"); return 1; }
 	close(fd);
