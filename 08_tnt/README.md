@@ -15,9 +15,12 @@ The implementation lives in the library:
 - `man/man3/xtc_tnt.3` -- the manual page.
 
 It reproduces the developer experience of [Tina](https://github.com/pmbanugo/tina)
-(Odin) on libxtc's machinery, at ~hundreds of bytes per Isolate (a dense
-typed arena struct) rather than ~4 KiB per stackful fiber -- only the
-shard is a fiber.  The design is in `man xtc_tnt` and the
+(Odin) on libxtc's machinery.  An Isolate's own state is a struct in a
+dense typed arena, tens to hundreds of bytes, and only the shard is a
+long-lived fiber.  An Isolate that is waiting for I/O also holds a
+courier fiber for that operation, so a connection parked in a recv
+costs about what a proc per connection does (measured below, under
+"How I/O works on libxtc").  The design is in `man xtc_tnt` and the
 documentation site's Isolate layer section.
 
 This directory, `examples/08_tnt/`, is now just the **canonical demo**:
@@ -133,6 +136,15 @@ courier is the shard's I/O mechanism -- not an Isolate.  The Isolate
 stays a stackless arena struct; only the courier (bounded by the number
 of outstanding ops) carries a stack.  This uses purely public libxtc
 APIs (`xtc_proc_*`, `xtc_io_*`, `xtc_net_*`).
+
+An Isolate with an operation outstanding therefore holds one courier,
+and an idle echo connection always has one: its recv.  Measured
+2026-12-25 on a 2-socket 112-core x86-64 Linux host, libxtc 2026.12.25
+on io_uring, one shard: the server's resident memory grows by 6.8 KiB
+per idle connection (4.9 MiB with none, 31.4 MiB with 4,000; the same
+slope at 500, 1,000, and 2,000).  `09_pgmock`, which spawns a proc per
+connection, measures 6.6 KiB.  An Isolate waiting for a message, with
+no I/O and no timer outstanding, holds no courier.
 
 ## What maps from Tina
 
