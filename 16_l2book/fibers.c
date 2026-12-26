@@ -704,6 +704,11 @@ sse_stream(int fd, int sym)
 			break;
 		if (n > 0 && write_full(fd, line, (size_t)n) != 0)
 			break;
+		/* As in md_fiber: a busy symbol always has an update waiting,
+		 * and a fiber that never parks keeps the sessions on its loop
+		 * from running at all.  Give them the loop once an update. */
+		if (rc == XTC_OK)
+			xtc_yield();
 		if (now - last_stats > 1000LL * 1000 * 1000) {
 			static char js[16384];
 			size_t k = stats_json(js, sizeof js);
