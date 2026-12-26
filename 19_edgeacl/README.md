@@ -151,10 +151,10 @@ fix.
 
 To time the lookups, give the program more loops (1 to 16; past four it
 runs two sessions per loop) and more lookups per session per feed
-update (at least 64); `-v` then prints the rate.  Every lookup is still
-checked against the snapshots, so this is the rate of checked lookups:
-the floor lookup in its RCU read-side is about 70% of each one, the
-check and the address generator the rest.
+update (64 to 1,000,000); `-v` then prints the rate.  Every lookup is
+still checked against the snapshots, so this is the rate of checked
+lookups: the floor lookup in its RCU read-side is about 70% of each
+one, the check and the address generator the rest.
 
 Measured 2026-12-25 on a 2-socket 112-core x86-64 Linux host, turbo
 off, libxtc 2026.12.25, `./edgeacl -v LOOPS 200000` with a core per

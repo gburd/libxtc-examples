@@ -52,6 +52,7 @@
  * Uses only the public xtc_* API (this is a consumer program).
  */
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +76,7 @@
 #define MAX_RANGES 128
 #define FEED_POLL_NS (50LL * 1000) /* the feed's wait between checks */
 #define OVERLAP 64                 /* lookups per session per update */
+#define MAX_OVERLAP 1000000L       /* argv's limit: tens of seconds a loop */
 #define RECLAIM_EVERY 8            /* xtc_rcu_synchronize cadence */
 #define BATCH 32                   /* lookups between yields */
 
@@ -598,7 +600,7 @@ session_proc(void *arg)
 	(void)xtc_cfg_session_bind(NULL);
 }
 
-/* Wait until every session has made OVERLAP more lookups, so each
+/* Wait until every session has made `overlap` more lookups, so each
  * table version is read by every loop however the OS schedules the
  * loops' threads. */
 static void
@@ -856,21 +858,43 @@ teardown(void)
 	(void)xtc_cfg_unregister("edge.unknown");
 }
 
+/* A decimal in [lo, hi], or -1.  atoi would read "4x" as 4. */
+static long
+parse_range(const char *s, long lo, long hi)
+{
+	char *end;
+	long v;
+
+	errno = 0;
+	v = strtol(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi)
+		return -1;
+	return v;
+}
+
 int
 main(int argc, char **argv)
 {
 	xtc_exec_t *exec = NULL;
 	int i, verbose = 0, arg = 1;
+	long v;
 
 	if (argc > arg && strcmp(argv[arg], "-v") == 0) {
 		verbose = 1;
 		arg++;
 	}
-	/* To time the lookups: more loops, and more lookups per update. */
-	if (argc > arg && atoi(argv[arg]) >= 1 && atoi(argv[arg]) <= MAX_LOOPS)
-		n_loops = atoi(argv[arg++]);
-	if (argc > arg && atol(argv[arg]) >= OVERLAP)
-		overlap = atol(argv[arg++]);
+	/* To time the lookups: more loops, and more lookups per update.
+	 * By position: the first is LOOPS, the second LOOKUPS, and one
+	 * that is not a number in its range is left for the usage below. */
+	if (argc > arg && (v = parse_range(argv[arg], 1, MAX_LOOPS)) >= 0) {
+		n_loops = (int)v;
+		arg++;
+		if (argc > arg &&
+		    (v = parse_range(argv[arg], OVERLAP, MAX_OVERLAP)) >= 0) {
+			overlap = v;
+			arg++;
+		}
+	}
 	if (argc > arg) {
 		printf(
 		    "usage: %s [-v] [LOOPS [LOOKUPS]]\n"
@@ -879,9 +903,10 @@ main(int argc, char **argv)
 		    "with per-session settings (xtc_cfg); exits 0 iff every "
 		    "answer matches the table.  -v prints lookup counts and "
 		    "the rate.  LOOPS is 1..%d (two sessions per loop past "
-		    "four); LOOKUPS, at least %d, is how many each session "
-		    "makes per feed update.\n",
-		    argv[0], N_SESSIONS, N_LOOPS, MAX_LOOPS, OVERLAP);
+		    "four); LOOKUPS, %d..%ld, is how many each session makes "
+		    "per feed update.\n",
+		    argv[0], N_SESSIONS, N_LOOPS, MAX_LOOPS, OVERLAP,
+		    MAX_OVERLAP);
 		return strcmp(argv[arg], "--help") == 0 ? 0 : 2;
 	}
 	if (n_loops > N_LOOPS)

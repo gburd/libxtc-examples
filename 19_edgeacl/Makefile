@@ -23,8 +23,10 @@ test: edgeacl
 	./edgeacl -v 6 640 > edgeacl.out
 	grep -q '^edgeacl: 6 loops, 12 sessions' edgeacl.out
 	grep -q 'million a second' edgeacl.out
-	@if ./edgeacl 17 >/dev/null 2>&1; then exit 1; fi
-	@if ./edgeacl 4 63 >/dev/null 2>&1; then exit 1; fi
+	@for a in 17 64 200000 4x '4 63' '4 640x' '4 1000001'; do \
+		./edgeacl $$a >/dev/null 2>&1; \
+		[ $$? = 2 ] || { echo "edgeacl $$a: not refused"; exit 1; }; \
+	done
 	@rm -f edgeacl.out
 
 clean:
