@@ -10,7 +10,8 @@
 # The server's port accepts before its tnt runtime is up.  Two things
 # must still work in that window, and each is tried on N fresh starts:
 #
-#   1. the first connection, made the moment the port accepts, is echoed;
+#   1. the first connection, made the moment the port accepts, is
+#      echoed, and the server then stops on SIGTERM with exit status 0;
 #   2. a SIGTERM sent the moment the port accepts stops the server, with
 #      exit status 0.
 #
@@ -20,7 +21,9 @@
 # (xtc_tnt_stop does nothing until then, so the server ran until killed).
 #
 # Every wait here is bounded.  A server that does not exit within five
-# seconds is killed and counted as a failure.  Uses only bash (/dev/tcp).
+# seconds is killed and counted as a failure, and so is one that exits
+# with any status but 0; its stderr is then shown.  Uses only bash
+# (/dev/tcp).
 
 set -u
 
@@ -28,6 +31,10 @@ SERVER="${1:-./tnt_echo}"
 PORT="${TNT_ECHO_PORT:-17777}"
 N="${TNT_START_RUNS:-20}"
 pid=0
+
+# The stderr of the server now running, shown if it does not stop cleanly.
+log=$(mktemp "${TMPDIR:-/tmp}/tnt-start.XXXXXX") || exit 1
+trap 'rm -f "$log"' EXIT
 
 # Wait up to five seconds for the server to exit; kill it if it does not.
 stopped() {
@@ -40,10 +47,20 @@ stopped() {
 	return 1
 }
 
+# The server, sent a SIGTERM, exits within five seconds with status 0.
+# If it does not, show what it wrote to stderr.
+stopped_cleanly() {
+	if stopped && wait "$pid"; then
+		return 0
+	fi
+	cat "$log" >&2
+	return 1
+}
+
 # Start a server and connect fd 9 to it the moment its port accepts.
 start() {
 	local end=$((SECONDS + 5))
-	"$SERVER" "$PORT" 2 2>/dev/null &
+	"$SERVER" "$PORT" 2 2>"$log" &
 	pid=$!
 	while [ "$SECONDS" -le "$end" ]; do
 		{ exec 9<>"/dev/tcp/127.0.0.1/$PORT"; } 2>/dev/null && return 0
@@ -68,21 +85,18 @@ for _ in $(seq "$N"); do
 	fi
 	exec 9<&- 9>&-
 	kill -TERM "$pid" 2>/dev/null
-	stopped || hung=$((hung + 1))
-	wait "$pid" 2>/dev/null
+	stopped_cleanly || hung=$((hung + 1))
 done
 echo "first connection: $((N - lost)) of $N echoed"
 
 unstopped=0
 for _ in $(seq "$N"); do
-	if ! start; then
-		unstopped=$((unstopped + 1))
-	fi
+	ok=1
+	start || ok=0
 	kill -TERM "$pid" 2>/dev/null
 	exec 9<&- 9>&-
-	if ! stopped || ! wait "$pid"; then
-		unstopped=$((unstopped + 1))
-	fi
+	stopped_cleanly || ok=0
+	[ "$ok" -eq 1 ] || unstopped=$((unstopped + 1))
 done
 echo "SIGTERM during start-up: $((N - unstopped)) of $N stopped cleanly"
 
@@ -90,6 +104,6 @@ if [ "$lost" -eq 0 ] && [ "$hung" -eq 0 ] && [ "$unstopped" -eq 0 ]; then
 	echo "PASS: tnt echo start-up"
 	exit 0
 fi
-echo "FAIL: tnt echo start-up ($lost lost, $hung did not stop after serving," \
-    "$unstopped did not stop during start-up)"
+echo "FAIL: tnt echo start-up ($lost lost, $hung did not stop cleanly" \
+    "after serving, $unstopped did not stop cleanly during start-up)"
 exit 1
