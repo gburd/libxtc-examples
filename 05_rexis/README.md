@@ -246,7 +246,7 @@ us, p999 796 us.
 
 ### Measured
 
-2026-12, libxtc `6432432d`, examples `8e7d34d`, on a 2-socket 112-core
+2026-12, libxtc `6432432d`, examples `308e14f`, on a 2-socket 112-core
 x86-64 Linux host, turbo off (SMT off, the performance governor, idle
 states off on the cores used), loopback, the io_uring backend.  The
 server had one core (N for `--loops=N`) and memtier_benchmark 2.2.2
