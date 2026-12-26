@@ -57,7 +57,12 @@
 
 enum { REQ_PRODUCE = 1, REQ_FETCH = 2, REQ_SHUTDOWN = 3, REQ_FETCH_CONT = 4 };
 
-#define PART_BATCH       64                 /* requests per group commit */
+/* The most PRODUCEs one fdatasync acks.  A connection has one request in
+ * flight, so this is also the most producers a partition serves at one
+ * sync each: with more, a produce waits for more than one.  A batch's
+ * replies and reply addresses live on the partition proc's stack, about
+ * 80 bytes a request: 20 KiB of the default 64 KiB at this size. */
+#define PART_BATCH       256
 #define GATHER_MAX_NS    (2LL * 1000 * 1000) /* cap on the gather window */
 #define FETCH_SLICE      (1u * 1024u * 1024u)
 #define FETCH_DEFAULT    65536u
@@ -1385,9 +1390,9 @@ durable_client(void *arg)
 		goto done;
 	}
 
-	/* (b) group commit: 64 produces queued together share syncs. */
+	/* (b) group commit: 200 produces queued together share syncs. */
 	s0 = xtc_atomic_load_i32(&g_syncs, xtc_mo_seq_cst);
-	for (i = 1; i <= 64; i++) {
+	for (i = 1; i <= 200; i++) {
 		uint8_t rec[16];
 		kaka_put_u32(v, (uint32_t)i);
 		if (st_send_produce(st->part, (uint32_t)i + 1, rec,
@@ -1395,11 +1400,11 @@ durable_client(void *arg)
 			st->result = 3; goto done;
 		}
 	}
-	for (i = 1; i <= 64; i++)
+	for (i = 1; i <= 200; i++)
 		if (await_reply((uint32_t)i + 1, &rep, sizeof rep) != 0 ||
 		    !rep.ok) { st->result = 4; goto done; }
 	st->a = xtc_atomic_load_i32(&g_syncs, xtc_mo_seq_cst) - s0;
-	if (st->a < 1 || st->a >= 64) { st->result = 5; goto done; }
+	if (st->a < 1 || st->a > 2) { st->result = 5; goto done; }
 
 	/* (c) a failed sync fails the produce and every later one. */
 	xtc_atomic_store_i32(&g_sync_fail, 1, xtc_mo_seq_cst);
@@ -1412,7 +1417,7 @@ durable_client(void *arg)
 	/* Records synced before the failure are still served; the
 	 * unsynced one is not exposed. */
 	if (st_fetch(st->part, 102, 0, 65536, &rep) != 0 || !rep.ok ||
-	    st_count(&rep, 0, 1) != 65) { st->result = 8; goto done; }
+	    st_count(&rep, 0, 1) != 201) { st->result = 8; goto done; }
 	free(rep.records);
 done:
 	st_shutdown(st->part);
@@ -1431,7 +1436,7 @@ broker_durable_selftest(const char *dir)
 	plog_set_sync_hook(NULL);
 	broker_set_log_dir(NULL);
 	if (rc == 0)
-		printf("       (64 queued produces took %d fdatasync(s))\n", st.a);
+		printf("       (200 queued produces took %d fdatasync(s))\n", st.a);
 	return rc;
 }
 

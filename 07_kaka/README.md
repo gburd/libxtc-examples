@@ -213,7 +213,7 @@ Built and tested (`make test`, in-process, no daemon):
     them through a real xtc loop: PRODUCE/FETCH, the credit window
     (peak in-flight <= 4), metrics and the memory budget (over-cap
     PRODUCE answered with a MEMORY error, nothing stored), group commit
-    (64 queued produces, one fdatasync), fail-stop after an fsync error,
+    (200 queued produces, one fdatasync), fail-stop after an fsync error,
     the budget tracking live RAM rather than lifetime bytes, and a
     request that outlives its connection's timeout (it owns its payload).
   * `group.c` -- the offset coordinator; `test_group` covers commit /
