@@ -385,6 +385,11 @@ session_drain(struct session *s, int64_t wait_ns)
  * the client sent after the cancel-all.  A copy that turns out not to have
  * been needed is harmless: a ring is first in, first out, so it is done
  * before any command that is sent once this returns.
+ *
+ * NB: a book that stopped after it had started would hold the session
+ * here until the venue stops, since the shard drops what is sent to it
+ * without a word.  None does: book_handler() never crashes or stops its
+ * Isolate.
  */
 static int
 cancel_all(struct session *s)
@@ -402,7 +407,7 @@ cancel_all(struct session *s)
 		int64_t until, left;
 		c.t_ingress = venue_now_ns();
 		for (i = 0; i < venue_nsyms(); i++)
-			/* A book that is gone took its orders with it. */
+			/* A book that never started has no orders. */
 			if ((s->unconfirmed >> i & 1) != 0 &&
 			    venue_to_book(i, VT_CANCEL_ALL, &c) ==
 			    XTC_TNT_SEND_STALE_HANDLE)
@@ -509,12 +514,14 @@ session_fiber(void *arg)
 	}
 out:
 	/* Cancel on disconnect.  The number is free once no book holds an
-	 * order of its last holder's. */
+	 * order of its last holder's.  A book that is behind can take a
+	 * while to say so, and the client need not hold a descriptor here
+	 * until then. */
+	xtc_net_close(fd);
 	s.fd = -1;
 	if (s.account != 0 && cancel_all(&s) == 0)
 		xtc_atomic_store_i32(&g_acct_used[s.account], 0,
 		    xtc_mo_seq_cst);
-	xtc_net_close(fd);
 }
 
 /* ---- market-data subscriber fiber (binary, port md_port) ------------ */
