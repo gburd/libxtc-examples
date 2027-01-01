@@ -355,6 +355,20 @@ order_from_cmd(const struct venue_cmd *c, book_order_t *o)
 	o->oco = c->aux ? venue_id(c->account, c->aux) : 0;
 }
 
+/* Tell the session that the book has done its cancel-all number seq.  Lost
+ * if the session's mailbox is full: it asks again. */
+static void
+confirm_cancel_all(const book_iso_t *bi, const struct venue_cmd *c,
+    uint64_t seq)
+{
+	struct venue_report r;
+	memset(&r, 0, sizeof r);
+	r.kind = VENUE_RP_CANCEL_ALL_DONE;
+	r.symbol = (uint16_t)bi->sym;
+	r.seq = seq;
+	(void)xtc_send(c->reply, &r, sizeof r);
+}
+
 static xtc_tnt_transition_t
 book_handler(void *self, xtc_tnt_message_t *msg)
 {
@@ -378,13 +392,16 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	}
 	if (msg->tag < VT_ORDER || msg->tag > VT_UNSUBSCRIBE)
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
-	/* The self-test loses cancel-alls here, as a full mailbox does. */
+	fa.c = c = xtc_tnt_payload_as(const struct venue_cmd, msg);
+	/* The self-test loses cancel-alls here, as a full mailbox does.  The
+	 * session gets a second answer to the one before it instead, which a
+	 * slow book can send that late. */
 	if (msg->tag == VT_CANCEL_ALL &&
 	    xtc_inject_has_attachment("l2book.cancel_all.lost")) {
+		confirm_cancel_all(bi, c, c->aux - 1);
 		xtc_inject_trigger("l2book.cancel_all.lost");
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 	}
-	fa.c = c = xtc_tnt_payload_as(const struct venue_cmd, msg);
 	t0 = venue_now_ns();
 	if (c->t_ingress && t0 >= c->t_ingress)
 		hist_record(&s->stats.queue, t0 - c->t_ingress);
@@ -437,15 +454,8 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	bi->commands++;
 	dispatch_events(bi, &out, c, t1);
 	publish_top(bi);
-	if (msg->tag == VT_CANCEL_ALL && c->aux != 0) {
-		struct venue_report r;
-		memset(&r, 0, sizeof r);
-		r.kind = VENUE_RP_CANCEL_ALL_DONE;
-		r.symbol = (uint16_t)bi->sym;
-		r.seq = c->aux;
-		/* Lost if the session's mailbox is full: it asks again. */
-		(void)xtc_send(c->reply, &r, sizeof r);
-	}
+	if (msg->tag == VT_CANCEL_ALL)
+		confirm_cancel_all(bi, c, c->aux);
 	return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 }
 

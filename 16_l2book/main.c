@@ -735,7 +735,8 @@ self_test(void *arg)
 	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
 	T(expect_n(a, 'D', 2048) == 0);
 	/* A cancel-all that the books lose is sent again, and a later
-	 * order waits for it: the cancel's report comes first. */
+	 * order waits for it: the cancel's report comes first.  A late
+	 * answer to an earlier one does not stand for it. */
 	T(order(a, 40000, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 5) == 0);
 	T(expect(a, 'A', 40000, rec) > 0);
 	T(lose_cancel_alls() == XTC_OK);
