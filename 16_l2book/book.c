@@ -898,17 +898,23 @@ stop_before(const book_t *b, int s, uint32_t a, uint32_t c)
 	return 0;	/* equal triggers keep arrival order */
 }
 
+/* Put stop ix in order, where entry i is free and those before it are
+ * sorted. */
 static void
-stop_insert(book_t *b, int s, uint32_t ix)
+stop_sift(book_t *b, int s, uint32_t i, uint32_t ix)
 {
-	uint32_t n = b->n_stops[s], i = n;
 	uint32_t *a = b->stops[s];
 	while (i > 0 && stop_before(b, s, ix, a[i - 1])) {
 		a[i] = a[i - 1];
 		i--;
 	}
 	a[i] = ix;
-	b->n_stops[s] = n + 1;
+}
+
+static void
+stop_insert(book_t *b, int s, uint32_t ix)
+{
+	stop_sift(b, s, b->n_stops[s]++, ix);
 }
 
 static void
@@ -925,9 +931,6 @@ stop_remove(book_t *b, int s, uint32_t ix)
 }
 
 /* ---- removal ------------------------------------------------------- */
-
-static void cancel_ix(book_t *b, uint32_t ix, uint8_t reason,
-    book_out_t *out);
 
 /* Take a resting order out of the book (not a stop). */
 static void
@@ -946,32 +949,40 @@ release(book_t *b, uint32_t ix)
 	pool_put(b, ix);
 }
 
-/* An OCO partner of a filled or cancelled order is cancelled. */
-static void
-oco_kill(book_t *b, uint64_t partner, book_out_t *out)
+/* The live order with this id, or BOOK_NONE. */
+static uint32_t
+live_ix(const book_t *b, uint64_t id)
 {
-	uint32_t px;
-	if (partner == 0)
-		return;
-	px = map_get(b, partner);
-	if (px != BOOK_NONE && b->pool[px].live)
-		cancel_ix(b, px, BOOK_R_OCO, out);
+	uint32_t ix = id != 0 ? map_get(b, id) : BOOK_NONE;
+	return ix != BOOK_NONE && b->pool[ix].live ? ix : BOOK_NONE;
 }
 
+/* Cancel order ix, then its OCO partner, that one's partner, and so on.
+ * A client can make the chain as long as the book is large. */
 static void
 cancel_ix(book_t *b, uint32_t ix, uint8_t reason, book_out_t *out)
 {
-	book_slot_t *o = &b->pool[ix];
-	uint64_t partner = o->oco;
+	while (ix != BOOK_NONE) {
+		book_slot_t *o = &b->pool[ix];
+		uint64_t partner = o->oco;
 
-	if (o->live == 1)
-		rest_remove(b, ix, out);
-	else if (o->live == 2)
-		stop_remove(b, o->side, ix);
-	o->live = 0;
-	emit_order(b, out, BOOK_EV_CANCELED, o, reason);
-	release(b, ix);
-	oco_kill(b, partner, out);
+		if (o->live == 1)
+			rest_remove(b, ix, out);
+		else if (o->live == 2)
+			stop_remove(b, o->side, ix);
+		o->live = 0;
+		emit_order(b, out, BOOK_EV_CANCELED, o, reason);
+		release(b, ix);
+		ix = live_ix(b, partner);
+		reason = BOOK_R_OCO;
+	}
+}
+
+/* An OCO partner of a filled order is cancelled. */
+static void
+oco_kill(book_t *b, uint64_t partner, book_out_t *out)
+{
+	cancel_ix(b, live_ix(b, partner), BOOK_R_OCO, out);
 }
 
 /* ---- band / circuit breaker ---------------------------------------- */
@@ -1208,9 +1219,10 @@ peg_price(const book_t *b, const book_order_t *o)
 	return ref + o->peg_offset * b->cfg.tick;
 }
 
-/* Enter a limit order that has a price (rest the remainder). */
+/* Enter a limit order that has a price (rest the remainder).  The caller
+ * fires the stops its trades crossed (trigger_stops). */
 static void
-enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
+place_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
     book_out_t *out)
 {
 	int64_t leaves = o->qty;
@@ -1263,10 +1275,10 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 		e->qty = leaves;
 		e->account = o->account;
 		e->reason = BOOK_R_SELF_TRADE;
-		goto done;
+		return;
 	}
 	if (leaves == 0)
-		goto done;
+		return;
 	if (o->tif == BOOK_IOC || o->tif == BOOK_FOK) {
 		book_event_t *e = emit(b, out, BOOK_EV_CANCELED);
 		e->side = o->side;
@@ -1275,14 +1287,14 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 		e->qty = leaves;
 		e->account = o->account;
 		e->reason = BOOK_R_IOC;
-		goto done;
+		return;
 	}
 	ix = pool_get(b);
 	if (ix == BOOK_NONE || map_put(b, o->id, ix) != 0) {
 		if (ix != BOOK_NONE)
 			pool_put(b, ix);
 		emit_reject(b, out, o, BOOK_R_FULL);
-		goto done;
+		return;
 	}
 	s = &b->pool[ix];
 	s->id = o->id;
@@ -1303,7 +1315,13 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 	level_push(b, o->side, li, ix);
 	emit_order(b, out, BOOK_EV_ACCEPTED, s, BOOK_R_NONE);
 	emit_level(b, out, o->side, li);
-done:
+}
+
+static void
+enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
+    book_out_t *out)
+{
+	place_limit(b, o, price, now_ns, out);
 	if (b->trades && b->phase == BOOK_CONTINUOUS)
 		trigger_stops(b, now_ns, out);
 }
@@ -1344,9 +1362,14 @@ enter_market(book_t *b, const book_order_t *o, int64_t now_ns,
 static void
 enter_stop(book_t *b, const book_order_t *o, book_out_t *out)
 {
-	uint32_t ix = pool_get(b);
+	uint32_t ix;
 	book_slot_t *s;
 
+	if (b->n_stops[0] + b->n_stops[1] >= BOOK_MAX_STOPS) {
+		emit_reject(b, out, o, BOOK_R_FULL);
+		return;
+	}
+	ix = pool_get(b);
 	if (ix == BOOK_NONE || map_put(b, o->id, ix) != 0) {
 		if (ix != BOOK_NONE)
 			pool_put(b, ix);
@@ -1381,12 +1404,11 @@ enter_stop(book_t *b, const book_order_t *o, book_out_t *out)
 
 /* Fire every stop the last trade crossed, repeatedly (a triggered stop
  * can print a trade that triggers the next).  Trailing stops follow the
- * price first. */
+ * price first.  Each pass but the last fires a stop, and none is made
+ * here, so there are at most BOOK_MAX_STOPS + 1. */
 static void
 trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 {
-	int guard = 0;
-
 	if (b->last_price == BOOK_NO_PRICE)
 		return;
 	for (;;) {
@@ -1394,7 +1416,8 @@ trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 		int64_t lp = b->last_price;
 
 		/* Trailing: a buy stop's trigger falls with the price, a sell
-		 * stop's rises; re-sort by re-inserting what moved. */
+		 * stop's rises.  Either way it moves towards the front, so
+		 * each one is put in order among those before it. */
 		for (s = 0; s < 2; s++) {
 			uint32_t i;
 			for (i = 0; i < b->n_stops[s]; i++) {
@@ -1405,10 +1428,8 @@ trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 				t = s == BOOK_BUY ? lp + o->trail : lp - o->trail;
 				if ((s == BOOK_BUY && t < o->stop) ||
 				    (s == BOOK_SELL && t > o->stop)) {
-					uint32_t ix = b->stops[s][i];
-					stop_remove(b, s, ix);
 					o->stop = t;
-					stop_insert(b, s, ix);
+					stop_sift(b, s, i, b->stops[s][i]);
 				}
 			}
 		}
@@ -1448,7 +1469,7 @@ trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 					oco_kill(b, partner, out);
 				}
 				if (no.type == BOOK_LIMIT)
-					enter_limit(b, &no, no.price, now_ns, out);
+					place_limit(b, &no, no.price, now_ns, out);
 				else if (side_best(b, !no.side) != BOOK_NONE) {
 					int killed;
 					int64_t l = match(b, &no, 0, 1, no.qty,
@@ -1474,7 +1495,7 @@ trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 					break;	/* re-scan with the new price */
 			}
 		}
-		if (!fired || ++guard > 64)
+		if (!fired)
 			return;
 	}
 }
