@@ -48,7 +48,7 @@ enum {
 	VT_CANCEL,
 	VT_REDUCE,
 	VT_REPLACE,
-	VT_CANCEL_ALL,				/* aux: its number, or 0 */
+	VT_CANCEL_ALL,				/* aux: its number */
 	VT_PHASE,
 	VT_SUBSCRIBE,				/* a fiber wants market data */
 	VT_UNSUBSCRIBE,
