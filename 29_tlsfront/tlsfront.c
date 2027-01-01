@@ -75,6 +75,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 
@@ -604,8 +605,8 @@ out:
 	xtc_free(c);
 }
 
-/* The listener: accept until the driver closes the listening socket,
- * one conn proc per connection. */
+/* The listener: accept until the driver wakes it, one conn proc per
+ * connection. */
 struct listener {
 	struct front *f;
 	int fd;
@@ -631,8 +632,16 @@ listen_proc(void *arg)
 				return; /* the driver is done */
 			continue;
 		}
-		if (rc != XTC_OK)
-			return;
+		if (rc == XTC_E_INVAL)
+			return; /* not a listening socket */
+		if (rc != XTC_OK) {
+			/* Out of descriptors or memory: the connection stays
+			 * in the backlog.  Wait for one to close, and try
+			 * again.  (A wake that comes meanwhile is kept for the
+			 * wait above.) */
+			(void)xtc_proc_sleep(10LL * 1000 * 1000);
+			continue;
+		}
 		if ((c = xtc_calloc(1, sizeof *c)) == NULL) {
 			xtc_net_close(fd);
 			continue;
@@ -911,6 +920,38 @@ mixed(struct front *f)
 	    "TLS on mixed");
 }
 
+/* Put the descriptor limit back, after the listener has met it. */
+static void
+limit_back_proc(void *arg)
+{
+	(void)xtc_proc_sleep(50 * MS);
+	(void)setrlimit(RLIMIT_NOFILE, arg);
+}
+
+/* A client while the process has one descriptor left: the client's end
+ * of the connection takes it, so the listener cannot accept the other.
+ * It must try again, and serve the client once it can. */
+static void
+out_of_fds(struct front *f)
+{
+	static struct rlimit was; /* limit_back_proc may outlast this call */
+	struct rlimit one;
+	int fd = dup(f->listen_fd); /* the lowest free number */
+
+	if (fd < 0 || getrlimit(RLIMIT_NOFILE, &was) != 0 ||
+	    xtc_proc_spawn(f->loop, limit_back_proc, &was, NULL, NULL) !=
+	    XTC_OK) {
+		failures++;
+		return;
+	}
+	(void)close(fd);
+	one = was;
+	one.rlim_cur = (rlim_t)fd + 1;
+	check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
+	check(client(f, "front.test", ID_NONE) == XTC_OK,
+	    "served after the listener ran out of descriptors");
+}
+
 /* Run the scenarios one at a time, then stop the listeners. */
 static void
 driver_proc(void *arg)
@@ -937,6 +978,7 @@ driver_proc(void *arg)
 	check(f->dropped == 1, "the stalled handshake was dropped");
 	resumption(r);
 	mixed(f);
+	out_of_fds(f);
 	(void)xtc_proc_wake(r->listener[0]);
 	(void)xtc_proc_wake(r->listener[1]);
 	(void)xtc_proc_wake(r->listener[2]);

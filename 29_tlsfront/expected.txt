@@ -17,4 +17,5 @@ server: mixed port served plaintext
 client plaintext on the mixed port: reply 200 plaintext
 server: mixed port served TLS
 client TLS on the mixed port: reply 200 tls
+client front.test: certificate CN=front.test, line/1, reply 200 front.test caller=-
 OK

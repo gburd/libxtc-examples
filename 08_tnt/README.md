@@ -113,6 +113,13 @@ does not depend on what becomes of a request made before the system
 was up.  `make start-test` checks both: the first connection is
 echoed, and a SIGTERM during start-up stops the server.
 
+**Out of descriptors.**  An accept that fails for want of a descriptor
+leaves the connection in the backlog, so the listening socket stays
+readable and a wait for it returns at once.  The listener sleeps 10 ms
+before it tries again; without that it uses all of a CPU until some
+connection closes.  `make start-test` holds 60 connections against a
+server that may have 40 descriptors.
+
 **Shutdown.**  On SIGINT or SIGTERM the handler sets a flag and calls
 `xtc_tnt_stop`; `xtc_tnt_run` returns, and `main` joins the listener's
 thread.  The listener's loop belongs to that thread, which makes it,
@@ -235,7 +242,7 @@ Or build just the demo from this directory against an existing build:
 ```sh
 make              # build tnt_echo, linking ../../build_unix/libxtc.a
 make echo-test    # run the end-to-end TCP echo round-trip test
-make start-test   # first connection and SIGTERM while the server starts
+make start-test   # first connection and SIGTERM at start-up; the descriptor limit
 make clean
 ```
 
@@ -278,7 +285,7 @@ The entire surface is in `<xtc_tnt.h>`; see `man xtc_tnt`:
 | File | What |
 |---|---|
 | `echo.c` | the canonical TCP echo server (this example) |
-| `start_test.sh` | `make start-test`: the server's first moments |
+| `start_test.sh` | `make start-test`: the server's first moments, and its descriptor limit |
 | `Makefile` | links `../../build_unix/libxtc.a` |
 
 The layer itself lives in the library: `src/orc/tnt.c`,

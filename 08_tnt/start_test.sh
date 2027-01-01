@@ -7,6 +7,9 @@
 #
 #   usage: start_test.sh [SERVER]        (default ./tnt_echo)
 #
+# Then, once, the server at its descriptor limit: with more connections
+# than it can accept it must wait for one to close, not spin.
+#
 # The server's port accepts before its tnt runtime is up.  Two things
 # must still work in that window, and each is tried on N fresh starts:
 #
@@ -115,10 +118,52 @@ for _ in $(seq "$N"); do
 done
 echo "SIGTERM during start-up: $((N - unstopped)) of $N stopped cleanly"
 
-if [ "$lost" -eq 0 ] && [ "$hung" -eq 0 ] && [ "$unstopped" -eq 0 ]; then
+# Set cpu to the CPU seconds used by this shell's finished children.
+# (times counts for the shell it runs in, so it cannot be in a pipe.)
+child_cpu() {
+	times >"$log"
+	cpu=$(awk 'NR == 2 { gsub(/[ms]/, " "); print $1*60 + $2 + $3*60 + $4 }' \
+	    "$log")
+}
+
+# 60 connections to a server that may have 40 descriptors, held for 2 s.
+# One that retries accept without a pause uses all of a CPU meanwhile.
+limit=$(ulimit -Sn)
+ulimit -Sn 40
+start || echo "the server did not start with 40 descriptors" >&2
+ulimit -Sn "$limit"
+held=()
+for _ in $(seq 60); do
+	{ exec {fd}<>"/dev/tcp/127.0.0.1/$PORT"; } 2>/dev/null && held+=("$fd")
+done
+sleep 2
+for fd in "${held[@]}"; do
+	exec {fd}>&-
+done
+reply=""
+exec 9<&- 9>&-
+{ exec 9<>"/dev/tcp/127.0.0.1/$PORT"; } 2>/dev/null && printf 'hello' >&9 &&
+    IFS= read -r -t 5 -N 5 -u 9 reply 2>/dev/null
+exec 9<&- 9>&-
+child_cpu
+before=$cpu
+kill -TERM "$pid" 2>/dev/null
+stopped_cleanly || hung=$((hung + 1))
+child_cpu
+cpu=$(awk -v a="$cpu" -v b="$before" 'BEGIN { print a - b }')
+echo "60 connections, 40 descriptors: ${#held[@]} held, $cpu s of CPU," \
+    "then a connection was echoed '$reply'"
+full=0
+if [ "$reply" != hello ] || awk -v c="$cpu" 'BEGIN { exit !(c > 1) }'; then
+	full=1
+fi
+
+if [ "$lost" -eq 0 ] && [ "$hung" -eq 0 ] && [ "$unstopped" -eq 0 ] &&
+    [ "$full" -eq 0 ]; then
 	echo "PASS: tnt echo start-up"
 	exit 0
 fi
 echo "FAIL: tnt echo start-up ($lost lost, $hung did not stop cleanly" \
-    "after serving, $unstopped did not stop cleanly during start-up)"
+    "after serving, $unstopped did not stop cleanly during start-up," \
+    "$full failed at the descriptor limit)"
 exit 1

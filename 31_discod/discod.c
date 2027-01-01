@@ -65,6 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
@@ -408,8 +409,16 @@ ctl_proc(void *arg)
 				return;
 			continue;
 		}
-		if (rc != XTC_OK)
-			return;
+		if (rc == XTC_E_INVAL)
+			return; /* not a listening socket */
+		if (rc != XTC_OK) {
+			/* Out of descriptors or memory: the connection stays
+			 * in the backlog.  Wait for one to close, and try
+			 * again.  (A wake that comes meanwhile is kept for the
+			 * wait above.) */
+			(void)xtc_proc_sleep(10 * MS);
+			continue;
+		}
 		if (xtc_proc_spawn(D.loop, ctl_conn_proc, (void *)(intptr_t)fd,
 			NULL, NULL) != XTC_OK)
 			xtc_net_close(fd);
@@ -594,6 +603,37 @@ health_checks(void)
 	    "an unresolvable name is not up");
 }
 
+/* Put the descriptor limit back, after the control listener has met it. */
+static void
+limit_back_proc(void *arg)
+{
+	(void)xtc_proc_sleep(50 * MS);
+	(void)setrlimit(RLIMIT_NOFILE, arg);
+}
+
+/* A query while the daemon has one descriptor left: the tool's end of
+ * the connection takes it, so the daemon cannot accept the other.  It
+ * must try again, and answer once it can. */
+static void
+ask_out_of_fds(const char *query)
+{
+	static struct rlimit was; /* limit_back_proc may outlast this call */
+	struct rlimit one;
+	int fd = dup(D.ctl_fd); /* the lowest free number */
+
+	if (fd < 0 || getrlimit(RLIMIT_NOFILE, &was) != 0 ||
+	    xtc_proc_spawn(D.loop, limit_back_proc, &was, NULL, NULL) !=
+	    XTC_OK) {
+		failures++;
+		return;
+	}
+	(void)close(fd);
+	one = was;
+	one.rlim_cur = (rlim_t)fd + 1;
+	check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
+	ask(query);
+}
+
 struct run {
 	xtc_pid_t udp;
 	xtc_pid_t ctl;
@@ -627,7 +667,7 @@ driver_proc(void *arg)
 	    live("auth"));
 	check(live("search") == 2 && live("auth") == 1, "all three announced");
 	ask("who search");
-	ask("who auth");
+	ask_out_of_fds("who auth");
 	health_checks();
 	(void)xtc_proc_sleep(7 * BEAT_NS);
 	printf("after 1.0 s: search %d live, auth %d live\n", live("search"),

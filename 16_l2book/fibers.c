@@ -927,10 +927,16 @@ listener_fiber(void *arg)
 			}
 			continue;
 		}
-		{
+		if (rc == XTC_E_AGAIN) {
 			uint32_t rev = 0;
 			(void)xtc_proc_wait_fd(l->fd, XTC_IO_READABLE,
 			    200LL * 1000 * 1000, &rev);
+		} else {
+			/* Out of descriptors, most likely.  The connection
+			 * stays in the backlog, so a wait for the socket
+			 * would return at once: give one of ours time to
+			 * close. */
+			(void)xtc_proc_sleep(10LL * 1000 * 1000);
 		}
 	}
 	xtc_net_close(l->fd);

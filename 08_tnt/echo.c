@@ -163,6 +163,11 @@ listener_proc(void *arg)
 					break;
 				if (errno == EINTR)
 					continue;
+				/* Out of descriptors, most likely.  The
+				 * connection stays in the backlog, so the wait
+				 * below would return at once: give one of ours
+				 * time to close. */
+				(void)xtc_proc_sleep(10LL * 1000 * 1000);
 				break;
 			}
 			{

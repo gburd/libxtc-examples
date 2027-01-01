@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -393,6 +394,41 @@ deaf_session(void)
 	return pf.fd;
 }
 
+/* CPU time this process has used, in ms. */
+static long
+cpu_ms(void)
+{
+	struct rusage u;
+	(void)getrusage(RUSAGE_SELF, &u);
+	return (long)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000 +
+	    (long)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000;
+}
+
+/* A connection made with one descriptor left: the client's end takes it
+ * and the venue cannot accept the other.  Returns the client's end once
+ * the limit is back, with the CPU time the venue used in 400 ms of
+ * waiting in *ms, or -1. */
+static int
+dial_out_of_fds(long *ms)
+{
+	struct rlimit was, one;
+	int fd = dup(0), c;	/* fd: the lowest free number */
+
+	if (fd < 0 || getrlimit(RLIMIT_NOFILE, &was) != 0)
+		return -1;
+	close(fd);
+	one = was;
+	one.rlim_cur = (rlim_t)fd + 1;
+	if (setrlimit(RLIMIT_NOFILE, &one) != 0)
+		return -1;
+	*ms = cpu_ms();
+	c = dial(g_oe_port);
+	(void)usleep(400000);
+	*ms = cpu_ms() - *ms;
+	(void)setrlimit(RLIMIT_NOFILE, &was);
+	return c;
+}
+
 static void *
 self_test(void *arg)
 {
@@ -400,6 +436,7 @@ self_test(void *arg)
 	int a = -1, b = -1, md = -1, deaf = -1;
 	unsigned char rec[256];
 	int n, i, saw_level = 0, saw_trade = 0, burst;
+	long ms = 0;
 	uint64_t shard_cmds[VENUE_MAX_SHARDS];
 	(void)arg;
 
@@ -538,6 +575,14 @@ self_test(void *arg)
 	close(b);
 	b = dial(g_oe_port);
 	T(b >= 0 && login(b, 0) == 0);
+	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
+	T(expect(b, 'A', 1, rec) > 0);
+	/* Out of descriptors, the listener waits; it does not spin, and it
+	 * accepts the connection when it can. */
+	close(b);
+	b = dial_out_of_fds(&ms);
+	T(b >= 0 && ms < 200);
+	T(login(b, 0) == 0);
 	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
 	T(expect(b, 'A', 1, rec) > 0);
 	fprintf(stderr, "  self-test: order entry, fills both sides, "
