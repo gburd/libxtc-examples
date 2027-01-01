@@ -288,6 +288,45 @@ expect_all(int fd, char want, uint64_t base, int n, uint64_t qty)
 	return got == n ? 0 : -1;
 }
 
+/* Log in as `account` on a connection of its own, try to cancel order
+ * (1, symbol 0), and return 1 if the venue's answer is to close. */
+static int
+login_refused(uint32_t account)
+{
+	struct pollfd p = { dial(g_oe_port), POLLIN, 0 };
+	char x;
+	int closed = 0;
+
+	if (p.fd < 0)
+		return 0;
+	if (login(p.fd, account) == 0) {
+		(void)cancel(p.fd, 1, 0);
+		/* A close with the cancel unread is a reset. */
+		closed = poll(&p, 1, 3000) == 1 && read(p.fd, &x, 1) <= 0;
+	}
+	close(p.fd);
+	return closed;
+}
+
+/* One session after another, each asking for a number: how many of n
+ * get a report for their order. */
+static int
+assigned_sessions(int n)
+{
+	unsigned char rec[256];
+	int i, ok = 1;
+
+	for (i = 0; i < n && ok; i++) {
+		int fd = dial(g_oe_port);
+		ok = fd >= 0 && login(fd, 0) == 0 &&
+		    order(fd, 1, 1, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9500, 1) == 0 &&
+		    expect(fd, 'A', 1, rec) > 0;
+		if (fd >= 0)
+			close(fd);
+	}
+	return ok ? i : i - 1;
+}
+
 static void *
 self_test(void *arg)
 {
@@ -321,6 +360,12 @@ self_test(void *arg)
 	    rec[28] == 'R');
 	n = expect(a, 'E', 1, rec);			/* the maker's fill */
 	T(n > 0 && g64(rec + 20) == 100 && rec[28] == 'A');
+	/* An account has one session at a time, so a second one cannot
+	 * cancel A's order; and its number is below VENUE_MAX_ACCTS. */
+	T(login_refused(11));
+	T(login_refused(1));
+	T(login_refused(VENUE_MAX_ACCTS));
+	T(login_refused((1u << 24) + 12));
 	/* A cannot cancel B's orders; A cancels its own remainder. */
 	T(cancel(a, 7, 0) == 0);
 	n = expect(a, 'J', 7, rec);
@@ -397,6 +442,8 @@ self_test(void *arg)
 		T(order(b, 200 + (uint64_t)i, (uint16_t)i, BOOK_BUY, BOOK_LIMIT,
 		    BOOK_IOC, 10100, 10) == 0);
 	T(expect_all(b, 'E', 200, venue_nsyms(), 10) == 0);
+	/* A number the venue hands out comes back when its session ends. */
+	T(assigned_sessions(VENUE_MAX_ACCTS) == VENUE_MAX_ACCTS);
 	for (i = 0; i < VENUE_MAX_SHARDS; i++)
 		shard_cmds[i] = 0;
 	for (i = 0; i < venue_nsyms(); i++)
