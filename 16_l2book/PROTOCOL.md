@@ -35,6 +35,15 @@ Venue to client (the events of book.h, for this account only):
 Order ids: the venue keeps (account, client_id) -> venue id per symbol;
 a client never names another account's order.
 
+Accounts: the login comes first, once.  A number from 2 to 1023 is the
+session's until it disconnects and its orders are cancelled; 0 asks the
+venue for a free number, from 100 up.  The venue closes a session that
+names a number out of range or in use (1 is the web console's), or that
+logs in twice; a client that reconnects with its old number may have to
+try again until the venue has seen it go.  The venue does not read the
+token: a number is a session's name here, not an identity, and it holds
+no orders once the session is gone.
+
 ## Market data (TCP, port 9001, and SSE on the web port)
 
 Binary feed, framed as above, venue to subscriber:

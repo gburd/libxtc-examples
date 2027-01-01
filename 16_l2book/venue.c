@@ -133,15 +133,14 @@ id_client(uint64_t id)
 }
 
 #define BOOK_EVBUF	512
-#define MAX_SESSIONS	1024
 
 typedef struct {
 	int		sym;
 	book_t		*b;
 	void		*mem;
 	/* account -> session pid that last sent a command for it (reports
-	 * go there).  Account ids are small (assigned at login). */
-	xtc_pid_t	owner[MAX_SESSIONS];
+	 * go there). */
+	xtc_pid_t	owner[VENUE_MAX_ACCTS];
 	book_event_t	ev[BOOK_EVBUF];
 	uint64_t	commands;
 } book_iso_t;
@@ -169,7 +168,7 @@ report(book_iso_t *bi, const book_event_t *e, uint64_t id, uint8_t liq,
 	uint32_t acct = id_account(id);
 	struct venue_report r;
 
-	if (acct == 0 || acct >= MAX_SESSIONS || bi->owner[acct].gen == 0)
+	if (acct == 0 || acct >= VENUE_MAX_ACCTS || bi->owner[acct].gen == 0)
 		return;
 	memset(&r, 0, sizeof r);
 	r.kind = e->kind;
@@ -356,7 +355,7 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	t0 = venue_now_ns();
 	if (c->t_ingress && t0 >= c->t_ingress)
 		hist_record(&s->stats.queue, t0 - c->t_ingress);
-	if (c->account > 0 && c->account < MAX_SESSIONS)
+	if (c->account > 0 && c->account < VENUE_MAX_ACCTS)
 		bi->owner[c->account] = c->reply;
 
 	switch (msg->tag) {

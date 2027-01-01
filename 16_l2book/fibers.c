@@ -58,8 +58,34 @@ conn_loop(void)
 	        (unsigned)n));
 }
 static const venue_opts_t *g_opts;
-static uint32_t g_next_account = 100;
 static int g_ready_fd = -1;
+
+/*
+ * The accounts in use.  A session holds its number from login until the
+ * books have been told to cancel its orders, so an order belongs to one
+ * connection: the book knows its owner by this number only.
+ */
+#define ACCT_WEB	1u	/* the console's orders (web_order) */
+#define ACCT_ASSIGNED	100u	/* the numbers from here up are handed out */
+static int32_t g_acct_used[VENUE_MAX_ACCTS] = { [ACCT_WEB] = 1 };
+
+/* Take account `want`, or any free one if it is 0.  Returns the number,
+ * or 0 when it is out of range or in use (or none is free). */
+static uint32_t
+acct_take(uint32_t want)
+{
+	uint32_t a = want != 0 ? want : ACCT_ASSIGNED;
+
+	for (; a < VENUE_MAX_ACCTS; a++) {
+		int32_t unused = 0;
+		if (xtc_atomic_cas_i32(&g_acct_used[a], &unused, 1,
+		    xtc_mo_seq_cst, xtc_mo_seq_cst))
+			return a;
+		if (want != 0)
+			break;
+	}
+	return 0;
+}
 
 int64_t venue_sym_best(int i, int side);
 int64_t venue_sym_last(int i);
@@ -318,11 +344,10 @@ session_record(int fd, const unsigned char *rec, uint32_t len,
 	uint16_t tag;
 
 	if (rec[0] == 'L' && len >= 5) {
-		*account = le32(rec + 1);
-		if (*account == 0)
-			*account = xtc_atomic_fetch_add_u32(&g_next_account, 1,
-			    xtc_mo_seq_cst);
-		return 0;
+		if (*account != 0)
+			return -1;	/* one login */
+		*account = acct_take(le32(rec + 1));
+		return *account != 0 ? 0 : -1;
 	}
 	if (*account == 0)
 		return -1;		/* login first */
@@ -399,14 +424,22 @@ session_fiber(void *arg)
 	}
 out:
 	if (account != 0) {
-		/* Cancel on disconnect. */
+		/* Cancel on disconnect.  A book's ring is first in, first
+		 * out, so once every book has the cancel the number is free:
+		 * its next holder's commands come behind it. */
 		struct venue_cmd c;
 		int i;
 		memset(&c, 0, sizeof c);
 		c.account = account;
 		c.reply = xtc_self();
 		for (i = 0; i < venue_nsyms(); i++)
-			(void)venue_to_book(i, VT_CANCEL_ALL, &c);
+			while (venue_to_book(i, VT_CANCEL_ALL, &c) ==
+			    XTC_TNT_SEND_MAILBOX_FULL &&
+			    !xtc_atomic_load_i32(&venue_stopping,
+			        xtc_mo_seq_cst))
+				(void)xtc_proc_sleep(1000 * 1000);
+		xtc_atomic_store_i32(&g_acct_used[account], 0,
+		    xtc_mo_seq_cst);
 	}
 	xtc_net_close(fd);
 }
@@ -674,7 +707,7 @@ web_order(int fd, const char *q)
 	int n;
 
 	memset(&c, 0, sizeof c);
-	c.account = 1;		/* the console's "you" account */
+	c.account = ACCT_WEB;	/* the console's "you" account */
 	c.reply = XTC_PID_NONE;	/* reports go to the md stream only */
 	sym = query_get(q, "sym", v, sizeof v) ? venue_sym_index(v) : 0;
 	c.side = (uint8_t)(query_get(q, "side", v, sizeof v) && v[0] == 's');
@@ -841,9 +874,7 @@ flow_fiber(void *arg)
 {
 	struct flow_args fa = *(struct flow_args *)arg;
 	uint64_t rng = 0x9e3779b97f4a7c15ull * (uint64_t)(fa.sym + 1);
-	uint32_t mm = xtc_atomic_fetch_add_u32(&g_next_account, 2,
-	             xtc_mo_seq_cst),
-	         noise = mm + 1;
+	uint32_t mm = acct_take(0), noise = acct_take(0);
 	int64_t mid = g_opts->ref_price > 0 ? g_opts->ref_price : 10000;
 	int64_t inventory = 0;
 	uint64_t cid = 1, quote_ids[10] = { 0 };
@@ -852,6 +883,8 @@ flow_fiber(void *arg)
 	int64_t next_quote = 0;
 
 	xtc_free(arg);
+	if (mm == 0 || noise == 0)
+		return;
 	while (!xtc_atomic_load_i32(&venue_stopping, xtc_mo_seq_cst)) {
 		struct venue_cmd c;
 		int64_t now = xtc_clock_mono();
