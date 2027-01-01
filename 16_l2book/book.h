@@ -49,9 +49,12 @@
 /* The largest price accepted: differences and sums of two prices, and a
  * price plus the window, never overflow an int64. */
 #define BOOK_PRICE_MAX	(INT64_MAX / 4)
-/* The most times an iceberg may refill (quantity / display).  Each refill
- * is a fill of its own, so this bounds the work one order can make. */
+/* The most times an iceberg may refill (quantity / display), and all the
+ * resting icebergs of a book together.  Each refill is a fill of its own, so
+ * the second bounds what one order that takes them all has to do: a fill
+ * for each order in the book, and this many more. */
 #define BOOK_MAX_REFILLS	1000
+#define BOOK_MAX_REFILLS_ALL	(1u << 16)
 
 typedef enum {
 	BOOK_BUY = 0,
@@ -147,7 +150,8 @@ typedef enum {
 	BOOK_R_NO_LIQUIDITY,	/* a market order met an empty side */
 	BOOK_R_PHASE,		/* not accepted in this session phase */
 	BOOK_R_BAND,		/* outside the price band (circuit breaker) */
-	BOOK_R_FULL,		/* order pool or id map full */
+	BOOK_R_FULL,		/* order pool or id map full, or no refills
+				 * left for an iceberg */
 	BOOK_R_SELF_TRADE,	/* STP cancelled it */
 	BOOK_R_EXPIRED,
 	BOOK_R_OCO,		/* its partner traded or was cancelled */
@@ -258,6 +262,8 @@ typedef struct {
 	book_slot_t	*pool;
 	uint32_t	free_head;
 	uint32_t	n_live;
+	uint32_t	refills;	/* that the resting icebergs have left */
+	uint32_t	_rpad;
 	/* id map: open addressing, cap = 2 * max_orders rounded to pow2 */
 	uint64_t	*map_id;
 	uint32_t	*map_ix;

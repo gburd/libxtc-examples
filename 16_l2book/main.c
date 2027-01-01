@@ -397,11 +397,11 @@ rest_many(int fd, uint64_t base, int n)
 	return 0;
 }
 
-#define DEAF_ICEBERGS	140	/* of 1000 shares, one shown */
+#define DEAF_ICEBERGS	40	/* of 1000 shares, one shown */
 
 /* A session, account 20, that rests icebergs on symbol 3, then sends
  * orders and cancels and never reads a report, until the venue stops
- * reading it too.  Returns its socket, or -1. */
+ * reading it too, or disconnects it.  Returns its socket, or -1. */
 static int
 deaf_session(void)
 {
@@ -434,7 +434,10 @@ deaf_session(void)
 			}
 			off = 0;
 		}
-		r = send(pf.fd, b + off, sizeof b - off, MSG_DONTWAIT);
+		r = send(pf.fd, b + off, sizeof b - off,
+		    MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (r < 0 && errno != EAGAIN)
+			break;
 		if (r > 0)
 			off += (size_t)r;
 	}
@@ -591,12 +594,12 @@ self_test(void *arg)
 	/* Its icebergs fill, one share and one report at a time, until it
 	 * is too far behind.  Then it is disconnected, though it still
 	 * reads nothing, and another session can have its number. */
-	T(order(b, 1000, 3, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 10450,
-	    DEAF_ICEBERGS * 1000) == 0);
-	for (i = 0; i < DEAF_ICEBERGS * 1000; i++)
-		if (recv_rec(b, rec, sizeof rec, 3000) < 0 || rec[0] != 'E')
-			break;
-	T(i >= DEAF_ICEBERGS * 500);
+	for (i = 0, rec[0] = 0; rec[0] != 'D'; i++) {
+		T(order(b, 1000 + (uint64_t)i, 3, BOOK_BUY, BOOK_LIMIT, BOOK_IOC,
+		    10450, 1000) == 0);
+		for (n = 0; n < 1000 && rec[0] != 'D'; n++)
+			T(recv_rec(b, rec, sizeof rec, 3000) > 0);
+	}
 	close(b);
 	b = login_when_free(20, 1);
 	T(b >= 0);

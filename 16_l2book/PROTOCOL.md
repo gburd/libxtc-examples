@@ -36,9 +36,16 @@ Order ids: the venue keeps (account, client_id) -> venue id per symbol;
 a client never names another account's order.
 
 Every event of a command is reported, however many orders it fills or
-cancels.  A client that falls 131,072 reports behind is disconnected,
-which cancels its orders, rather than left with a gap.  An iceberg may
-refill 1,000 times: one with qty / display above that is rejected.
+cancels.  A client that falls 32,768 reports behind is disconnected,
+which cancels its orders, rather than left with a gap.  A book makes
+reports faster than a session writes them, so one command with many more
+than that for one client (an order that fills 100,000 others, a
+cancel-all of as many) can disconnect a client that reads, too.
+
+An iceberg may refill 1,000 times: one with qty / display above that is
+rejected (`J`, reason 3, bad quantity).  The icebergs resting in one book
+may have 65,536 refills left between them: one that would take them past
+that is rejected (`J`, reason 10, full).
 
 Overload: a book holds 65,536 commands that wait for it.  A command that
 finds the way to the book full is rejected (`J`, reason 10, full).  One

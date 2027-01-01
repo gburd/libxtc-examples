@@ -655,13 +655,15 @@ t_flush(void)
 	CHECK(o7.overflow == 0 && b->trades == 600 && book_check(b) == 0);
 }
 
-/* An iceberg may refill BOOK_MAX_REFILLS times: each refill is a fill,
- * so the count is the work the order that takes it all has to do. */
+/* An iceberg may refill BOOK_MAX_REFILLS times, and those of one book
+ * BOOK_MAX_REFILLS_ALL: each refill is a fill, so the count is the work
+ * the order that takes them all has to do. */
 static void
 t_iceberg_bound(void)
 {
-	book_t *b = mkbook(64, 0, 0);
+	book_t *b = mkbook(128, 0, 0);
 	book_order_t o = lim(1, BOOK_SELL, 10010, 2 * BOOK_MAX_REFILLS);
+	uint64_t id;
 
 	o.display = 2;
 	book_submit(b, &o, 0, &out);
@@ -671,6 +673,23 @@ t_iceberg_bound(void)
 	book_submit(b, &o, 0, &out);
 	CHECK(count(BOOK_EV_REJECTED) == 1 &&
 	    nth(BOOK_EV_REJECTED, 0)->reason == BOOK_R_BAD_QTY);
+	for (id = 3; b->refills + BOOK_MAX_REFILLS <= BOOK_MAX_REFILLS_ALL;
+	     id++) {
+		o = lim(id, BOOK_SELL, 10010, BOOK_MAX_REFILLS);
+		o.display = 1;
+		book_submit(b, &o, 0, &out);
+	}
+	CHECK(id == 67 && count(BOOK_EV_REJECTED) == 1);
+	o = lim(id, BOOK_SELL, 10010, BOOK_MAX_REFILLS);
+	o.display = 1;
+	book_submit(b, &o, 0, &out);
+	CHECK(count(BOOK_EV_REJECTED) == 2 &&
+	    nth(BOOK_EV_REJECTED, 1)->reason == BOOK_R_FULL);
+	/* A cancel gives its refills back. */
+	book_cancel(b, 3, 3, &out);
+	book_cancel(b, 3, 0, &out);
+	book_submit(b, &o, 0, &out);
+	CHECK(count(BOOK_EV_REJECTED) == 3 && book_check(b) == 0);
 }
 
 /* ---- any price: the window moves, the overflow holds the rest ------ */
