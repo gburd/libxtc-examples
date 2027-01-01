@@ -185,8 +185,8 @@ login(int fd, uint32_t account)
 }
 
 static int
-order(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
-    int64_t price, int64_t qty)
+order_shown(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
+    int64_t price, int64_t qty, int64_t display)
 {
 	unsigned char r[1 + 8 + 2 + 6 + 5 * 8 + 8 + 8], *p = r;
 	memset(r, 0, sizeof r);
@@ -203,7 +203,15 @@ order(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
 	p = p64(p, (uint64_t)price);
 	p = p64(p, 0);
 	p = p64(p, (uint64_t)qty);
+	p = p64(p, (uint64_t)display);
 	return send_rec(fd, r, sizeof r);
+}
+
+static int
+order(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
+    int64_t price, int64_t qty)
+{
+	return order_shown(fd, cid, sym, side, type, tif, price, qty, 0);
 }
 
 static int
@@ -410,8 +418,11 @@ rest_many(int fd, uint64_t base, int n)
 	return 0;
 }
 
-/* A session that sends orders and cancels and never reads a report, until
- * the venue stops reading it too.  Returns its socket, or -1. */
+#define DEAF_ICEBERGS	140	/* of 1000 shares, one shown */
+
+/* A session, account 20, that rests icebergs on symbol 3, then sends
+ * orders and cancels and never reads a report, until the venue stops
+ * reading it too.  Returns its socket, or -1. */
 static int
 deaf_session(void)
 {
@@ -421,8 +432,12 @@ deaf_session(void)
 	size_t off = sizeof b;
 	int i;
 
-	if ((pf.fd = dial(g_oe_port)) < 0 || login(pf.fd, 0) != 0)
+	if ((pf.fd = dial(g_oe_port)) < 0 || login(pf.fd, 20) != 0)
 		return pf.fd;
+	while (cid < DEAF_ICEBERGS)
+		if (order_shown(pf.fd, ++cid, 3, BOOK_SELL, BOOK_LIMIT,
+		    BOOK_GTC, 10450, 1000, 1) != 0)
+			return pf.fd;
 	while (poll(&pf, 1, 300) == 1) {
 		ssize_t r;
 		if (off == sizeof b) {
@@ -709,6 +724,18 @@ self_test(void *arg)
 	T(b >= 0 && login(b, 0) == 0);
 	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
 	T(expect(b, 'A', 1, rec) > 0);
+	/* Its icebergs fill, one share and one report at a time, until it
+	 * is too far behind.  Then it is disconnected, though it still
+	 * reads nothing, and another session can have its number. */
+	T(order(b, 1000, 3, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 10450,
+	    DEAF_ICEBERGS * 1000) == 0);
+	for (i = 0; i < DEAF_ICEBERGS * 1000; i++)
+		if (recv_rec(b, rec, sizeof rec, 3000) < 0 || rec[0] != 'E')
+			break;
+	T(i >= DEAF_ICEBERGS * 500);
+	close(b);
+	b = login_when_free(20, 1);
+	T(b >= 0);
 	/* Four browsers ask for /stats at once, on both fiber loops, while
 	 * the numbers in it change: each gets a whole document. */
 	for (i = 0; i < 4; i++)

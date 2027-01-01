@@ -92,8 +92,20 @@ int64_t venue_sym_last(int i);
 
 /* ---- small socket helpers (non-blocking fds, parked in fibers) ----- */
 
+/* Did a report not fit in this session's mailbox?  The client would
+ * never learn of it, so its session ends, and its orders with it. */
 static int
-write_full(int fd, const void *buf, size_t n)
+session_lost_mail(void)
+{
+	xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
+	return xtc_proc_mailbox_stats(xtc_self(), &st) != XTC_OK ||
+	    st.drop_total != 0;
+}
+
+/* Write all n bytes, or return -1.  A session's write gives up when the
+ * client is too far behind: one that reads nothing would keep it here. */
+static int
+write_all(int fd, const void *buf, size_t n, int is_session)
 {
 	size_t off = 0;
 	while (off < n) {
@@ -114,6 +126,8 @@ write_full(int fd, const void *buf, size_t n)
 			(void)xtc_proc_wait_fd(fd,
 			    XTC_IO_WRITABLE | XTC_WAIT_FD_ONLY,
 			    200LL * 1000 * 1000, &rev);
+			if (is_session && session_lost_mail())
+				return -1;
 			continue;
 		}
 		if (r < 0 && errno == EINTR)
@@ -123,7 +137,14 @@ write_full(int fd, const void *buf, size_t n)
 	return 0;
 }
 
-/* One length-prefixed frame (u32 LE length, then the record). */
+static int
+write_full(int fd, const void *buf, size_t n)
+{
+	return write_all(fd, buf, n, 0);
+}
+
+/* One length-prefixed frame (u32 LE length, then the record), to a
+ * session's client. */
 static int
 send_frame(int fd, const void *rec, uint32_t len)
 {
@@ -144,12 +165,12 @@ send_frame(int fd, const void *rec, uint32_t len)
 	if (r < 0)
 		r = 0;
 	if ((size_t)r < 4) {
-		if (write_full(fd, hdr + r, 4 - (size_t)r) != 0)
+		if (write_all(fd, hdr + r, 4 - (size_t)r, 1) != 0)
 			return -1;
 		r = 0;
 	} else
 		r -= 4;
-	return write_full(fd, (const char *)rec + r, len - (size_t)r);
+	return write_all(fd, (const char *)rec + r, len - (size_t)r, 1);
 }
 
 /* Little-endian field access. */
@@ -425,16 +446,6 @@ session_await(struct session *s)
 	    venue_now_ns() < until)
 		xtc_yield();
 	return rc;
-}
-
-/* Did a report not fit in this session's mailbox?  The client would
- * never learn of it, so its session ends, and its orders with it. */
-static int
-session_lost_mail(void)
-{
-	xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
-	return xtc_proc_mailbox_stats(xtc_self(), &st) != XTC_OK ||
-	    st.drop_total != 0;
 }
 
 struct conn_args {
