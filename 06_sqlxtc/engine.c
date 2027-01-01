@@ -1660,10 +1660,11 @@ sx_exec(sx_db *h, const char *sql, char **errmsg)
  * then builds a VDBE wrapper.  *tail_more is set when more SQL follows.
  * For CREATE TABLE / DROP TABLE the table name (and, for CREATE, the
  * comma-joined coldefs with the PK column first) are written to the
- * caller's buffers so the AST can be freed here.
+ * caller's buffers so the AST can be freed here.  *too_deep is set when
+ * the parser refused the statement for the depth of an expression.
  */
 static enum sx_native_kind
-sx_classify(const char *sql, int *tail_more,
+sx_classify(const char *sql, int *tail_more, int *too_deep,
             char *namebuf, size_t namecap, char *colbuf, size_t colcap)
 {
 	sql_arena_t *ast = NULL;
@@ -1672,9 +1673,11 @@ sx_classify(const char *sql, int *tail_more,
 	enum sx_native_kind k = SXN_NONE;
 
 	*tail_more = 0;
+	*too_deep = 0;
 	if (namebuf) namebuf[0] = '\0';
 	if (colbuf) colbuf[0] = '\0';
 	if (sql_parse_ast(sql, strlen(sql), &ast, &root, &perr) != 0) {
+		*too_deep = perr == sql_err_depth;
 		if (ast) sql_arena_destroy(ast);
 		return SXN_NONE;
 	}
@@ -2034,6 +2037,7 @@ sx_prepare(sx_db *h, const char *sql, int n_bytes, sx_stmt **out,
            const char **tail)
 {
 	struct sx_stmt *st;
+	int too_deep = 0;
 
 	*out = NULL;
 #ifdef SQLXTC_HAVE_LIME
@@ -2051,7 +2055,8 @@ sx_prepare(sx_db *h, const char *sql, int n_bytes, sx_stmt **out,
 		char nm[128], cols[1024];
 		enum sx_native_kind k = sx_classify_iso(sql, nm, sizeof nm, &session);
 		if (k == SXN_NONE)
-			k = sx_classify(sql, &more, nm, sizeof nm, cols, sizeof cols);
+			k = sx_classify(sql, &more, &too_deep, nm, sizeof nm,
+			    cols, sizeof cols);
 		else
 			cols[0] = session ? 's' : 't';    /* level scope */
 		if (k != SXN_NONE) {
@@ -2131,11 +2136,12 @@ sx_prepare(sx_db *h, const char *sql, int n_bytes, sx_stmt **out,
 	{
 		struct sx_native_db *nd = (struct sx_native_db *)h;
 		free(nd->errmsg);
-		nd->errmsg = strdup("unsupported SQL (native engine)");
+		nd->errmsg = strdup(too_deep ? sql_err_depth :
+		    "unsupported SQL (native engine)");
 		return SX_ERROR;
 	}
 #else
-	(void)h; (void)sql; (void)n_bytes; (void)tail; (void)st;
+	(void)h; (void)sql; (void)n_bytes; (void)tail; (void)st; (void)too_deep;
 	return SX_ERROR;
 #endif
 }

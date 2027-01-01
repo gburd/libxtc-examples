@@ -229,7 +229,9 @@ void sx_close(sx_db *h);
  * and sx_step (and sx_column_* of a SELECT, which runs at the first
  * step) need about 32 KiB natively for the write path's frame alone,
  * and twice that under AddressSanitizer: more than the 64 KiB default
- * fiber stack leaves for the caller.  The server gives every fiber
+ * fiber stack leaves for the caller.  An expression takes up to 1 KB more
+ * for each level it is nested (at most SQL_MAX_EXPR_DEPTH), and a SELECT
+ * nested in another about 20 KB.  The server gives every fiber
  * 512 KiB (xtc_runtime_set_stack_size in main.c); an embedder that runs
  * SQL on its own fibers should do the same, or set .stack_size on the
  * fibers that run SQL.  A plain thread's stack is large enough. */

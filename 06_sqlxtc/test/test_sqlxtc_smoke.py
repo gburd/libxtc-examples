@@ -128,6 +128,32 @@ def main():
     cols, rows, n = c.query("SELECT 42")
     check("survive after err", rows == [[42]])
 
+    # A statement nested too deeply is refused before it overflows the
+    # connection's stack, and the connection survives.
+    cols, rows, n = c.query("SELECT 1" + "+1" * 199)
+    check("expression 200 deep", rows == [[200]])
+    c.query("CREATE VIEW v0 AS SELECT 1 AS x")
+    for i in range(1, 30):
+        c.query("CREATE VIEW v%d AS SELECT x FROM v%d" % (i, i - 1))
+    c.query("CREATE VIEW loop AS SELECT x FROM loop")
+    cols, rows, n = c.query("SELECT x FROM v3")
+    check("view over views", rows == [[1]])
+    for name, sql in (
+            ("expression 201 deep", "SELECT 1" + "+1" * 200),
+            ("expression 90001 deep", "SELECT 1" + "+1" * 90000),
+            ("AND 90001 deep", "SELECT 1" + " AND 1" * 90000),
+            ("BETWEEN 30 deep", "SELECT 1" + " BETWEEN 0 AND 2" * 30),
+            ("SELECT 26 deep", "SELECT " + "(SELECT " * 25 + "1" + ")" * 25),
+            ("SELECT with a view 30 deep", "SELECT x FROM v29"),
+            ("SELECT with a view of itself", "SELECT x FROM loop"),
+            ("INSERT from a view of itself",
+             "INSERT INTO t SELECT x, x FROM loop")):
+        try:
+            c.query(sql)
+            check(name + " refused", False)
+        except RuntimeError as e:
+            check(name + " refused", "nested too deeply" in str(e))
+
     # Row size limit: a row just under it stores and reads back; one over
     # it is refused with an error that names the limit (not "unsupported
     # SQL"), and the connection survives.
