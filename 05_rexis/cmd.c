@@ -182,32 +182,34 @@ cmd_get(cmd_ctx_t *ctx)
 static int
 cmd_set(cmd_ctx_t *ctx)
 {
-	int64_t expire_ns = 0, n, unit;
-	int i, nx = 0, xx = 0;
+	int64_t expire_ns = 0, n, unit = 0;
+	int i, nx = 0, xx = 0, ttl = 0;	/* ttl: the argument with the time */
 	db_keyset_t ks = cmd_keyset(ctx, 0);
 
-	/* Parse options: EX seconds, PX milliseconds, NX, XX */
+	/* Parse options: EX seconds, PX milliseconds, NX, XX.  The time
+	 * itself is looked at once they have all been seen: a later option
+	 * may be a syntax error, and that is then the answer. */
 	for (i = 3; i < ctx->argc; i++) {
 		const char *opt = ctx->argv[i].u.str.data;
 		size_t olen = ctx->argv[i].u.str.len;
 
-		unit = 0;
 		if (strcasecmp_n(opt, olen, "NX", 2) == 0)
 			nx = 1;
 		else if (strcasecmp_n(opt, olen, "XX", 2) == 0)
 			xx = 1;
-		else if (strcasecmp_n(opt, olen, "EX", 2) == 0)
-			unit = 1000000000LL;
-		else if (strcasecmp_n(opt, olen, "PX", 2) == 0)
-			unit = 1000000LL;
-		else
+		else if (ttl == 0 && i + 1 < ctx->argc &&
+		    (strcasecmp_n(opt, olen, "EX", 2) == 0 ||
+		     strcasecmp_n(opt, olen, "PX", 2) == 0)) {
+			unit = opt[0] == 'e' || opt[0] == 'E' ?
+			    1000000000LL : 1000000LL;
+			ttl = ++i;
+		} else
 			goto syntax;
-		if (unit == 0)
-			continue;
-		if (expire_ns != 0 || i + 1 >= ctx->argc)
-			goto syntax;
-		i++;
-		if (int_arg(ctx, i, &n) != 0)
+	}
+	if (nx && xx)
+		goto syntax;
+	if (ttl != 0) {
+		if (int_arg(ctx, ttl, &n) != 0)
 			return 0;
 		if (n <= 0 || expire_from_now(n, unit, &expire_ns) != 0) {
 			resp_write_error(ctx->out,
@@ -215,8 +217,6 @@ cmd_set(cmd_ctx_t *ctx)
 			return 0;
 		}
 	}
-	if (nx && xx)
-		goto syntax;
 
 	db_lock(ctx->db, ks, 1);
 	if ((nx || xx) && db_has(ctx->db, ctx->argv[1].u.str.data,
@@ -299,7 +299,10 @@ add_to_key(cmd_ctx_t *ctx, int64_t delta)
 	    ctx->argv[1].u.str.len, delta, &val);
 	db_unlock(ctx->db, ks, 1);
 
-	if (rc == DB_INCR_NOTINT)
+	if (rc == DB_INCR_WRONGTYPE)
+		resp_write_error_n(ctx->out, "WRONGTYPE",
+		    "Operation against a key holding the wrong kind of value");
+	else if (rc == DB_INCR_NOTINT)
 		resp_write_error(ctx->out,
 		    "value is not an integer or out of range");
 	else if (rc == DB_INCR_OVERFLOW)

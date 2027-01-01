@@ -261,6 +261,7 @@ int  db_has(db_t *db, const char *key, size_t key_len);
 #define DB_INCR_NOTINT   (-1)   /* not a string that db_parse_i64 takes */
 #define DB_INCR_OVERFLOW (-2)
 #define DB_INCR_NOMEM    (-3)   /* out of memory, or --max-keys reached */
+#define DB_INCR_WRONGTYPE (-4)  /* the key holds a list or a hash */
 int  db_incr(db_t *db, const char *key, size_t key_len, int64_t delta,
              int64_t *out);
 int  db_parse_i64(const char *s, size_t len, int64_t *out);

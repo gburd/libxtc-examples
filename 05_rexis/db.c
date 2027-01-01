@@ -1422,8 +1422,10 @@ db_incr(db_t *db, const char *key, size_t key_len, int64_t delta,
 	char buf[32], *data;
 	int n;
 
-	if (e != NULL && (e->type != DB_VAL_STRING ||
-	    db_parse_i64(e->val.str.data, e->val.str.len, &val) != 0))
+	if (e != NULL && e->type != DB_VAL_STRING)
+		return DB_INCR_WRONGTYPE;
+	if (e != NULL &&
+	    db_parse_i64(e->val.str.data, e->val.str.len, &val) != 0)
 		return DB_INCR_NOTINT;
 	if (delta > 0 ? val > INT64_MAX - delta : val < INT64_MIN - delta)
 		return DB_INCR_OVERFLOW;

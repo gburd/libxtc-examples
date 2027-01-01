@@ -194,21 +194,22 @@ test_incr(const MunitParameter p[], void *d)
 	return MUNIT_OK;
 }
 
-/* Send one command of up to five arguments and compare the whole reply. */
+/* Send one command of up to six arguments and compare the whole reply. */
 static void
 check_reply(int fd, const char *want, int argc, const char *a0, const char *a1,
-    const char *a2, const char *a3, const char *a4)
+    const char *a2, const char *a3, const char *a4, const char *a5)
 {
 	char cmd[256], resp[256];
-	int n = build_cmd(cmd, sizeof cmd, argc, a0, a1, a2, a3, a4);
+	int n = build_cmd(cmd, sizeof cmd, argc, a0, a1, a2, a3, a4, a5);
 
 	munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp, sizeof resp), >, 0);
 	munit_assert_string_equal(resp, want);
 }
-#define REPLY2(w, a, b)          check_reply(fd, w, 2, a, b, "", "", "")
-#define REPLY3(w, a, b, c)       check_reply(fd, w, 3, a, b, c, "", "")
-#define REPLY4(w, a, b, c, d_)   check_reply(fd, w, 4, a, b, c, d_, "")
-#define REPLY5(w, a, b, c, d_, e) check_reply(fd, w, 5, a, b, c, d_, e)
+#define REPLY2(w, a, b)          check_reply(fd, w, 2, a, b, "", "", "", "")
+#define REPLY3(w, a, b, c)       check_reply(fd, w, 3, a, b, c, "", "", "")
+#define REPLY4(w, a, b, c, d_)   check_reply(fd, w, 4, a, b, c, d_, "", "")
+#define REPLY5(w, a, b, c, d_, e) check_reply(fd, w, 5, a, b, c, d_, e, "")
+#define REPLY6(w, a, b, c, d_, e, f) check_reply(fd, w, 6, a, b, c, d_, e, f)
 #define NOT_INT "-ERR value is not an integer or out of range\r\n"
 #define OVERFLOW_ERR "-ERR increment or decrement would overflow\r\n"
 
@@ -236,7 +237,8 @@ test_integers(const MunitParameter p[], void *d)
 	REPLY2(NOT_INT, "INCR", "huge");
 	REPLY3(":1\r\n", "RPUSH", "l", "a");
 	REPLY4(NOT_INT, "LRANGE", "l", "0x", "-1");
-	REPLY2(NOT_INT, "INCR", "l");
+	REPLY2("-WRONGTYPE Operation against a key holding the wrong kind of "
+	    "value\r\n", "INCR", "l");
 	close(fd);
 	return MUNIT_OK;
 }
@@ -259,6 +261,10 @@ test_set_options(const MunitParameter p[], void *d)
 	REPLY4("-ERR syntax error\r\n", "SET", "lock", "d", "KEEPTTL");
 	REPLY4("-ERR syntax error\r\n", "SET", "lock", "d", "EX");
 	REPLY5("-ERR syntax error\r\n", "SET", "lock", "d", "NX", "XX");
+	/* A wrong option is the answer, whatever the time before it is. */
+	REPLY6("-ERR syntax error\r\n", "SET", "lock", "d", "EX", "abc", "FOO");
+	REPLY6("-ERR syntax error\r\n", "SET", "lock", "d", "EX", "0", "FOO");
+	REPLY5(NOT_INT, "SET", "lock", "d", "EX", "abc");
 	REPLY2("$1\r\nc\r\n", "GET", "lock");
 	close(fd);
 	return MUNIT_OK;
