@@ -136,7 +136,8 @@ typedef enum {
 	BOOK_R_DUPLICATE_ID,
 	BOOK_R_UNKNOWN_ID,
 	BOOK_R_BAD_QTY,
-	/* a price <= 0, not a whole number of ticks, or > BOOK_PRICE_MAX */
+	/* a price <= 0, not a whole number of ticks, or > BOOK_PRICE_MAX;
+	 * also a side or a type the book does not have */
 	BOOK_R_BAD_PRICE,
 	BOOK_R_POST_ONLY_CROSS,
 	BOOK_R_FOK_UNFILLABLE,

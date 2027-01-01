@@ -1439,6 +1439,12 @@ submit(book_t *b, const book_order_t *o, int64_t now_ns, book_out_t *out)
 {
 	int64_t px;
 
+	/* The side indexes the ladders, the overflow and the stops, and it
+	 * comes off the wire. */
+	if (o->side > BOOK_SELL) {
+		emit_reject(b, out, o, BOOK_R_BAD_PRICE);
+		return;
+	}
 	if (o->qty <= 0) {
 		emit_reject(b, out, o, BOOK_R_BAD_QTY);
 		return;
