@@ -167,7 +167,7 @@ static sql_expr_t *using_on(sql_parse_state_t *ps, sql_src_t *left,
     sql_expr_t *on = NULL;
     sql_str_t lq, rq;
     if (left == NULL || cols == NULL) return NULL;
-    while (left->next) left = left->next;
+    if (left->last != NULL) left = left->last;
     lq = left->alias.len ? left->alias : left->table;
     rq = right->alias.len ? right->alias : right->table;
     if (lq.len == 0 || rq.len == 0) return NULL;
@@ -180,6 +180,15 @@ static sql_expr_t *using_on(sql_parse_state_t *ps, sql_src_t *left,
     }
     return on;
 }
+
+/* Put node n at the end of the list that l heads.  l knows the last one: a
+ * walk to it for each of the 400,000 items a line can have holds the loop. */
+#define APPEND(l, n) do { \
+    if ((n) != NULL) { \
+        if ((l)->last != NULL) (l)->last->next = (n); else (l)->next = (n); \
+        (l)->last = (n); \
+    } \
+} while (0)
 
 static sql_exprlist_t *list_add(sql_parse_state_t *ps, sql_exprlist_t *l,
                                 sql_expr_t *e) {
@@ -200,7 +209,7 @@ struct with_clause_v { sql_cte_t *list; int rec; };
 
 /* LIMIT and OFFSET exprs of one select (either may be NULL). */
 struct limit_v { sql_expr_t *limit; sql_expr_t *offset; };
-#line 204 "sql_grammar.c"
+#line 213 "sql_grammar.c"
 /**************** End of %include directives **********************************/
 /* These constants specify the various numeric values for terminal symbols.
 ***************** Begin token definitions *************************************/
@@ -2042,11 +2051,11 @@ static void yyStackOverflow(yyParser *yypParser){
    /* Here code is inserted which will execute if the parser
    ** stack every overflows */
 /******** Begin %stack_overflow code ******************************************/
-#line 214 "sql_grammar.lime"
+#line 223 "sql_grammar.lime"
 
     pstate->error = 1;
     pstate->err_msg = "statement nested too deeply";
-#line 2050 "sql_grammar.c"
+#line 2059 "sql_grammar.c"
 /******** End %stack_overflow code ********************************************/
    SqlParseARG_STORE /* Suppress warning about unused %extra_argument var */
    SqlParseCTX_STORE
@@ -2719,7 +2728,7 @@ static void yy_rule_0(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 351 "sql_grammar.lime"
+#line 360 "sql_grammar.lime"
 {
     pstate->stmts = yymsp[-1].minor.yy285;
     /* Route on the FIRST statement.  Set here (not in the per-statement
@@ -2728,7 +2737,7 @@ static void yy_rule_0(yy_reduce_ctx *yy_ctx){
      * before the outer statement reduces. */
     if (yymsp[-1].minor.yy285) { pstate->kind = yymsp[-1].minor.yy285->kind; pstate->readonly = yymsp[-1].minor.yy285->readonly; }
 }
-#line 2723 "sql_grammar.c"
+#line 2732 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -2762,9 +2771,9 @@ static void yy_rule_1(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 363 "sql_grammar.lime"
+#line 372 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2750 "sql_grammar.c"
+#line 2759 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2799,13 +2808,13 @@ static void yy_rule_2(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 364 "sql_grammar.lime"
+#line 373 "sql_grammar.lime"
 {
     /* append S to the tail of L */
     if (yymsp[-2].minor.yy285 == NULL) { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-    else { sql_stmt_t *t = yymsp[-2].minor.yy285; while (t->next) t = t->next; t->next = yymsp[0].minor.yy285; yylhsminor.yy285 = yymsp[-2].minor.yy285; }
+    else { APPEND(yymsp[-2].minor.yy285, yymsp[0].minor.yy285); yylhsminor.yy285 = yymsp[-2].minor.yy285; }
 }
-#line 2782 "sql_grammar.c"
+#line 2791 "sql_grammar.c"
   yymsp[-2].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2840,9 +2849,9 @@ static void yy_rule_3(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 370 "sql_grammar.lime"
+#line 379 "sql_grammar.lime"
 { yylhsminor.yy285 = AST(pstate, sql_stmt_t); if (yylhsminor.yy285) { yylhsminor.yy285->kind = SQL_KIND_SELECT; yylhsminor.yy285->readonly = 1; yylhsminor.yy285->u.select = yymsp[0].minor.yy81; } }
-#line 2810 "sql_grammar.c"
+#line 2819 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2877,9 +2886,9 @@ static void yy_rule_4(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 371 "sql_grammar.lime"
+#line 380 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2838 "sql_grammar.c"
+#line 2847 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2914,9 +2923,9 @@ static void yy_rule_5(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 372 "sql_grammar.lime"
+#line 381 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2866 "sql_grammar.c"
+#line 2875 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2951,9 +2960,9 @@ static void yy_rule_6(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 373 "sql_grammar.lime"
+#line 382 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2894 "sql_grammar.c"
+#line 2903 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -2988,9 +2997,9 @@ static void yy_rule_7(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 374 "sql_grammar.lime"
+#line 383 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2922 "sql_grammar.c"
+#line 2931 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3025,9 +3034,9 @@ static void yy_rule_8(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 375 "sql_grammar.lime"
+#line 384 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2950 "sql_grammar.c"
+#line 2959 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3062,9 +3071,9 @@ static void yy_rule_9(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 376 "sql_grammar.lime"
+#line 385 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 2978 "sql_grammar.c"
+#line 2987 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3099,9 +3108,9 @@ static void yy_rule_10(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 377 "sql_grammar.lime"
+#line 386 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3006 "sql_grammar.c"
+#line 3015 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3136,9 +3145,9 @@ static void yy_rule_11(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 378 "sql_grammar.lime"
+#line 387 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3034 "sql_grammar.c"
+#line 3043 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3173,9 +3182,9 @@ static void yy_rule_12(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 379 "sql_grammar.lime"
+#line 388 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3062 "sql_grammar.c"
+#line 3071 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3210,9 +3219,9 @@ static void yy_rule_13(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 380 "sql_grammar.lime"
+#line 389 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3090 "sql_grammar.c"
+#line 3099 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3247,9 +3256,9 @@ static void yy_rule_14(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 381 "sql_grammar.lime"
+#line 390 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3118 "sql_grammar.c"
+#line 3127 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3284,9 +3293,9 @@ static void yy_rule_15(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 382 "sql_grammar.lime"
+#line 391 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3146 "sql_grammar.c"
+#line 3155 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3321,9 +3330,9 @@ static void yy_rule_16(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 383 "sql_grammar.lime"
+#line 392 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3174 "sql_grammar.c"
+#line 3183 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3358,9 +3367,9 @@ static void yy_rule_17(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 384 "sql_grammar.lime"
+#line 393 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3202 "sql_grammar.c"
+#line 3211 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3395,9 +3404,9 @@ static void yy_rule_18(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 385 "sql_grammar.lime"
+#line 394 "sql_grammar.lime"
 { yylhsminor.yy285 = yymsp[0].minor.yy285; }
-#line 3230 "sql_grammar.c"
+#line 3239 "sql_grammar.c"
   yymsp[0].minor.yy285 = yylhsminor.yy285;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3432,12 +3441,12 @@ static void yy_rule_19(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 393 "sql_grammar.lime"
+#line 402 "sql_grammar.lime"
 {
     if (yymsp[0].minor.yy81) { yymsp[0].minor.yy81->with = yymsp[-1].minor.yy143.list; yymsp[0].minor.yy81->with_recursive = yymsp[-1].minor.yy143.rec; }
     yylhsminor.yy81 = yymsp[0].minor.yy81;
 }
-#line 3261 "sql_grammar.c"
+#line 3270 "sql_grammar.c"
   yymsp[-1].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3472,9 +3481,9 @@ static void yy_rule_20(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 397 "sql_grammar.lime"
+#line 406 "sql_grammar.lime"
 { yylhsminor.yy81 = yymsp[0].minor.yy81; }
-#line 3289 "sql_grammar.c"
+#line 3298 "sql_grammar.c"
   yymsp[0].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3509,11 +3518,11 @@ static void yy_rule_21(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 398 "sql_grammar.lime"
+#line 407 "sql_grammar.lime"
 {
     if (yymsp[-2].minor.yy81) { yymsp[-2].minor.yy81->setop = SX_SET_UNION; yymsp[-2].minor.yy81->rhs = yymsp[0].minor.yy81; } yylhsminor.yy81 = yymsp[-2].minor.yy81;
 }
-#line 3319 "sql_grammar.c"
+#line 3328 "sql_grammar.c"
   yymsp[-2].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3548,11 +3557,11 @@ static void yy_rule_22(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 401 "sql_grammar.lime"
+#line 410 "sql_grammar.lime"
 {
     if (yymsp[-3].minor.yy81) { yymsp[-3].minor.yy81->setop = SX_SET_UNION_ALL; yymsp[-3].minor.yy81->rhs = yymsp[0].minor.yy81; } yylhsminor.yy81 = yymsp[-3].minor.yy81;
 }
-#line 3349 "sql_grammar.c"
+#line 3358 "sql_grammar.c"
   yymsp[-3].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3587,11 +3596,11 @@ static void yy_rule_23(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 404 "sql_grammar.lime"
+#line 413 "sql_grammar.lime"
 {
     if (yymsp[-2].minor.yy81) { yymsp[-2].minor.yy81->setop = SX_SET_INTERSECT; yymsp[-2].minor.yy81->rhs = yymsp[0].minor.yy81; } yylhsminor.yy81 = yymsp[-2].minor.yy81;
 }
-#line 3379 "sql_grammar.c"
+#line 3388 "sql_grammar.c"
   yymsp[-2].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3626,11 +3635,11 @@ static void yy_rule_24(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 407 "sql_grammar.lime"
+#line 416 "sql_grammar.lime"
 {
     if (yymsp[-2].minor.yy81) { yymsp[-2].minor.yy81->setop = SX_SET_EXCEPT; yymsp[-2].minor.yy81->rhs = yymsp[0].minor.yy81; } yylhsminor.yy81 = yymsp[-2].minor.yy81;
 }
-#line 3409 "sql_grammar.c"
+#line 3418 "sql_grammar.c"
   yymsp[-2].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3665,7 +3674,7 @@ static void yy_rule_25(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 413 "sql_grammar.lime"
+#line 422 "sql_grammar.lime"
 {
     yylhsminor.yy81 = AST(pstate, sql_select_t);
     if (yylhsminor.yy81) {
@@ -3675,7 +3684,7 @@ static void yy_rule_25(yy_reduce_ctx *yy_ctx){
         yylhsminor.yy81->src = yymsp[-8].minor.yy0.src;   /* SELECT keyword; length resolved by the consumer */
     }
 }
-#line 3445 "sql_grammar.c"
+#line 3454 "sql_grammar.c"
   yymsp[-8].minor.yy81 = yylhsminor.yy81;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3710,9 +3719,9 @@ static void yy_rule_26(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 423 "sql_grammar.lime"
+#line 432 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 3473 "sql_grammar.c"
+#line 3482 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -3746,9 +3755,9 @@ static void yy_rule_27(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 424 "sql_grammar.lime"
+#line 433 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 3500 "sql_grammar.c"
+#line 3509 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -3782,9 +3791,9 @@ static void yy_rule_28(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 425 "sql_grammar.lime"
+#line 434 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 0; }
-#line 3527 "sql_grammar.c"
+#line 3536 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -3818,9 +3827,9 @@ static void yy_rule_29(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 427 "sql_grammar.lime"
+#line 436 "sql_grammar.lime"
 { yylhsminor.yy54 = mk_list(pstate); if (yylhsminor.yy54 && yymsp[0].minor.yy304) { yylhsminor.yy54->head = yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n = 1; } }
-#line 3554 "sql_grammar.c"
+#line 3563 "sql_grammar.c"
   yymsp[0].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3855,11 +3864,11 @@ static void yy_rule_30(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 428 "sql_grammar.lime"
+#line 437 "sql_grammar.lime"
 {
     yylhsminor.yy54 = yymsp[-2].minor.yy54; if (yylhsminor.yy54 && yymsp[0].minor.yy304) { if (yylhsminor.yy54->tail) yylhsminor.yy54->tail->next = yymsp[0].minor.yy304; else yylhsminor.yy54->head = yymsp[0].minor.yy304; yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n++; }
 }
-#line 3584 "sql_grammar.c"
+#line 3593 "sql_grammar.c"
   yymsp[-2].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3894,12 +3903,12 @@ static void yy_rule_31(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 432 "sql_grammar.lime"
+#line 441 "sql_grammar.lime"
 {
     yymsp[0].minor.yy304 = AST(pstate, sql_exprlist_item_t);
     if (yymsp[0].minor.yy304) { yymsp[0].minor.yy304->expr = mk_expr(pstate, SX_E_STAR); }
 }
-#line 3615 "sql_grammar.c"
+#line 3624 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -3933,13 +3942,13 @@ static void yy_rule_32(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 436 "sql_grammar.lime"
+#line 445 "sql_grammar.lime"
 {
     yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t);
     if (yylhsminor.yy304) { yylhsminor.yy304->expr = mk_expr(pstate, SX_E_STAR);
              if (yylhsminor.yy304->expr) { yylhsminor.yy304->expr->name[0] = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy304->expr->nname = 1; } }
 }
-#line 3646 "sql_grammar.c"
+#line 3655 "sql_grammar.c"
   yymsp[-2].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -3974,9 +3983,9 @@ static void yy_rule_33(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 441 "sql_grammar.lime"
+#line 450 "sql_grammar.lime"
 { yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t); if (yylhsminor.yy304) yylhsminor.yy304->expr = yymsp[0].minor.yy328; }
-#line 3674 "sql_grammar.c"
+#line 3683 "sql_grammar.c"
   yymsp[0].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4011,11 +4020,11 @@ static void yy_rule_34(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 442 "sql_grammar.lime"
+#line 451 "sql_grammar.lime"
 {
     yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t); if (yylhsminor.yy304) { yylhsminor.yy304->expr = yymsp[-2].minor.yy328; yylhsminor.yy304->alias = tok_str(yymsp[0].minor.yy0); }
 }
-#line 3704 "sql_grammar.c"
+#line 3713 "sql_grammar.c"
   yymsp[-2].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4050,11 +4059,11 @@ static void yy_rule_35(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 445 "sql_grammar.lime"
+#line 454 "sql_grammar.lime"
 {
     yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t); if (yylhsminor.yy304) { yylhsminor.yy304->expr = yymsp[-1].minor.yy328; yylhsminor.yy304->alias = tok_str(yymsp[0].minor.yy0); }
 }
-#line 3734 "sql_grammar.c"
+#line 3743 "sql_grammar.c"
   yymsp[-1].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4089,9 +4098,9 @@ static void yy_rule_36(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 449 "sql_grammar.lime"
+#line 458 "sql_grammar.lime"
 { yymsp[1].minor.yy331 = NULL; }
-#line 3762 "sql_grammar.c"
+#line 3771 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4125,9 +4134,9 @@ static void yy_rule_37(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 450 "sql_grammar.lime"
+#line 459 "sql_grammar.lime"
 { yymsp[-1].minor.yy331 = yymsp[0].minor.yy331; }
-#line 3789 "sql_grammar.c"
+#line 3798 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4161,9 +4170,9 @@ static void yy_rule_38(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 452 "sql_grammar.lime"
+#line 461 "sql_grammar.lime"
 { yylhsminor.yy331 = yymsp[0].minor.yy331; }
-#line 3816 "sql_grammar.c"
+#line 3825 "sql_grammar.c"
   yymsp[0].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4198,13 +4207,13 @@ static void yy_rule_39(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 453 "sql_grammar.lime"
+#line 462 "sql_grammar.lime"
 {
     if (yymsp[0].minor.yy331) yymsp[0].minor.yy331->join = SX_J_NONE;
     if (yymsp[-2].minor.yy331 == NULL) { yylhsminor.yy331 = yymsp[0].minor.yy331; }
-    else { sql_src_t *s = yymsp[-2].minor.yy331; while (s->next) s = s->next; s->next = yymsp[0].minor.yy331; yylhsminor.yy331 = yymsp[-2].minor.yy331; }
+    else { APPEND(yymsp[-2].minor.yy331, yymsp[0].minor.yy331); yylhsminor.yy331 = yymsp[-2].minor.yy331; }
 }
-#line 3848 "sql_grammar.c"
+#line 3857 "sql_grammar.c"
   yymsp[-2].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4239,15 +4248,15 @@ static void yy_rule_40(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 458 "sql_grammar.lime"
+#line 467 "sql_grammar.lime"
 {
     if (yymsp[-1].minor.yy331) { yymsp[-1].minor.yy331->join = (sql_join_type_t)yymsp[-2].minor.yy82; yymsp[-1].minor.yy331->on = yymsp[0].minor.yy220.on; yymsp[-1].minor.yy331->using_cols = yymsp[0].minor.yy220.using_cols; }
     if (yymsp[-1].minor.yy331 && yymsp[0].minor.yy220.using_cols != NULL)
         yymsp[-1].minor.yy331->on = using_on(pstate, yymsp[-3].minor.yy331, yymsp[-1].minor.yy331, yymsp[0].minor.yy220.using_cols, TK_EQ, TK_AND);
     if (yymsp[-3].minor.yy331 == NULL) { yylhsminor.yy331 = yymsp[-1].minor.yy331; }
-    else { sql_src_t *s = yymsp[-3].minor.yy331; while (s->next) s = s->next; s->next = yymsp[-1].minor.yy331; yylhsminor.yy331 = yymsp[-3].minor.yy331; }
+    else { APPEND(yymsp[-3].minor.yy331, yymsp[-1].minor.yy331); yylhsminor.yy331 = yymsp[-3].minor.yy331; }
 }
-#line 3882 "sql_grammar.c"
+#line 3891 "sql_grammar.c"
   yymsp[-3].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4282,9 +4291,9 @@ static void yy_rule_41(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 466 "sql_grammar.lime"
+#line 475 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = SX_J_INNER; }
-#line 3910 "sql_grammar.c"
+#line 3919 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4318,9 +4327,9 @@ static void yy_rule_42(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 467 "sql_grammar.lime"
+#line 476 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_INNER; }
-#line 3937 "sql_grammar.c"
+#line 3946 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4354,9 +4363,9 @@ static void yy_rule_43(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 468 "sql_grammar.lime"
+#line 477 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_LEFT; }
-#line 3964 "sql_grammar.c"
+#line 3973 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4390,9 +4399,9 @@ static void yy_rule_44(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 469 "sql_grammar.lime"
+#line 478 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = SX_J_LEFT; }
-#line 3991 "sql_grammar.c"
+#line 4000 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4426,9 +4435,9 @@ static void yy_rule_45(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 470 "sql_grammar.lime"
+#line 479 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_RIGHT; }
-#line 4018 "sql_grammar.c"
+#line 4027 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4462,9 +4471,9 @@ static void yy_rule_46(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 471 "sql_grammar.lime"
+#line 480 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = SX_J_RIGHT; }
-#line 4045 "sql_grammar.c"
+#line 4054 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4498,9 +4507,9 @@ static void yy_rule_47(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 472 "sql_grammar.lime"
+#line 481 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_FULL; }
-#line 4072 "sql_grammar.c"
+#line 4081 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4534,9 +4543,9 @@ static void yy_rule_48(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 473 "sql_grammar.lime"
+#line 482 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = SX_J_FULL; }
-#line 4099 "sql_grammar.c"
+#line 4108 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4570,9 +4579,9 @@ static void yy_rule_49(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 474 "sql_grammar.lime"
+#line 483 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_CROSS; }
-#line 4126 "sql_grammar.c"
+#line 4135 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4606,9 +4615,9 @@ static void yy_rule_50(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 475 "sql_grammar.lime"
+#line 484 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = SX_J_NATURAL; }
-#line 4153 "sql_grammar.c"
+#line 4162 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4642,9 +4651,9 @@ static void yy_rule_51(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 476 "sql_grammar.lime"
+#line 485 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = SX_J_NATURAL; }
-#line 4180 "sql_grammar.c"
+#line 4189 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4678,9 +4687,9 @@ static void yy_rule_52(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 479 "sql_grammar.lime"
+#line 488 "sql_grammar.lime"
 { yymsp[1].minor.yy220.on = NULL; yymsp[1].minor.yy220.using_cols = NULL; }
-#line 4207 "sql_grammar.c"
+#line 4216 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4714,9 +4723,9 @@ static void yy_rule_53(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 480 "sql_grammar.lime"
+#line 489 "sql_grammar.lime"
 { yymsp[-1].minor.yy220.on = yymsp[0].minor.yy328; yymsp[-1].minor.yy220.using_cols = NULL; }
-#line 4234 "sql_grammar.c"
+#line 4243 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4750,9 +4759,9 @@ static void yy_rule_54(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 481 "sql_grammar.lime"
+#line 490 "sql_grammar.lime"
 { yymsp[-3].minor.yy220.on = NULL; yymsp[-3].minor.yy220.using_cols = yymsp[-1].minor.yy54; }
-#line 4261 "sql_grammar.c"
+#line 4270 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -4786,11 +4795,11 @@ static void yy_rule_55(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 483 "sql_grammar.lime"
+#line 492 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t); if (yylhsminor.yy331) yylhsminor.yy331->table = tok_str(yymsp[0].minor.yy0);
 }
-#line 4290 "sql_grammar.c"
+#line 4299 "sql_grammar.c"
   yymsp[0].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4825,11 +4834,11 @@ static void yy_rule_56(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 486 "sql_grammar.lime"
+#line 495 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t); if (yylhsminor.yy331) { yylhsminor.yy331->schema = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy331->table = tok_str(yymsp[0].minor.yy0); }
 }
-#line 4320 "sql_grammar.c"
+#line 4329 "sql_grammar.c"
   yymsp[-2].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4864,11 +4873,11 @@ static void yy_rule_57(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 489 "sql_grammar.lime"
+#line 498 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t); if (yylhsminor.yy331) { yylhsminor.yy331->table = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy331->alias = tok_str(yymsp[0].minor.yy0); }
 }
-#line 4350 "sql_grammar.c"
+#line 4359 "sql_grammar.c"
   yymsp[-2].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4903,11 +4912,11 @@ static void yy_rule_58(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 492 "sql_grammar.lime"
+#line 501 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t); if (yylhsminor.yy331) { yylhsminor.yy331->table = tok_str(yymsp[-1].minor.yy0); yylhsminor.yy331->alias = tok_str(yymsp[0].minor.yy0); }
 }
-#line 4380 "sql_grammar.c"
+#line 4389 "sql_grammar.c"
   yymsp[-1].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4942,12 +4951,12 @@ static void yy_rule_59(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 495 "sql_grammar.lime"
+#line 504 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t);
     if (yylhsminor.yy331) { yylhsminor.yy331->subquery = yymsp[-1].minor.yy81; yylhsminor.yy331->subsrc = yymsp[-2].minor.yy0.src; yylhsminor.yy331->subsrclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 4411 "sql_grammar.c"
+#line 4420 "sql_grammar.c"
   yymsp[-2].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -4982,13 +4991,13 @@ static void yy_rule_60(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 499 "sql_grammar.lime"
+#line 508 "sql_grammar.lime"
 {
     yylhsminor.yy331 = AST(pstate, sql_src_t);
     if (yylhsminor.yy331) { yylhsminor.yy331->subquery = yymsp[-3].minor.yy81; yylhsminor.yy331->alias = tok_str(yymsp[0].minor.yy0);
              yylhsminor.yy331->subsrc = yymsp[-4].minor.yy0.src; yylhsminor.yy331->subsrclen = (uint32_t)((yymsp[-2].minor.yy0.src + yymsp[-2].minor.yy0.srclen) - yymsp[-4].minor.yy0.src); }
 }
-#line 4443 "sql_grammar.c"
+#line 4452 "sql_grammar.c"
   yymsp[-4].minor.yy331 = yylhsminor.yy331;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5023,9 +5032,9 @@ static void yy_rule_61(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 505 "sql_grammar.lime"
+#line 514 "sql_grammar.lime"
 { yymsp[1].minor.yy328 = NULL; }
-#line 4471 "sql_grammar.c"
+#line 4480 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5059,9 +5068,9 @@ static void yy_rule_62(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 506 "sql_grammar.lime"
+#line 515 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = yymsp[0].minor.yy328; }
-#line 4498 "sql_grammar.c"
+#line 4507 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5095,9 +5104,9 @@ static void yy_rule_63(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 508 "sql_grammar.lime"
+#line 517 "sql_grammar.lime"
 { yymsp[1].minor.yy54 = NULL; }
-#line 4525 "sql_grammar.c"
+#line 4534 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5131,9 +5140,9 @@ static void yy_rule_64(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 509 "sql_grammar.lime"
+#line 518 "sql_grammar.lime"
 { yymsp[-2].minor.yy54 = yymsp[0].minor.yy54; }
-#line 4552 "sql_grammar.c"
+#line 4561 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5167,9 +5176,9 @@ static void yy_rule_65(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 511 "sql_grammar.lime"
+#line 520 "sql_grammar.lime"
 { yymsp[1].minor.yy328 = NULL; }
-#line 4579 "sql_grammar.c"
+#line 4588 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5203,9 +5212,9 @@ static void yy_rule_66(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 512 "sql_grammar.lime"
+#line 521 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = yymsp[0].minor.yy328; }
-#line 4606 "sql_grammar.c"
+#line 4615 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5239,9 +5248,9 @@ static void yy_rule_67(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 514 "sql_grammar.lime"
+#line 523 "sql_grammar.lime"
 { yymsp[1].minor.yy54 = NULL; }
-#line 4633 "sql_grammar.c"
+#line 4642 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5275,9 +5284,9 @@ static void yy_rule_68(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 515 "sql_grammar.lime"
+#line 524 "sql_grammar.lime"
 { yymsp[-2].minor.yy54 = yymsp[0].minor.yy54; }
-#line 4660 "sql_grammar.c"
+#line 4669 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5311,9 +5320,9 @@ static void yy_rule_69(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 517 "sql_grammar.lime"
+#line 526 "sql_grammar.lime"
 { yylhsminor.yy54 = mk_list(pstate); if (yylhsminor.yy54 && yymsp[0].minor.yy304) { yylhsminor.yy54->head = yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n = 1; } }
-#line 4687 "sql_grammar.c"
+#line 4696 "sql_grammar.c"
   yymsp[0].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5348,11 +5357,11 @@ static void yy_rule_70(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 518 "sql_grammar.lime"
+#line 527 "sql_grammar.lime"
 {
     yylhsminor.yy54 = yymsp[-2].minor.yy54; if (yylhsminor.yy54 && yymsp[0].minor.yy304) { if (yylhsminor.yy54->tail) yylhsminor.yy54->tail->next = yymsp[0].minor.yy304; else yylhsminor.yy54->head = yymsp[0].minor.yy304; yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n++; }
 }
-#line 4717 "sql_grammar.c"
+#line 4726 "sql_grammar.c"
   yymsp[-2].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5387,12 +5396,12 @@ static void yy_rule_71(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 524 "sql_grammar.lime"
+#line 533 "sql_grammar.lime"
 {
     yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t);
     if (yylhsminor.yy304) { yylhsminor.yy304->expr = yymsp[-2].minor.yy328; yylhsminor.yy304->sort = yymsp[-1].minor.yy82; yylhsminor.yy304->nulls = yymsp[0].minor.yy82; }
 }
-#line 4748 "sql_grammar.c"
+#line 4757 "sql_grammar.c"
   yymsp[-2].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5427,9 +5436,9 @@ static void yy_rule_72(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 528 "sql_grammar.lime"
+#line 537 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 1; }
-#line 4776 "sql_grammar.c"
+#line 4785 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5463,9 +5472,9 @@ static void yy_rule_73(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 529 "sql_grammar.lime"
+#line 538 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 4803 "sql_grammar.c"
+#line 4812 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5499,9 +5508,9 @@ static void yy_rule_74(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 530 "sql_grammar.lime"
+#line 539 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 2; }
-#line 4830 "sql_grammar.c"
+#line 4839 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5535,9 +5544,9 @@ static void yy_rule_75(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 531 "sql_grammar.lime"
+#line 540 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 4857 "sql_grammar.c"
+#line 4866 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5571,9 +5580,9 @@ static void yy_rule_76(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 532 "sql_grammar.lime"
+#line 541 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 1; }
-#line 4884 "sql_grammar.c"
+#line 4893 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5607,9 +5616,9 @@ static void yy_rule_77(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 533 "sql_grammar.lime"
+#line 542 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 2; }
-#line 4911 "sql_grammar.c"
+#line 4920 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5643,9 +5652,9 @@ static void yy_rule_78(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 536 "sql_grammar.lime"
+#line 545 "sql_grammar.lime"
 { yymsp[1].minor.yy58.limit = NULL; yymsp[1].minor.yy58.offset = NULL; }
-#line 4938 "sql_grammar.c"
+#line 4947 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5679,9 +5688,9 @@ static void yy_rule_79(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 537 "sql_grammar.lime"
+#line 546 "sql_grammar.lime"
 { yymsp[-1].minor.yy58.limit = yymsp[0].minor.yy328; yymsp[-1].minor.yy58.offset = NULL; }
-#line 4965 "sql_grammar.c"
+#line 4974 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5715,9 +5724,9 @@ static void yy_rule_80(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 538 "sql_grammar.lime"
+#line 547 "sql_grammar.lime"
 { yymsp[-3].minor.yy58.limit = yymsp[-2].minor.yy328; yymsp[-3].minor.yy58.offset = yymsp[0].minor.yy328; }
-#line 4992 "sql_grammar.c"
+#line 5001 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5751,9 +5760,9 @@ static void yy_rule_81(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 539 "sql_grammar.lime"
+#line 548 "sql_grammar.lime"
 { yymsp[-3].minor.yy58.limit = yymsp[0].minor.yy328; yymsp[-3].minor.yy58.offset = yymsp[-2].minor.yy328; }
-#line 5019 "sql_grammar.c"
+#line 5028 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5787,9 +5796,9 @@ static void yy_rule_82(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 547 "sql_grammar.lime"
+#line 556 "sql_grammar.lime"
 { yymsp[-1].minor.yy143.list = yymsp[0].minor.yy237; yymsp[-1].minor.yy143.rec = 0; }
-#line 5046 "sql_grammar.c"
+#line 5055 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5823,9 +5832,9 @@ static void yy_rule_83(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 548 "sql_grammar.lime"
+#line 557 "sql_grammar.lime"
 { yymsp[-2].minor.yy143.list = yymsp[0].minor.yy237; yymsp[-2].minor.yy143.rec = 1; }
-#line 5073 "sql_grammar.c"
+#line 5082 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -5859,9 +5868,9 @@ static void yy_rule_84(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 550 "sql_grammar.lime"
+#line 559 "sql_grammar.lime"
 { yylhsminor.yy237 = yymsp[0].minor.yy237; }
-#line 5100 "sql_grammar.c"
+#line 5109 "sql_grammar.c"
   yymsp[0].minor.yy237 = yylhsminor.yy237;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5896,12 +5905,12 @@ static void yy_rule_85(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 551 "sql_grammar.lime"
+#line 560 "sql_grammar.lime"
 {
     if (yymsp[-2].minor.yy237 == NULL) { yylhsminor.yy237 = yymsp[0].minor.yy237; }
-    else { sql_cte_t *s = yymsp[-2].minor.yy237; while (s->next) s = s->next; s->next = yymsp[0].minor.yy237; yylhsminor.yy237 = yymsp[-2].minor.yy237; }
+    else { APPEND(yymsp[-2].minor.yy237, yymsp[0].minor.yy237); yylhsminor.yy237 = yymsp[-2].minor.yy237; }
 }
-#line 5131 "sql_grammar.c"
+#line 5140 "sql_grammar.c"
   yymsp[-2].minor.yy237 = yylhsminor.yy237;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5936,13 +5945,13 @@ static void yy_rule_86(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 556 "sql_grammar.lime"
+#line 565 "sql_grammar.lime"
 {
     yylhsminor.yy237 = AST(pstate, sql_cte_t);
     if (yylhsminor.yy237) { yylhsminor.yy237->name = tok_str(yymsp[-4].minor.yy0); yylhsminor.yy237->select = yymsp[-1].minor.yy81;
              yylhsminor.yy237->src = yymsp[-2].minor.yy0.src; yylhsminor.yy237->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 5163 "sql_grammar.c"
+#line 5172 "sql_grammar.c"
   yymsp[-4].minor.yy237 = yylhsminor.yy237;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -5977,13 +5986,13 @@ static void yy_rule_87(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 561 "sql_grammar.lime"
+#line 570 "sql_grammar.lime"
 {
     yylhsminor.yy237 = AST(pstate, sql_cte_t);
     if (yylhsminor.yy237) { yylhsminor.yy237->name = tok_str(yymsp[-7].minor.yy0); yylhsminor.yy237->cols = yymsp[-5].minor.yy54; yylhsminor.yy237->select = yymsp[-1].minor.yy81;
              yylhsminor.yy237->src = yymsp[-2].minor.yy0.src; yylhsminor.yy237->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 5195 "sql_grammar.c"
+#line 5204 "sql_grammar.c"
   yymsp[-7].minor.yy237 = yylhsminor.yy237;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6018,7 +6027,7 @@ static void yy_rule_88(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 569 "sql_grammar.lime"
+#line 578 "sql_grammar.lime"
 {
     sql_insert_t *ins = yymsp[0].minor.yy268 ? yymsp[0].minor.yy268 : AST(pstate, sql_insert_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6027,7 +6036,7 @@ static void yy_rule_88(yy_reduce_ctx *yy_ctx){
         yymsp[-4].minor.yy285->kind = SQL_KIND_INSERT; yymsp[-4].minor.yy285->u.insert = ins;
     }
 }
-#line 5230 "sql_grammar.c"
+#line 5239 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6061,7 +6070,7 @@ static void yy_rule_89(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 577 "sql_grammar.lime"
+#line 586 "sql_grammar.lime"
 {
     sql_insert_t *ins = AST(pstate, sql_insert_t);
     yymsp[-5].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6070,7 +6079,7 @@ static void yy_rule_89(yy_reduce_ctx *yy_ctx){
         yymsp[-5].minor.yy285->kind = SQL_KIND_INSERT; yymsp[-5].minor.yy285->u.insert = ins;
     }
 }
-#line 5264 "sql_grammar.c"
+#line 5273 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6104,7 +6113,7 @@ static void yy_rule_90(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 585 "sql_grammar.lime"
+#line 594 "sql_grammar.lime"
 {
     sql_insert_t *ins = AST(pstate, sql_insert_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6113,7 +6122,7 @@ static void yy_rule_90(yy_reduce_ctx *yy_ctx){
         yymsp[-4].minor.yy285->kind = SQL_KIND_INSERT; yymsp[-4].minor.yy285->u.insert = ins;
     }
 }
-#line 5298 "sql_grammar.c"
+#line 5307 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6147,7 +6156,7 @@ static void yy_rule_91(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 593 "sql_grammar.lime"
+#line 602 "sql_grammar.lime"
 {
     sql_insert_t *ins = yymsp[0].minor.yy268 ? yymsp[0].minor.yy268 : AST(pstate, sql_insert_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6156,7 +6165,7 @@ static void yy_rule_91(yy_reduce_ctx *yy_ctx){
         yymsp[-4].minor.yy285->kind = SQL_KIND_INSERT; yymsp[-4].minor.yy285->u.insert = ins;
     }
 }
-#line 5332 "sql_grammar.c"
+#line 5341 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6190,9 +6199,9 @@ static void yy_rule_92(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 603 "sql_grammar.lime"
+#line 612 "sql_grammar.lime"
 { yylhsminor.yy153.schema.p = NULL; yylhsminor.yy153.schema.len = 0; yylhsminor.yy153.table = tok_str(yymsp[0].minor.yy0); }
-#line 5359 "sql_grammar.c"
+#line 5368 "sql_grammar.c"
   yymsp[0].minor.yy153 = yylhsminor.yy153;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6227,9 +6236,9 @@ static void yy_rule_93(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 604 "sql_grammar.lime"
+#line 613 "sql_grammar.lime"
 { yylhsminor.yy153.schema = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy153.table = tok_str(yymsp[0].minor.yy0); }
-#line 5387 "sql_grammar.c"
+#line 5396 "sql_grammar.c"
   yymsp[-2].minor.yy153 = yylhsminor.yy153;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6264,9 +6273,9 @@ static void yy_rule_94(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 606 "sql_grammar.lime"
+#line 615 "sql_grammar.lime"
 { yymsp[1].minor.yy54 = NULL; }
-#line 5415 "sql_grammar.c"
+#line 5424 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6300,9 +6309,9 @@ static void yy_rule_95(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 607 "sql_grammar.lime"
+#line 616 "sql_grammar.lime"
 { yymsp[-2].minor.yy54 = yymsp[-1].minor.yy54; }
-#line 5442 "sql_grammar.c"
+#line 5451 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6336,7 +6345,7 @@ static void yy_rule_96(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 609 "sql_grammar.lime"
+#line 618 "sql_grammar.lime"
 {
     yymsp[-3].minor.yy268 = AST(pstate, sql_insert_t);
     if (yymsp[-3].minor.yy268) {
@@ -6344,7 +6353,7 @@ static void yy_rule_96(yy_reduce_ctx *yy_ctx){
         if (yymsp[-3].minor.yy268->rows) { yymsp[-3].minor.yy268->rows[0] = yymsp[-1].minor.yy54; yymsp[-3].minor.yy268->n_rows = 1; }
     }
 }
-#line 5475 "sql_grammar.c"
+#line 5484 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6378,7 +6387,7 @@ static void yy_rule_97(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 618 "sql_grammar.lime"
+#line 627 "sql_grammar.lime"
 {
     yylhsminor.yy268 = yymsp[-4].minor.yy268;
     if (yylhsminor.yy268 && (yylhsminor.yy268->n_rows & (yylhsminor.yy268->n_rows - 1)) == 0) {
@@ -6393,7 +6402,7 @@ static void yy_rule_97(yy_reduce_ctx *yy_ctx){
     }
     if (yylhsminor.yy268) yylhsminor.yy268->rows[yylhsminor.yy268->n_rows++] = yymsp[-1].minor.yy54;
 }
-#line 5515 "sql_grammar.c"
+#line 5524 "sql_grammar.c"
   yymsp[-4].minor.yy268 = yylhsminor.yy268;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6428,7 +6437,7 @@ static void yy_rule_98(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 635 "sql_grammar.lime"
+#line 644 "sql_grammar.lime"
 {
     sql_update_t *up = AST(pstate, sql_update_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6437,7 +6446,7 @@ static void yy_rule_98(yy_reduce_ctx *yy_ctx){
         yymsp[-4].minor.yy285->kind = SQL_KIND_UPDATE; yymsp[-4].minor.yy285->u.update = up;
     }
 }
-#line 5550 "sql_grammar.c"
+#line 5559 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6471,9 +6480,9 @@ static void yy_rule_99(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 644 "sql_grammar.lime"
+#line 653 "sql_grammar.lime"
 { yylhsminor.yy370 = yymsp[0].minor.yy370; }
-#line 5577 "sql_grammar.c"
+#line 5586 "sql_grammar.c"
   yymsp[0].minor.yy370 = yylhsminor.yy370;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6508,12 +6517,12 @@ static void yy_rule_100(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 645 "sql_grammar.lime"
+#line 654 "sql_grammar.lime"
 {
     if (yymsp[-2].minor.yy370 == NULL) { yylhsminor.yy370 = yymsp[0].minor.yy370; }
-    else { sql_assign_t *s = yymsp[-2].minor.yy370; while (s->next) s = s->next; s->next = yymsp[0].minor.yy370; yylhsminor.yy370 = yymsp[-2].minor.yy370; }
+    else { APPEND(yymsp[-2].minor.yy370, yymsp[0].minor.yy370); yylhsminor.yy370 = yymsp[-2].minor.yy370; }
 }
-#line 5608 "sql_grammar.c"
+#line 5617 "sql_grammar.c"
   yymsp[-2].minor.yy370 = yylhsminor.yy370;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6548,11 +6557,11 @@ static void yy_rule_101(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 650 "sql_grammar.lime"
+#line 659 "sql_grammar.lime"
 {
     yylhsminor.yy370 = AST(pstate, sql_assign_t); if (yylhsminor.yy370) { yylhsminor.yy370->col = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy370->val = yymsp[0].minor.yy328; }
 }
-#line 5638 "sql_grammar.c"
+#line 5647 "sql_grammar.c"
   yymsp[-2].minor.yy370 = yylhsminor.yy370;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6587,7 +6596,7 @@ static void yy_rule_102(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 656 "sql_grammar.lime"
+#line 665 "sql_grammar.lime"
 {
     sql_delete_t *d = AST(pstate, sql_delete_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6596,7 +6605,7 @@ static void yy_rule_102(yy_reduce_ctx *yy_ctx){
         yymsp[-3].minor.yy285->kind = SQL_KIND_DELETE; yymsp[-3].minor.yy285->u.del = d;
     }
 }
-#line 5673 "sql_grammar.c"
+#line 5682 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6630,7 +6639,7 @@ static void yy_rule_103(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 668 "sql_grammar.lime"
+#line 677 "sql_grammar.lime"
 {
     sql_create_t *cr = AST(pstate, sql_create_t);
     yymsp[-7].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6640,7 +6649,7 @@ static void yy_rule_103(yy_reduce_ctx *yy_ctx){
         yymsp[-7].minor.yy285->kind = SQL_KIND_CREATE; yymsp[-7].minor.yy285->u.create = cr;
     }
 }
-#line 5708 "sql_grammar.c"
+#line 5717 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6674,7 +6683,7 @@ static void yy_rule_104(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 678 "sql_grammar.lime"
+#line 687 "sql_grammar.lime"
 {
     sql_create_t *cr = AST(pstate, sql_create_t);
     yymsp[-6].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6684,7 +6693,7 @@ static void yy_rule_104(yy_reduce_ctx *yy_ctx){
         yymsp[-6].minor.yy285->kind = SQL_KIND_CREATE; yymsp[-6].minor.yy285->u.create = cr;
     }
 }
-#line 5743 "sql_grammar.c"
+#line 5752 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6718,7 +6727,7 @@ static void yy_rule_105(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 688 "sql_grammar.lime"
+#line 697 "sql_grammar.lime"
 {
     sql_create_t *cr = AST(pstate, sql_create_t);
     yymsp[-9].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6729,7 +6738,7 @@ static void yy_rule_105(yy_reduce_ctx *yy_ctx){
         yymsp[-9].minor.yy285->kind = SQL_KIND_CREATE; yymsp[-9].minor.yy285->u.create = cr;
     }
 }
-#line 5779 "sql_grammar.c"
+#line 5788 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6763,7 +6772,7 @@ static void yy_rule_106(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 699 "sql_grammar.lime"
+#line 708 "sql_grammar.lime"
 {
     sql_create_t *cr = AST(pstate, sql_create_t);
     yymsp[-6].minor.yy285 = AST(pstate, sql_stmt_t);
@@ -6773,7 +6782,7 @@ static void yy_rule_106(yy_reduce_ctx *yy_ctx){
         yymsp[-6].minor.yy285->kind = SQL_KIND_CREATE; yymsp[-6].minor.yy285->u.create = cr;
     }
 }
-#line 5814 "sql_grammar.c"
+#line 5823 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6807,12 +6816,12 @@ static void yy_rule_107(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 712 "sql_grammar.lime"
+#line 721 "sql_grammar.lime"
 {
     yylhsminor.yy54 = mk_list(pstate);
     if (yylhsminor.yy54 && yymsp[0].minor.yy304) { yylhsminor.yy54->head = yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n = 1; }
 }
-#line 5844 "sql_grammar.c"
+#line 5853 "sql_grammar.c"
   yymsp[0].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6847,12 +6856,12 @@ static void yy_rule_108(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 716 "sql_grammar.lime"
+#line 725 "sql_grammar.lime"
 {
     yylhsminor.yy54 = yymsp[-2].minor.yy54;
     if (yylhsminor.yy54 && yymsp[0].minor.yy304) { if (yylhsminor.yy54->tail) yylhsminor.yy54->tail->next = yymsp[0].minor.yy304; else yylhsminor.yy54->head = yymsp[0].minor.yy304; yylhsminor.yy54->tail = yymsp[0].minor.yy304; yylhsminor.yy54->n++; }
 }
-#line 5875 "sql_grammar.c"
+#line 5884 "sql_grammar.c"
   yymsp[-2].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6887,14 +6896,14 @@ static void yy_rule_109(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 720 "sql_grammar.lime"
+#line 729 "sql_grammar.lime"
 {
     sql_expr_t *c = mk_expr(pstate, SX_E_COLUMN);
     yylhsminor.yy304 = AST(pstate, sql_exprlist_item_t);
     if (c) { c->name[0] = tok_str(yymsp[-1].minor.yy0); c->nname = 1; }
     if (yylhsminor.yy304) { yylhsminor.yy304->expr = c; yylhsminor.yy304->sort = yymsp[0].minor.yy82; }
 }
-#line 5908 "sql_grammar.c"
+#line 5917 "sql_grammar.c"
   yymsp[-1].minor.yy304 = yylhsminor.yy304;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -6929,9 +6938,9 @@ static void yy_rule_110(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 727 "sql_grammar.lime"
+#line 736 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 1; }
-#line 5936 "sql_grammar.c"
+#line 5945 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -6965,9 +6974,9 @@ static void yy_rule_111(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 728 "sql_grammar.lime"
+#line 737 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 5963 "sql_grammar.c"
+#line 5972 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7001,9 +7010,9 @@ static void yy_rule_112(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 729 "sql_grammar.lime"
+#line 738 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 2; }
-#line 5990 "sql_grammar.c"
+#line 5999 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7037,9 +7046,9 @@ static void yy_rule_113(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 734 "sql_grammar.lime"
+#line 743 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 6017 "sql_grammar.c"
+#line 6026 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7073,9 +7082,9 @@ static void yy_rule_114(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 735 "sql_grammar.lime"
+#line 744 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 6044 "sql_grammar.c"
+#line 6053 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7109,9 +7118,9 @@ static void yy_rule_115(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 736 "sql_grammar.lime"
+#line 745 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 6071 "sql_grammar.c"
+#line 6080 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7145,9 +7154,9 @@ static void yy_rule_116(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 738 "sql_grammar.lime"
+#line 747 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 6098 "sql_grammar.c"
+#line 6107 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7181,9 +7190,9 @@ static void yy_rule_117(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 739 "sql_grammar.lime"
+#line 748 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 1; }
-#line 6125 "sql_grammar.c"
+#line 6134 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7217,9 +7226,9 @@ static void yy_rule_118(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 741 "sql_grammar.lime"
+#line 750 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 6152 "sql_grammar.c"
+#line 6161 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7253,9 +7262,9 @@ static void yy_rule_119(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 742 "sql_grammar.lime"
+#line 751 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = 1; }
-#line 6179 "sql_grammar.c"
+#line 6188 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7289,9 +7298,9 @@ static void yy_rule_120(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 754 "sql_grammar.lime"
+#line 763 "sql_grammar.lime"
 { yylhsminor.yy174 = yymsp[0].minor.yy174; }
-#line 6206 "sql_grammar.c"
+#line 6215 "sql_grammar.c"
   yymsp[0].minor.yy174 = yylhsminor.yy174;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7326,13 +7335,13 @@ static void yy_rule_121(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 755 "sql_grammar.lime"
+#line 764 "sql_grammar.lime"
 {
     if (yymsp[0].minor.yy174 == NULL) { yylhsminor.yy174 = yymsp[-2].minor.yy174; }                    /* a constraint: no column */
     else if (yymsp[-2].minor.yy174 == NULL) { yylhsminor.yy174 = yymsp[0].minor.yy174; }
-    else { sql_coldef_t *s = yymsp[-2].minor.yy174; while (s->next) s = s->next; s->next = yymsp[0].minor.yy174; yylhsminor.yy174 = yymsp[-2].minor.yy174; }
+    else { APPEND(yymsp[-2].minor.yy174, yymsp[0].minor.yy174); yylhsminor.yy174 = yymsp[-2].minor.yy174; }
 }
-#line 6238 "sql_grammar.c"
+#line 6247 "sql_grammar.c"
   yymsp[-2].minor.yy174 = yylhsminor.yy174;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7367,9 +7376,9 @@ static void yy_rule_122(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 761 "sql_grammar.lime"
+#line 770 "sql_grammar.lime"
 { yylhsminor.yy174 = yymsp[0].minor.yy174; }
-#line 6266 "sql_grammar.c"
+#line 6275 "sql_grammar.c"
   yymsp[0].minor.yy174 = yylhsminor.yy174;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7404,9 +7413,9 @@ static void yy_rule_123(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 762 "sql_grammar.lime"
+#line 771 "sql_grammar.lime"
 { yylhsminor.yy174 = yymsp[0].minor.yy174; }
-#line 6294 "sql_grammar.c"
+#line 6303 "sql_grammar.c"
   yymsp[0].minor.yy174 = yylhsminor.yy174;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7441,14 +7450,14 @@ static void yy_rule_124(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 764 "sql_grammar.lime"
+#line 773 "sql_grammar.lime"
 {
     yylhsminor.yy174 = AST(pstate, sql_coldef_t);
     if (yylhsminor.yy174) { yylhsminor.yy174->name = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy174->type = yymsp[-1].minor.yy84;
              yylhsminor.yy174->primary = (yymsp[0].minor.yy82 & 1) != 0; yylhsminor.yy174->notnull = (yymsp[0].minor.yy82 & 2) != 0;
              yylhsminor.yy174->unique = (yymsp[0].minor.yy82 & 4) != 0; }
 }
-#line 6327 "sql_grammar.c"
+#line 6336 "sql_grammar.c"
   yymsp[-2].minor.yy174 = yylhsminor.yy174;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7483,9 +7492,9 @@ static void yy_rule_125(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 773 "sql_grammar.lime"
+#line 782 "sql_grammar.lime"
 { yymsp[1].minor.yy84.p = NULL; yymsp[1].minor.yy84.len = 0; }
-#line 6355 "sql_grammar.c"
+#line 6364 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7519,9 +7528,9 @@ static void yy_rule_126(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 774 "sql_grammar.lime"
+#line 783 "sql_grammar.lime"
 { yylhsminor.yy84 = tok_str(yymsp[0].minor.yy0); }
-#line 6382 "sql_grammar.c"
+#line 6391 "sql_grammar.c"
   yymsp[0].minor.yy84 = yylhsminor.yy84;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7556,9 +7565,9 @@ static void yy_rule_127(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 775 "sql_grammar.lime"
+#line 784 "sql_grammar.lime"
 { yylhsminor.yy84 = tok_str(yymsp[-3].minor.yy0); }
-#line 6410 "sql_grammar.c"
+#line 6419 "sql_grammar.c"
   yymsp[-3].minor.yy84 = yylhsminor.yy84;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7593,9 +7602,9 @@ static void yy_rule_128(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 776 "sql_grammar.lime"
+#line 785 "sql_grammar.lime"
 { yylhsminor.yy84 = tok_str(yymsp[-5].minor.yy0); }
-#line 6438 "sql_grammar.c"
+#line 6447 "sql_grammar.c"
   yymsp[-5].minor.yy84 = yylhsminor.yy84;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7630,9 +7639,9 @@ static void yy_rule_129(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 780 "sql_grammar.lime"
+#line 789 "sql_grammar.lime"
 { yylhsminor.yy0 = yymsp[0].minor.yy0; }
-#line 6466 "sql_grammar.c"
+#line 6475 "sql_grammar.c"
   yymsp[0].minor.yy0 = yylhsminor.yy0;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7667,14 +7676,14 @@ static void yy_rule_130(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 781 "sql_grammar.lime"
+#line 790 "sql_grammar.lime"
 {
     /* Several words: the verbatim source slice over all of them (a
      * dequoted word's value may live in the arena, not in the text). */
     yylhsminor.yy0.src = yymsp[-1].minor.yy0.src; yylhsminor.yy0.srclen = (int)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-1].minor.yy0.src);
     yylhsminor.yy0.p = yylhsminor.yy0.src; yylhsminor.yy0.len = yylhsminor.yy0.srclen;
 }
-#line 6499 "sql_grammar.c"
+#line 6508 "sql_grammar.c"
   yymsp[-1].minor.yy0 = yylhsminor.yy0;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7709,9 +7718,9 @@ static void yy_rule_131(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 790 "sql_grammar.lime"
+#line 799 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 6527 "sql_grammar.c"
+#line 6536 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7745,9 +7754,9 @@ static void yy_rule_132(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 791 "sql_grammar.lime"
+#line 800 "sql_grammar.lime"
 { yylhsminor.yy82 = yymsp[-1].minor.yy82 | yymsp[0].minor.yy82; }
-#line 6554 "sql_grammar.c"
+#line 6563 "sql_grammar.c"
   yymsp[-1].minor.yy82 = yylhsminor.yy82;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -7782,9 +7791,9 @@ static void yy_rule_133(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 793 "sql_grammar.lime"
+#line 802 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 1; }
-#line 6582 "sql_grammar.c"
+#line 6591 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7818,9 +7827,9 @@ static void yy_rule_134(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 794 "sql_grammar.lime"
+#line 803 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = 1; }
-#line 6609 "sql_grammar.c"
+#line 6618 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7854,9 +7863,9 @@ static void yy_rule_135(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 795 "sql_grammar.lime"
+#line 804 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = 1; }
-#line 6636 "sql_grammar.c"
+#line 6645 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7890,9 +7899,9 @@ static void yy_rule_136(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 796 "sql_grammar.lime"
+#line 805 "sql_grammar.lime"
 { yymsp[-2].minor.yy82 = 1; }
-#line 6663 "sql_grammar.c"
+#line 6672 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7926,9 +7935,9 @@ static void yy_rule_137(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 797 "sql_grammar.lime"
+#line 806 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 2; }
-#line 6690 "sql_grammar.c"
+#line 6699 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7962,9 +7971,9 @@ static void yy_rule_138(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 798 "sql_grammar.lime"
+#line 807 "sql_grammar.lime"
 { yymsp[0].minor.yy82 = 4; }
-#line 6717 "sql_grammar.c"
+#line 6726 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -7998,9 +8007,9 @@ static void yy_rule_139(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 799 "sql_grammar.lime"
+#line 808 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 0; }
-#line 6744 "sql_grammar.c"
+#line 6753 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8034,9 +8043,9 @@ static void yy_rule_140(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 800 "sql_grammar.lime"
+#line 809 "sql_grammar.lime"
 { yymsp[-3].minor.yy82 = 0; }
-#line 6771 "sql_grammar.c"
+#line 6780 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8070,9 +8079,9 @@ static void yy_rule_141(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 801 "sql_grammar.lime"
+#line 810 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 0; }
-#line 6798 "sql_grammar.c"
+#line 6807 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8106,9 +8115,9 @@ static void yy_rule_142(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 802 "sql_grammar.lime"
+#line 811 "sql_grammar.lime"
 { yymsp[-4].minor.yy82 = 0; }
-#line 6825 "sql_grammar.c"
+#line 6834 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8142,12 +8151,12 @@ static void yy_rule_143(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 808 "sql_grammar.lime"
+#line 817 "sql_grammar.lime"
 {
     yymsp[-4].minor.yy174 = AST(pstate, sql_coldef_t);
     if (yymsp[-4].minor.yy174) { yymsp[-4].minor.yy174->cons = SX_CONS_PRIMARY; yymsp[-4].minor.yy174->cons_cols = yymsp[-1].minor.yy54; }
 }
-#line 6855 "sql_grammar.c"
+#line 6864 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8181,12 +8190,12 @@ static void yy_rule_144(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 812 "sql_grammar.lime"
+#line 821 "sql_grammar.lime"
 {
     yymsp[-3].minor.yy174 = AST(pstate, sql_coldef_t);
     if (yymsp[-3].minor.yy174) { yymsp[-3].minor.yy174->cons = SX_CONS_UNIQUE; yymsp[-3].minor.yy174->cons_cols = yymsp[-1].minor.yy54; }
 }
-#line 6885 "sql_grammar.c"
+#line 6894 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8220,9 +8229,9 @@ static void yy_rule_145(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 816 "sql_grammar.lime"
+#line 825 "sql_grammar.lime"
 { yymsp[-6].minor.yy174 = NULL; }
-#line 6912 "sql_grammar.c"
+#line 6921 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8256,9 +8265,9 @@ static void yy_rule_146(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 817 "sql_grammar.lime"
+#line 826 "sql_grammar.lime"
 { yymsp[-9].minor.yy174 = NULL; }
-#line 6939 "sql_grammar.c"
+#line 6948 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8292,9 +8301,9 @@ static void yy_rule_147(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 818 "sql_grammar.lime"
+#line 827 "sql_grammar.lime"
 { yymsp[-3].minor.yy174 = NULL; }
-#line 6966 "sql_grammar.c"
+#line 6975 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8328,14 +8337,14 @@ static void yy_rule_148(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 822 "sql_grammar.lime"
+#line 831 "sql_grammar.lime"
 {
     sql_drop_t *d = AST(pstate, sql_drop_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && d) { d->kind = SX_DR_TABLE; d->if_exists = yymsp[-1].minor.yy82; d->schema = yymsp[0].minor.yy153.schema; d->name = yymsp[0].minor.yy153.table;
                   yymsp[-3].minor.yy285->kind = SQL_KIND_DROP; yymsp[-3].minor.yy285->u.drop = d; }
 }
-#line 6998 "sql_grammar.c"
+#line 7007 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8369,14 +8378,14 @@ static void yy_rule_149(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 828 "sql_grammar.lime"
+#line 837 "sql_grammar.lime"
 {
     sql_drop_t *d = AST(pstate, sql_drop_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && d) { d->kind = SX_DR_INDEX; d->if_exists = yymsp[-1].minor.yy82; d->schema = yymsp[0].minor.yy153.schema; d->name = yymsp[0].minor.yy153.table;
                   yymsp[-3].minor.yy285->kind = SQL_KIND_DROP; yymsp[-3].minor.yy285->u.drop = d; }
 }
-#line 7030 "sql_grammar.c"
+#line 7039 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8410,14 +8419,14 @@ static void yy_rule_150(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 834 "sql_grammar.lime"
+#line 843 "sql_grammar.lime"
 {
     sql_drop_t *d = AST(pstate, sql_drop_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && d) { d->kind = SX_DR_VIEW; d->if_exists = yymsp[-1].minor.yy82; d->schema = yymsp[0].minor.yy153.schema; d->name = yymsp[0].minor.yy153.table;
                   yymsp[-3].minor.yy285->kind = SQL_KIND_DROP; yymsp[-3].minor.yy285->u.drop = d; }
 }
-#line 7062 "sql_grammar.c"
+#line 7071 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8451,14 +8460,14 @@ static void yy_rule_151(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 840 "sql_grammar.lime"
+#line 849 "sql_grammar.lime"
 {
     sql_drop_t *d = AST(pstate, sql_drop_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && d) { d->kind = SX_DR_TRIGGER; d->if_exists = yymsp[-1].minor.yy82; d->schema = yymsp[0].minor.yy153.schema; d->name = yymsp[0].minor.yy153.table;
                   yymsp[-3].minor.yy285->kind = SQL_KIND_DROP; yymsp[-3].minor.yy285->u.drop = d; }
 }
-#line 7094 "sql_grammar.c"
+#line 7103 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8492,14 +8501,14 @@ static void yy_rule_152(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 849 "sql_grammar.lime"
+#line 858 "sql_grammar.lime"
 {
     sql_create_t *cr = AST(pstate, sql_create_t);
     yymsp[-5].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-5].minor.yy285 && cr) { cr->name = yymsp[-3].minor.yy153.table; cr->on_table = yymsp[0].minor.yy153.table;
                    yymsp[-5].minor.yy285->kind = SQL_KIND_ALTER; yymsp[-5].minor.yy285->u.create = cr; }
 }
-#line 7126 "sql_grammar.c"
+#line 7135 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8533,9 +8542,9 @@ static void yy_rule_153(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 857 "sql_grammar.lime"
+#line 866 "sql_grammar.lime"
 { yymsp[1].minor.yy82 = 0; }
-#line 7153 "sql_grammar.c"
+#line 7162 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8569,9 +8578,9 @@ static void yy_rule_154(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 858 "sql_grammar.lime"
+#line 867 "sql_grammar.lime"
 { yymsp[-1].minor.yy82 = 1; }
-#line 7180 "sql_grammar.c"
+#line 7189 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8605,13 +8614,13 @@ static void yy_rule_155(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 862 "sql_grammar.lime"
+#line 871 "sql_grammar.lime"
 {
     sql_pragma_t *p = AST(pstate, sql_pragma_t);
     yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-1].minor.yy285 && p) { p->schema = yymsp[0].minor.yy153.schema; p->name = yymsp[0].minor.yy153.table; yymsp[-1].minor.yy285->kind = SQL_KIND_PRAGMA; yymsp[-1].minor.yy285->readonly = 1; yymsp[-1].minor.yy285->u.pragma = p; }
 }
-#line 7211 "sql_grammar.c"
+#line 7220 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8645,13 +8654,13 @@ static void yy_rule_156(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 867 "sql_grammar.lime"
+#line 876 "sql_grammar.lime"
 {
     sql_pragma_t *p = AST(pstate, sql_pragma_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && p) { p->schema = yymsp[-2].minor.yy153.schema; p->name = yymsp[-2].minor.yy153.table; p->value = yymsp[0].minor.yy328; yymsp[-3].minor.yy285->kind = SQL_KIND_PRAGMA; yymsp[-3].minor.yy285->u.pragma = p; }
 }
-#line 7242 "sql_grammar.c"
+#line 7251 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8685,13 +8694,13 @@ static void yy_rule_157(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 872 "sql_grammar.lime"
+#line 881 "sql_grammar.lime"
 {
     sql_pragma_t *p = AST(pstate, sql_pragma_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-4].minor.yy285 && p) { p->schema = yymsp[-3].minor.yy153.schema; p->name = yymsp[-3].minor.yy153.table; p->value = yymsp[-1].minor.yy328; yymsp[-4].minor.yy285->kind = SQL_KIND_PRAGMA; yymsp[-4].minor.yy285->u.pragma = p; }
 }
-#line 7273 "sql_grammar.c"
+#line 7282 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8725,9 +8734,9 @@ static void yy_rule_158(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 880 "sql_grammar.lime"
+#line 889 "sql_grammar.lime"
 { yymsp[0].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[0].minor.yy285) yymsp[0].minor.yy285->kind = SQL_KIND_BEGIN; }
-#line 7300 "sql_grammar.c"
+#line 7309 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8761,9 +8770,9 @@ static void yy_rule_159(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 881 "sql_grammar.lime"
+#line 890 "sql_grammar.lime"
 { yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) yymsp[-1].minor.yy285->kind = SQL_KIND_BEGIN; }
-#line 7327 "sql_grammar.c"
+#line 7336 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8797,9 +8806,9 @@ static void yy_rule_160(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 882 "sql_grammar.lime"
+#line 891 "sql_grammar.lime"
 { yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) yymsp[-1].minor.yy285->kind = SQL_KIND_BEGIN; }
-#line 7354 "sql_grammar.c"
+#line 7363 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8833,9 +8842,9 @@ static void yy_rule_161(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 883 "sql_grammar.lime"
+#line 892 "sql_grammar.lime"
 { yymsp[-2].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-2].minor.yy285) yymsp[-2].minor.yy285->kind = SQL_KIND_BEGIN; }
-#line 7381 "sql_grammar.c"
+#line 7390 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8869,9 +8878,9 @@ static void yy_rule_162(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 885 "sql_grammar.lime"
+#line 894 "sql_grammar.lime"
 { yymsp[0].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[0].minor.yy285) yymsp[0].minor.yy285->kind = SQL_KIND_COMMIT; }
-#line 7408 "sql_grammar.c"
+#line 7417 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8905,9 +8914,9 @@ static void yy_rule_163(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 886 "sql_grammar.lime"
+#line 895 "sql_grammar.lime"
 { yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) yymsp[-1].minor.yy285->kind = SQL_KIND_COMMIT; }
-#line 7435 "sql_grammar.c"
+#line 7444 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8941,9 +8950,9 @@ static void yy_rule_164(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 887 "sql_grammar.lime"
+#line 896 "sql_grammar.lime"
 { yymsp[0].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[0].minor.yy285) yymsp[0].minor.yy285->kind = SQL_KIND_COMMIT; }
-#line 7462 "sql_grammar.c"
+#line 7471 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -8977,9 +8986,9 @@ static void yy_rule_165(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 888 "sql_grammar.lime"
+#line 897 "sql_grammar.lime"
 { yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) yymsp[-1].minor.yy285->kind = SQL_KIND_COMMIT; }
-#line 7489 "sql_grammar.c"
+#line 7498 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9013,9 +9022,9 @@ static void yy_rule_166(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 890 "sql_grammar.lime"
+#line 899 "sql_grammar.lime"
 { yymsp[0].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[0].minor.yy285) yymsp[0].minor.yy285->kind = SQL_KIND_ROLLBACK; }
-#line 7516 "sql_grammar.c"
+#line 7525 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9049,9 +9058,9 @@ static void yy_rule_167(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 891 "sql_grammar.lime"
+#line 900 "sql_grammar.lime"
 { yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) yymsp[-1].minor.yy285->kind = SQL_KIND_ROLLBACK; }
-#line 7543 "sql_grammar.c"
+#line 7552 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9085,12 +9094,12 @@ static void yy_rule_168(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 892 "sql_grammar.lime"
+#line 901 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-2].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-2].minor.yy285) { yymsp[-2].minor.yy285->kind = SQL_KIND_ROLLBACK; yymsp[-2].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7573 "sql_grammar.c"
+#line 7582 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9124,12 +9133,12 @@ static void yy_rule_169(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 896 "sql_grammar.lime"
+#line 905 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285) { yymsp[-3].minor.yy285->kind = SQL_KIND_ROLLBACK; yymsp[-3].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7603 "sql_grammar.c"
+#line 7612 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9163,12 +9172,12 @@ static void yy_rule_170(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 900 "sql_grammar.lime"
+#line 909 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285) { yymsp[-3].minor.yy285->kind = SQL_KIND_ROLLBACK; yymsp[-3].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7633 "sql_grammar.c"
+#line 7642 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9202,12 +9211,12 @@ static void yy_rule_171(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 905 "sql_grammar.lime"
+#line 914 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-1].minor.yy285) { yymsp[-1].minor.yy285->kind = SQL_KIND_SAVEPOINT; yymsp[-1].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7663 "sql_grammar.c"
+#line 7672 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9241,12 +9250,12 @@ static void yy_rule_172(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 910 "sql_grammar.lime"
+#line 919 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-1].minor.yy285) { yymsp[-1].minor.yy285->kind = SQL_KIND_RELEASE; yymsp[-1].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7693 "sql_grammar.c"
+#line 7702 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9280,12 +9289,12 @@ static void yy_rule_173(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 914 "sql_grammar.lime"
+#line 923 "sql_grammar.lime"
 {
     sql_txn_t *x = AST(pstate, sql_txn_t);
     yymsp[-2].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-2].minor.yy285) { yymsp[-2].minor.yy285->kind = SQL_KIND_RELEASE; yymsp[-2].minor.yy285->u.txn = x; if (x) x->name = tok_str(yymsp[0].minor.yy0); } }
-#line 7723 "sql_grammar.c"
+#line 7732 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9319,13 +9328,13 @@ static void yy_rule_174(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 919 "sql_grammar.lime"
+#line 928 "sql_grammar.lime"
 {
     sql_attach_t *at = AST(pstate, sql_attach_t);
     yymsp[-3].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-3].minor.yy285 && at) { at->target = yymsp[-2].minor.yy328; at->alias = tok_str(yymsp[0].minor.yy0); yymsp[-3].minor.yy285->kind = SQL_KIND_ATTACH; yymsp[-3].minor.yy285->u.attach = at; }
 }
-#line 7754 "sql_grammar.c"
+#line 7763 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9359,13 +9368,13 @@ static void yy_rule_175(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 924 "sql_grammar.lime"
+#line 933 "sql_grammar.lime"
 {
     sql_attach_t *at = AST(pstate, sql_attach_t);
     yymsp[-4].minor.yy285 = AST(pstate, sql_stmt_t);
     if (yymsp[-4].minor.yy285 && at) { at->target = yymsp[-2].minor.yy328; at->alias = tok_str(yymsp[0].minor.yy0); yymsp[-4].minor.yy285->kind = SQL_KIND_ATTACH; yymsp[-4].minor.yy285->u.attach = at; }
 }
-#line 7785 "sql_grammar.c"
+#line 7794 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9399,11 +9408,11 @@ static void yy_rule_176(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 930 "sql_grammar.lime"
+#line 939 "sql_grammar.lime"
 {
     yymsp[-1].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-1].minor.yy285) { yymsp[-1].minor.yy285->kind = SQL_KIND_DETACH; yymsp[-1].minor.yy285->u.detach = tok_str(yymsp[0].minor.yy0); }
 }
-#line 7814 "sql_grammar.c"
+#line 7823 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9437,11 +9446,11 @@ static void yy_rule_177(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 933 "sql_grammar.lime"
+#line 942 "sql_grammar.lime"
 {
     yymsp[-2].minor.yy285 = AST(pstate, sql_stmt_t); if (yymsp[-2].minor.yy285) { yymsp[-2].minor.yy285->kind = SQL_KIND_DETACH; yymsp[-2].minor.yy285->u.detach = tok_str(yymsp[0].minor.yy0); }
 }
-#line 7843 "sql_grammar.c"
+#line 7852 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9475,11 +9484,11 @@ static void yy_rule_178(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 937 "sql_grammar.lime"
+#line 946 "sql_grammar.lime"
 {
     yymsp[-1].minor.yy285 = yymsp[0].minor.yy285; if (yymsp[-1].minor.yy285) { yymsp[-1].minor.yy285->explain = 1; yymsp[-1].minor.yy285->kind = SQL_KIND_EXPLAIN; yymsp[-1].minor.yy285->readonly = 1; }
 }
-#line 7872 "sql_grammar.c"
+#line 7881 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9513,11 +9522,11 @@ static void yy_rule_179(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 940 "sql_grammar.lime"
+#line 949 "sql_grammar.lime"
 {
     yymsp[-3].minor.yy285 = yymsp[0].minor.yy285; if (yymsp[-3].minor.yy285) { yymsp[-3].minor.yy285->explain = 2; yymsp[-3].minor.yy285->kind = SQL_KIND_EXPLAIN; yymsp[-3].minor.yy285->readonly = 1; }
 }
-#line 7901 "sql_grammar.c"
+#line 7910 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9551,13 +9560,13 @@ static void yy_rule_180(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 946 "sql_grammar.lime"
+#line 955 "sql_grammar.lime"
 {
     sql_expr_t *c = mk_expr(pstate, SX_E_COLUMN);
     if (c) { c->name[0] = tok_str(yymsp[0].minor.yy0); c->nname = 1; }
     yylhsminor.yy54 = list_add(pstate, NULL, c);
 }
-#line 7932 "sql_grammar.c"
+#line 7941 "sql_grammar.c"
   yymsp[0].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9592,13 +9601,13 @@ static void yy_rule_181(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 951 "sql_grammar.lime"
+#line 960 "sql_grammar.lime"
 {
     sql_expr_t *c = mk_expr(pstate, SX_E_COLUMN);
     if (c) { c->name[0] = tok_str(yymsp[0].minor.yy0); c->nname = 1; }
     yylhsminor.yy54 = list_add(pstate, yymsp[-2].minor.yy54, c);
 }
-#line 7964 "sql_grammar.c"
+#line 7973 "sql_grammar.c"
   yymsp[-2].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9633,9 +9642,9 @@ static void yy_rule_182(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 957 "sql_grammar.lime"
+#line 966 "sql_grammar.lime"
 { yylhsminor.yy54 = list_add(pstate, NULL, yymsp[0].minor.yy328); }
-#line 7992 "sql_grammar.c"
+#line 8001 "sql_grammar.c"
   yymsp[0].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9670,9 +9679,9 @@ static void yy_rule_183(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 958 "sql_grammar.lime"
+#line 967 "sql_grammar.lime"
 { yylhsminor.yy54 = list_add(pstate, yymsp[-2].minor.yy54, yymsp[0].minor.yy328); }
-#line 8020 "sql_grammar.c"
+#line 8029 "sql_grammar.c"
   yymsp[-2].minor.yy54 = yylhsminor.yy54;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9707,9 +9716,9 @@ static void yy_rule_184(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 960 "sql_grammar.lime"
+#line 969 "sql_grammar.lime"
 { yylhsminor.yy328 = yymsp[0].minor.yy328; }
-#line 8048 "sql_grammar.c"
+#line 8057 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9744,14 +9753,14 @@ static void yy_rule_185(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 961 "sql_grammar.lime"
+#line 970 "sql_grammar.lime"
 {
     yylhsminor.yy328 = yymsp[-1].minor.yy328;
     /* Grow the span to include the parentheses so a parenthesized
      * select item is named with them, as SQLite does ((a+1)*2). */
     if (yylhsminor.yy328) { yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 8081 "sql_grammar.c"
+#line 8090 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9786,12 +9795,12 @@ static void yy_rule_186(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 967 "sql_grammar.lime"
+#line 976 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_SUBQUERY);
     if (yylhsminor.yy328) { yylhsminor.yy328->sel = yymsp[-1].minor.yy81; yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 8112 "sql_grammar.c"
+#line 8121 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -9826,9 +9835,9 @@ static void yy_rule_187(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 971 "sql_grammar.lime"
+#line 980 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = mk_unary(pstate, TK_NOT, yymsp[0].minor.yy328); }
-#line 8140 "sql_grammar.c"
+#line 8149 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9862,9 +9871,9 @@ static void yy_rule_188(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 972 "sql_grammar.lime"
+#line 981 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = mk_unary(pstate, TK_MINUS, yymsp[0].minor.yy328); }
-#line 8167 "sql_grammar.c"
+#line 8176 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9898,9 +9907,9 @@ static void yy_rule_189(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 973 "sql_grammar.lime"
+#line 982 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = mk_unary(pstate, TK_PLUS, yymsp[0].minor.yy328); }
-#line 8194 "sql_grammar.c"
+#line 8203 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9934,9 +9943,9 @@ static void yy_rule_190(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 974 "sql_grammar.lime"
+#line 983 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = mk_unary(pstate, TK_TILDE, yymsp[0].minor.yy328); }
-#line 8221 "sql_grammar.c"
+#line 8230 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -9970,9 +9979,9 @@ static void yy_rule_191(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 975 "sql_grammar.lime"
+#line 984 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_OR, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8248 "sql_grammar.c"
+#line 8257 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10007,9 +10016,9 @@ static void yy_rule_192(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 976 "sql_grammar.lime"
+#line 985 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_AND, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8276 "sql_grammar.c"
+#line 8285 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10044,9 +10053,9 @@ static void yy_rule_193(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 977 "sql_grammar.lime"
+#line 986 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_EQ, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8304 "sql_grammar.c"
+#line 8313 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10081,9 +10090,9 @@ static void yy_rule_194(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 978 "sql_grammar.lime"
+#line 987 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_NE, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8332 "sql_grammar.c"
+#line 8341 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10118,9 +10127,9 @@ static void yy_rule_195(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 979 "sql_grammar.lime"
+#line 988 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_LT, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8360 "sql_grammar.c"
+#line 8369 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10155,9 +10164,9 @@ static void yy_rule_196(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 980 "sql_grammar.lime"
+#line 989 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_LE, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8388 "sql_grammar.c"
+#line 8397 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10192,9 +10201,9 @@ static void yy_rule_197(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 981 "sql_grammar.lime"
+#line 990 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_GT, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8416 "sql_grammar.c"
+#line 8425 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10229,9 +10238,9 @@ static void yy_rule_198(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 982 "sql_grammar.lime"
+#line 991 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_GE, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8444 "sql_grammar.c"
+#line 8453 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10266,9 +10275,9 @@ static void yy_rule_199(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 983 "sql_grammar.lime"
+#line 992 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_PLUS, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8472 "sql_grammar.c"
+#line 8481 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10303,9 +10312,9 @@ static void yy_rule_200(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 984 "sql_grammar.lime"
+#line 993 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_MINUS, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8500 "sql_grammar.c"
+#line 8509 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10340,9 +10349,9 @@ static void yy_rule_201(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 985 "sql_grammar.lime"
+#line 994 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_STAR, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8528 "sql_grammar.c"
+#line 8537 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10377,9 +10386,9 @@ static void yy_rule_202(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 986 "sql_grammar.lime"
+#line 995 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_SLASH, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8556 "sql_grammar.c"
+#line 8565 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10414,9 +10423,9 @@ static void yy_rule_203(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 987 "sql_grammar.lime"
+#line 996 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_PERCENT, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8584 "sql_grammar.c"
+#line 8593 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10451,9 +10460,9 @@ static void yy_rule_204(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 988 "sql_grammar.lime"
+#line 997 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_CONCAT, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8612 "sql_grammar.c"
+#line 8621 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10488,9 +10497,9 @@ static void yy_rule_205(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 989 "sql_grammar.lime"
+#line 998 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_AMP, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8640 "sql_grammar.c"
+#line 8649 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10525,9 +10534,9 @@ static void yy_rule_206(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 990 "sql_grammar.lime"
+#line 999 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_PIPE, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8668 "sql_grammar.c"
+#line 8677 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10562,9 +10571,9 @@ static void yy_rule_207(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 991 "sql_grammar.lime"
+#line 1000 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_binary(pstate, TK_LIKE, yymsp[-2].minor.yy328, yymsp[0].minor.yy328); }
-#line 8696 "sql_grammar.c"
+#line 8705 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10599,11 +10608,11 @@ static void yy_rule_208(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 995 "sql_grammar.lime"
+#line 1004 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_binary(pstate, TK_LIKE, yymsp[-4].minor.yy328, yymsp[-2].minor.yy328); if (yylhsminor.yy328) yylhsminor.yy328->c = yymsp[0].minor.yy328;
 }
-#line 8726 "sql_grammar.c"
+#line 8735 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10638,11 +10647,11 @@ static void yy_rule_209(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 998 "sql_grammar.lime"
+#line 1007 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_unary(pstate, TK_NOT, mk_binary(pstate, TK_LIKE, yymsp[-3].minor.yy328, yymsp[0].minor.yy328));
 }
-#line 8756 "sql_grammar.c"
+#line 8765 "sql_grammar.c"
   yymsp[-3].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10677,13 +10686,13 @@ static void yy_rule_210(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1001 "sql_grammar.lime"
+#line 1010 "sql_grammar.lime"
 {
     sql_expr_t *l = mk_binary(pstate, TK_LIKE, yymsp[-5].minor.yy328, yymsp[-2].minor.yy328);
     if (l) l->c = yymsp[0].minor.yy328;
     yylhsminor.yy328 = mk_unary(pstate, TK_NOT, l);
 }
-#line 8788 "sql_grammar.c"
+#line 8797 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10718,9 +10727,9 @@ static void yy_rule_211(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1006 "sql_grammar.lime"
+#line 1015 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_IS_NULL); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-2].minor.yy328; yylhsminor.yy328->ival = 1; } }
-#line 8816 "sql_grammar.c"
+#line 8825 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10755,13 +10764,13 @@ static void yy_rule_212(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1010 "sql_grammar.lime"
+#line 1019 "sql_grammar.lime"
 {
     if (yymsp[0].minor.yy328 && yymsp[0].minor.yy328->op == SX_E_NULL) {
         yylhsminor.yy328 = mk_expr(pstate, SX_E_IS_NULL); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-2].minor.yy328; yylhsminor.yy328->ival = 0; }
     } else yylhsminor.yy328 = mk_binary(pstate, TK_IS, yymsp[-2].minor.yy328, yymsp[0].minor.yy328);
 }
-#line 8848 "sql_grammar.c"
+#line 8857 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10796,13 +10805,13 @@ static void yy_rule_213(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1015 "sql_grammar.lime"
+#line 1024 "sql_grammar.lime"
 {
     if (yymsp[0].minor.yy328 && yymsp[0].minor.yy328->op == SX_E_NULL) {
         yylhsminor.yy328 = mk_expr(pstate, SX_E_IS_NULL); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-3].minor.yy328; yylhsminor.yy328->ival = 1; }
     } else yylhsminor.yy328 = mk_unary(pstate, TK_NOT, mk_binary(pstate, TK_IS, yymsp[-3].minor.yy328, yymsp[0].minor.yy328));
 }
-#line 8880 "sql_grammar.c"
+#line 8889 "sql_grammar.c"
   yymsp[-3].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10837,11 +10846,11 @@ static void yy_rule_214(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1020 "sql_grammar.lime"
+#line 1029 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_binary(pstate, TK_IS, yymsp[-5].minor.yy328, yymsp[0].minor.yy328);
 }
-#line 8910 "sql_grammar.c"
+#line 8919 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10876,11 +10885,11 @@ static void yy_rule_215(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1023 "sql_grammar.lime"
+#line 1032 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_unary(pstate, TK_NOT, mk_binary(pstate, TK_IS, yymsp[-4].minor.yy328, yymsp[0].minor.yy328));
 }
-#line 8940 "sql_grammar.c"
+#line 8949 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10915,11 +10924,11 @@ static void yy_rule_216(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1026 "sql_grammar.lime"
+#line 1035 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_IN_LIST); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-4].minor.yy328; yylhsminor.yy328->list = yymsp[-1].minor.yy54; }
 }
-#line 8970 "sql_grammar.c"
+#line 8979 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10954,11 +10963,11 @@ static void yy_rule_217(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1029 "sql_grammar.lime"
+#line 1038 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_IN_LIST); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-5].minor.yy328; yylhsminor.yy328->list = yymsp[-1].minor.yy54; yylhsminor.yy328->ival = 1; }
 }
-#line 9000 "sql_grammar.c"
+#line 9009 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -10993,13 +11002,13 @@ static void yy_rule_218(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1032 "sql_grammar.lime"
+#line 1041 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_IN_SELECT);
     if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-5].minor.yy328; yylhsminor.yy328->sel = yymsp[-1].minor.yy81; yylhsminor.yy328->ival = 1;
              yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 9032 "sql_grammar.c"
+#line 9041 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11034,12 +11043,12 @@ static void yy_rule_219(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1037 "sql_grammar.lime"
+#line 1046 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_IN_SELECT);
     if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-4].minor.yy328; yylhsminor.yy328->sel = yymsp[-1].minor.yy81; yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 9063 "sql_grammar.c"
+#line 9072 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11074,11 +11083,11 @@ static void yy_rule_220(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1041 "sql_grammar.lime"
+#line 1050 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_BETWEEN); if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-4].minor.yy328; yylhsminor.yy328->b = yymsp[-2].minor.yy328; yylhsminor.yy328->c = yymsp[0].minor.yy328; }
 }
-#line 9093 "sql_grammar.c"
+#line 9102 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11113,13 +11122,13 @@ static void yy_rule_221(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1044 "sql_grammar.lime"
+#line 1053 "sql_grammar.lime"
 {
     sql_expr_t *bt = mk_expr(pstate, SX_E_BETWEEN);
     if (bt) { bt->a = yymsp[-5].minor.yy328; bt->b = yymsp[-2].minor.yy328; bt->c = yymsp[0].minor.yy328; }
     yylhsminor.yy328 = mk_unary(pstate, TK_NOT, bt);
 }
-#line 9125 "sql_grammar.c"
+#line 9134 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11154,13 +11163,13 @@ static void yy_rule_222(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1049 "sql_grammar.lime"
+#line 1058 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_CASE);
     if (yylhsminor.yy328) { yylhsminor.yy328->a = yymsp[-3].minor.yy328; yylhsminor.yy328->arms = yymsp[-2].minor.yy308; yylhsminor.yy328->els = yymsp[-1].minor.yy328;
              yylhsminor.yy328->src = yymsp[-4].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-4].minor.yy0.src); }
 }
-#line 9157 "sql_grammar.c"
+#line 9166 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11195,13 +11204,13 @@ static void yy_rule_223(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1054 "sql_grammar.lime"
+#line 1063 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_CASE);
     if (yylhsminor.yy328) { yylhsminor.yy328->arms = yymsp[-2].minor.yy308; yylhsminor.yy328->els = yymsp[-1].minor.yy328;
              yylhsminor.yy328->src = yymsp[-3].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-3].minor.yy0.src); }
 }
-#line 9189 "sql_grammar.c"
+#line 9198 "sql_grammar.c"
   yymsp[-3].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11236,12 +11245,12 @@ static void yy_rule_224(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1059 "sql_grammar.lime"
+#line 1068 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_FUNC); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy328->nname = 1; }
     if (yylhsminor.yy328) { yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 9220 "sql_grammar.c"
+#line 9229 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11276,12 +11285,12 @@ static void yy_rule_225(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1063 "sql_grammar.lime"
+#line 1072 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_FUNC); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-3].minor.yy0); yylhsminor.yy328->nname = 1; yylhsminor.yy328->ival = 2; }
     if (yylhsminor.yy328) { yylhsminor.yy328->src = yymsp[-3].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-3].minor.yy0.src); }
 }
-#line 9251 "sql_grammar.c"
+#line 9260 "sql_grammar.c"
   yymsp[-3].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11316,12 +11325,12 @@ static void yy_rule_226(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1067 "sql_grammar.lime"
+#line 1076 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_FUNC); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-3].minor.yy0); yylhsminor.yy328->nname = 1; yylhsminor.yy328->list = yymsp[-1].minor.yy54; }
     if (yylhsminor.yy328) { yylhsminor.yy328->src = yymsp[-3].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-3].minor.yy0.src); }
 }
-#line 9282 "sql_grammar.c"
+#line 9291 "sql_grammar.c"
   yymsp[-3].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11356,12 +11365,12 @@ static void yy_rule_227(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1071 "sql_grammar.lime"
+#line 1080 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_FUNC); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-4].minor.yy0); yylhsminor.yy328->nname = 1; yylhsminor.yy328->list = yymsp[-1].minor.yy54; yylhsminor.yy328->ival = 1; }
     if (yylhsminor.yy328) { yylhsminor.yy328->src = yymsp[-4].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-4].minor.yy0.src); }
 }
-#line 9313 "sql_grammar.c"
+#line 9322 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11396,7 +11405,7 @@ static void yy_rule_228(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1075 "sql_grammar.lime"
+#line 1084 "sql_grammar.lime"
 {
     /* CAST(expr AS type) -- modelled as a FUNC named "cast" with the
      * target type in name[1] and the operand as the single list arg. */
@@ -11410,7 +11419,7 @@ static void yy_rule_228(yy_reduce_ctx *yy_ctx){
         yylhsminor.yy328->src = yymsp[-5].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-5].minor.yy0.src);
     }
 }
-#line 9353 "sql_grammar.c"
+#line 9362 "sql_grammar.c"
   yymsp[-5].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11445,7 +11454,7 @@ static void yy_rule_229(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1088 "sql_grammar.lime"
+#line 1097 "sql_grammar.lime"
 {
     /* EXISTS (select) -- an IN_SELECT-style node with no operand; the
      * executor tests whether the subquery returns any row. */
@@ -11453,7 +11462,7 @@ static void yy_rule_229(yy_reduce_ctx *yy_ctx){
     if (yymsp[-3].minor.yy328) { yymsp[-3].minor.yy328->a = NULL; yymsp[-3].minor.yy328->sel = yymsp[-1].minor.yy81; yymsp[-3].minor.yy328->ival = 2;   /* ival bit1 = EXISTS */
              yymsp[-3].minor.yy328->src = yymsp[-2].minor.yy0.src; yymsp[-3].minor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 9387 "sql_grammar.c"
+#line 9396 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -11487,11 +11496,11 @@ static void yy_rule_230(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1096 "sql_grammar.lime"
+#line 1105 "sql_grammar.lime"
 {
     yymsp[-3].minor.yy308 = AST(pstate, sql_case_arm_t); if (yymsp[-3].minor.yy308) { yymsp[-3].minor.yy308->when = yymsp[-2].minor.yy328; yymsp[-3].minor.yy308->then = yymsp[0].minor.yy328; }
 }
-#line 9416 "sql_grammar.c"
+#line 9425 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -11525,14 +11534,14 @@ static void yy_rule_231(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1099 "sql_grammar.lime"
+#line 1108 "sql_grammar.lime"
 {
     sql_case_arm_t *arm = AST(pstate, sql_case_arm_t);
     if (arm) { arm->when = yymsp[-2].minor.yy328; arm->then = yymsp[0].minor.yy328; }
     if (yymsp[-4].minor.yy308 == NULL) { yylhsminor.yy308 = arm; }
-    else { sql_case_arm_t *s = yymsp[-4].minor.yy308; while (s->next) s = s->next; s->next = arm; yylhsminor.yy308 = yymsp[-4].minor.yy308; }
+    else { APPEND(yymsp[-4].minor.yy308, arm); yylhsminor.yy308 = yymsp[-4].minor.yy308; }
 }
-#line 9448 "sql_grammar.c"
+#line 9457 "sql_grammar.c"
   yymsp[-4].minor.yy308 = yylhsminor.yy308;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11567,9 +11576,9 @@ static void yy_rule_232(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1106 "sql_grammar.lime"
+#line 1115 "sql_grammar.lime"
 { yymsp[1].minor.yy328 = NULL; }
-#line 9476 "sql_grammar.c"
+#line 9485 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -11603,9 +11612,9 @@ static void yy_rule_233(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1107 "sql_grammar.lime"
+#line 1116 "sql_grammar.lime"
 { yymsp[-1].minor.yy328 = yymsp[0].minor.yy328; }
-#line 9503 "sql_grammar.c"
+#line 9512 "sql_grammar.c"
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
   ** so the post-action stack-shift sees them. */
@@ -11639,9 +11648,9 @@ static void yy_rule_234(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1109 "sql_grammar.lime"
+#line 1118 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_NUMBER); if (yylhsminor.yy328) { yylhsminor.yy328->lit = num_lit(pstate, yymsp[0].minor.yy0); span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9530 "sql_grammar.c"
+#line 9539 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11676,9 +11685,9 @@ static void yy_rule_235(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1110 "sql_grammar.lime"
+#line 1119 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_STRING); if (yylhsminor.yy328) { yylhsminor.yy328->lit = tok_str_unquote(pstate, yymsp[0].minor.yy0); span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9558 "sql_grammar.c"
+#line 9567 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11713,9 +11722,9 @@ static void yy_rule_236(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1111 "sql_grammar.lime"
+#line 1120 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_BLOB);   if (yylhsminor.yy328) { yylhsminor.yy328->lit = tok_str(yymsp[0].minor.yy0); span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9586 "sql_grammar.c"
+#line 9595 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11750,9 +11759,9 @@ static void yy_rule_237(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1112 "sql_grammar.lime"
+#line 1121 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_NULL); span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); }
-#line 9614 "sql_grammar.c"
+#line 9623 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11787,13 +11796,13 @@ static void yy_rule_238(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1115 "sql_grammar.lime"
+#line 1124 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_FUNC);
     if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[0].minor.yy0); yylhsminor.yy328->nname = 1; }
     span_tok(yylhsminor.yy328, yymsp[0].minor.yy0);
 }
-#line 9646 "sql_grammar.c"
+#line 9655 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11828,9 +11837,9 @@ static void yy_rule_239(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1120 "sql_grammar.lime"
+#line 1129 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_BOOL); if (yylhsminor.yy328) { yylhsminor.yy328->ival = 1; span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9674 "sql_grammar.c"
+#line 9683 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11865,9 +11874,9 @@ static void yy_rule_240(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1121 "sql_grammar.lime"
+#line 1130 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_BOOL); if (yylhsminor.yy328) { yylhsminor.yy328->ival = 0; span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9702 "sql_grammar.c"
+#line 9711 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11902,13 +11911,13 @@ static void yy_rule_241(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1122 "sql_grammar.lime"
+#line 1131 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_PARAM);
     if (yylhsminor.yy328) yylhsminor.yy328->ival = param_ordinal(pstate, yymsp[0].minor.yy0);
     span_tok(yylhsminor.yy328, yymsp[0].minor.yy0);
 }
-#line 9734 "sql_grammar.c"
+#line 9743 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11943,9 +11952,9 @@ static void yy_rule_242(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1127 "sql_grammar.lime"
+#line 1136 "sql_grammar.lime"
 { yylhsminor.yy328 = mk_expr(pstate, SX_E_COLUMN); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[0].minor.yy0); yylhsminor.yy328->nname = 1; span_tok(yylhsminor.yy328, yymsp[0].minor.yy0); } }
-#line 9762 "sql_grammar.c"
+#line 9771 "sql_grammar.c"
   yymsp[0].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -11980,12 +11989,12 @@ static void yy_rule_243(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1128 "sql_grammar.lime"
+#line 1137 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_COLUMN); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy328->name[1] = tok_str(yymsp[0].minor.yy0); yylhsminor.yy328->nname = 2;
                                               yylhsminor.yy328->src = yymsp[-2].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-2].minor.yy0.src); }
 }
-#line 9793 "sql_grammar.c"
+#line 9802 "sql_grammar.c"
   yymsp[-2].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -12020,12 +12029,12 @@ static void yy_rule_244(yy_reduce_ctx *yy_ctx){
 #ifdef YYLOCATIONTYPE
   (void)yyloc_lhs;
 #endif
-#line 1132 "sql_grammar.lime"
+#line 1141 "sql_grammar.lime"
 {
     yylhsminor.yy328 = mk_expr(pstate, SX_E_COLUMN); if (yylhsminor.yy328) { yylhsminor.yy328->name[0] = tok_str(yymsp[-4].minor.yy0); yylhsminor.yy328->name[1] = tok_str(yymsp[-2].minor.yy0); yylhsminor.yy328->name[2] = tok_str(yymsp[0].minor.yy0); yylhsminor.yy328->nname = 3;
                                               yylhsminor.yy328->src = yymsp[-4].minor.yy0.src; yylhsminor.yy328->srclen = (uint32_t)((yymsp[0].minor.yy0.src + yymsp[0].minor.yy0.srclen) - yymsp[-4].minor.yy0.src); }
 }
-#line 9824 "sql_grammar.c"
+#line 9833 "sql_grammar.c"
   yymsp[-4].minor.yy328 = yylhsminor.yy328;
 #ifdef YYLOCATIONTYPE
   /* Commit any @$ writes back to yy_reduce's local
@@ -12428,11 +12437,11 @@ static void yy_parse_failed(
   /* Here code is inserted which will be executed whenever the
   ** parser fails */
 /************ Begin %parse_failure code ***************************************/
-#line 205 "sql_grammar.lime"
+#line 214 "sql_grammar.lime"
 
     pstate->error = 1;
     if (!pstate->err_msg) pstate->err_msg = "parse failure";
-#line 10231 "sql_grammar.c"
+#line 10240 "sql_grammar.c"
 /************ End %parse_failure code *****************************************/
   SqlParseARG_STORE /* Suppress warning about unused %extra_argument variable */
   SqlParseCTX_STORE
@@ -12480,13 +12489,13 @@ static void yy_syntax_error(
   (void)yyloc;
 #endif
 /************ Begin %syntax_error code ****************************************/
-#line 198 "sql_grammar.lime"
+#line 207 "sql_grammar.lime"
 
     (void)yymajor;
     (void)yyminor;
     pstate->error = 1;
     if (!pstate->err_msg) pstate->err_msg = "syntax error";
-#line 10285 "sql_grammar.c"
+#line 10294 "sql_grammar.c"
 /************ End %syntax_error code ******************************************/
   SqlParseARG_STORE /* Suppress warning about unused %extra_argument variable */
   SqlParseCTX_STORE

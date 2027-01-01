@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../sql_parse.h"
 #include "../sql_ast.h"
@@ -155,6 +156,71 @@ values_rows_ok(int n)
 	return ok;
 }
 
+/* CPU seconds to parse pre, then item n times, then post, or -1 if it does
+ * not parse.  The list parsed is left for the caller to count in *root. */
+static double
+long_list(const char *pre, const char *item, const char *post, int n,
+    struct sql_arena **a, struct sql_stmt **root)
+{
+	size_t li = strlen(item), len = strlen(pre);
+	char *buf = malloc(len + (size_t)n * li + strlen(post) + 1);
+	const char *err = NULL;
+	clock_t t;
+	int i, rc;
+
+	if (buf == NULL)
+		return -1;
+	memcpy(buf, pre, len);
+	for (i = 0; i < n; i++, len += li)
+		memcpy(buf + len, item, li);
+	strcpy(buf + len, post);
+	t = clock();
+	rc = sql_parse_ast(buf, strlen(buf), a, root, &err);
+	t = clock() - t;
+	free(buf);	/* the callers read no text */
+	return rc == 0 && *root != NULL ? (double)t / CLOCKS_PER_SEC : -1;
+}
+
+#define COUNT(T, head) do { const T *x_; \
+	for (x_ = (head); x_ != NULL; x_ = x_->next) got++; } while (0)
+
+/* Each item of a list goes at its end without a walk to it: 100,000 of them
+ * parse in milliseconds, where the walks took most of a minute. */
+static void
+test_long_lists(void)
+{
+	static const struct { const char *name, *pre, *item, *post; } L[] = {
+		{ "long_from", "SELECT 1 FROM t", ",t", "" },
+		{ "long_join", "SELECT 1 FROM t", " JOIN t", "" },
+		{ "long_cte", "WITH a AS(SELECT 1)", ",a AS(SELECT 1)", " SELECT 1" },
+		{ "long_case", "SELECT CASE WHEN 1 THEN 1", " WHEN 2 THEN 3", " END" },
+		{ "long_set", "UPDATE t SET a=1", ",a=1", "" },
+		{ "long_columns", "CREATE TABLE q(a", ",a", ")" },
+		{ "long_statements", "SELECT 1", ";SELECT 1", "" } };
+	int i, got;
+
+	for (i = 0; i < 7; i++) {
+		struct sql_arena *a = NULL;
+		struct sql_stmt *r = NULL;
+		double s = long_list(L[i].pre, L[i].item, L[i].post, 100000, &a, &r);
+		got = 0;
+		if (s >= 0 && i < 2)
+			COUNT(sql_src_t, r->u.select->from);
+		else if (s >= 0 && i == 2)
+			COUNT(sql_cte_t, r->u.select->with);
+		else if (s >= 0 && i == 3)
+			COUNT(sql_case_arm_t, r->u.select->cols->head->expr->arms);
+		else if (s >= 0 && i == 4)
+			COUNT(sql_assign_t, r->u.update->sets);
+		else if (s >= 0 && i == 5)
+			COUNT(sql_coldef_t, r->u.create->cols);
+		else if (s >= 0)
+			COUNT(sql_stmt_t, r);
+		CHECK(got == 100001 && s < 2, L[i].name);
+		sql_arena_destroy(a);
+	}
+}
+
 int
 main(void)
 {
@@ -273,6 +339,8 @@ main(void)
 	CHECK(bad == 0, "stack_overflow_is_error");
 	CHECK(parse_nested(40, "1" "))))))))))))))))))))))))))))))))))))))))",
 	    &k) == 0 && k == SQL_KIND_SELECT, "nested_40_ok");
+
+	test_long_lists();
 
 	/* Every walk of an expression recurses on its depth, and "1+1+1" is a
 	 * level per operator: 200 levels parse, and no more. */
