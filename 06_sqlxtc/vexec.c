@@ -168,8 +168,16 @@ xs_glob(const char *p, const char *s)
 struct vx_arena_blk {
 	struct vx_arena_blk *next;
 	size_t used, cap;
+	size_t total;             /* cap of this block and all after it */
 	unsigned char data[];
 };
+
+/* The longest value an expression may make, in bytes, and the most memory
+ * expressions may take at once: for one row, or for the rows of a chunk
+ * where those are computed together.  A few hundred bytes of nested
+ * replace() can ask for gigabytes. */
+#define VX_MAX_VALUE   (16u * 1024u * 1024u)
+#define VX_MAX_SCRATCH ((size_t)256 * 1024 * 1024)
 
 static void *
 arena_alloc(struct vx_arena_blk **head, size_t n)
@@ -183,6 +191,7 @@ arena_alloc(struct vx_arena_blk **head, size_t n)
 		b = (struct vx_arena_blk *)malloc(sizeof *b + cap);
 		if (b == NULL) return NULL;
 		b->next = *head; b->used = 0; b->cap = cap;
+		b->total = cap + (*head != NULL ? (*head)->total : 0);
 		*head = b;
 	}
 	p = b->data + b->used;
@@ -206,6 +215,7 @@ arena_reset(struct vx_arena_blk **head)
 	arena_free((*head)->next);
 	(*head)->next = NULL;
 	(*head)->used = 0;
+	(*head)->total = (*head)->cap;
 }
 
 /* ---- chunk (row-major) ------------------------------------------- */
@@ -547,6 +557,8 @@ typedef struct vx_nlplan {
 
 struct vx_stmt {
 	struct xsql *db;
+	int         *par_error;    /* a parallel worker's: where it says that it
+	                            * failed (it has no db) */
 	int           nsrc_col;
 
 	/* Storage-native source (single-table scan/agg paths).  bt != NULL
@@ -1557,6 +1569,13 @@ compile_literal(struct vx_compiler *c, const sql_expr_t *e)
 	}
 }
 
+static int too_big(struct vx_compiler *c, size_t n);           /* fwd */
+
+/* A subquery's syntax tree is walked (and its text copied) each time it is
+ * compiled, before any node of it is, and a literal or a bound value is
+ * copied.  This many bytes of either cost no more than compiling one node. */
+#define VX_NODE_SRC 16
+
 /* Compile a ? parameter into a VXO_LIT holding its bound value (the live
  * path binds before executing, so the value is known at compile time).
  * TEXT/BLOB bytes are copied into the plan arena.  Fails the compile --
@@ -1580,7 +1599,9 @@ compile_param(struct vx_compiler *c, const sql_expr_t *e)
 	}
 	v = &c->binds[ord - 1];
 	if (v->type == VX_TEXT || v->type == VX_BLOB) {
-		uint8_t *p = (uint8_t *)arena_alloc(&c->st->plan_arena,
+		uint8_t *p;
+		if (too_big(c, v->nbytes / VX_NODE_SRC)) { c->fail = 1; return NULL; }
+		p = (uint8_t *)arena_alloc(&c->st->plan_arena,
 		                                    (size_t)v->nbytes + 1);
 		if (p == NULL) { c->fail = 1; return NULL; }
 		if (v->nbytes) memcpy(p, v->bytes, v->nbytes);
@@ -1631,10 +1652,61 @@ compile_ext(struct vx_compiler *c, const sql_expr_t *e, vx_expr_t *n)
 	return 0;
 }
 
+/* Fail the statement for an expression, which cannot fail itself: its
+ * value is NULL, and the error is found at the statement's end. */
+static void
+expr_fail(const struct vx_stmt *st, const char *why)
+{
+	if (st->par_error != NULL)
+		xtc_atomic_store_i32(st->par_error, 1, xtc_mo_seq_cst);
+	else
+		xstore_stmt_fail(st->db, why);
+}
+
+/* Is a value of n bytes too long?  Then the statement fails. */
+static int
+too_long(const struct vx_stmt *st, size_t n)
+{
+	if (n <= VX_MAX_VALUE) return 0;
+	expr_fail(st, "value too long");
+	return 1;
+}
+
+/* May the arena take n bytes more?  If not, the statement fails. */
+static int
+scratch_ok(const struct vx_stmt *st, struct vx_arena_blk *const *arena,
+           size_t n)
+{
+	if (*arena == NULL || (*arena)->total + n <= VX_MAX_SCRATCH) return 1;
+	expr_fail(st, "expression needs too much memory");
+	return 0;
+}
+
+/* Memory for n bytes of an expression's value and the NUL after them.  NULL
+ * if there is none, or if it would take the value or the arena over its
+ * limit: the statement then fails, whatever the caller does. */
+static void *
+val_alloc(const struct vx_stmt *st, struct vx_arena_blk **arena, size_t n)
+{
+	if (too_long(st, n) || !scratch_ok(st, arena, n)) return NULL;
+	return arena_alloc(arena, n + 1);
+}
+
+/* What vxf_eval allocates from.  st is NULL while a plan is made. */
+struct ext_ctx {
+	const struct vx_stmt *st;
+	struct vx_arena_blk **arena;
+};
+
 static void *
 ext_alloc(void *ctx, size_t n)
 {
-	return arena_alloc((struct vx_arena_blk **)ctx, n);
+	struct ext_ctx *x = (struct ext_ctx *)ctx;
+	if (x->st == NULL) return arena_alloc(x->arena, n);
+	/* vxfunc.c doubles its buffer as it grows, so this much is asked for
+	 * only by a value over the limit.  eval() looks at the rest. */
+	if (n > 2 * (size_t)VX_MAX_VALUE) { (void)too_long(x->st, n); return NULL; }
+	return scratch_ok(x->st, x->arena, n) ? arena_alloc(x->arena, n) : NULL;
 }
 
 /* Compile an UNCORRELATED scalar subquery (SELECT ...) used as an
@@ -2096,7 +2168,6 @@ compile_scalar_subquery(struct vx_compiler *c, const sql_expr_t *e)
  * literal list. */
 #define VX_IN_SELECT_MAX 4096
 
-static int too_big(struct vx_compiler *c, size_t n);           /* fwd */
 static int cmp_vals(const vx_cell_t *a, const vx_cell_t *b);   /* fwd */
 static int sort_cmp(const vx_cell_t *a, const vx_cell_t *b);   /* fwd */
 
@@ -2278,11 +2349,6 @@ static vx_expr_t *agg_resolve(struct vx_compiler *c, const sql_expr_t *e,
  * operand starts a new expression, whose depth the parser counts from 1. */
 #define VX_MAX_NODES 2000000
 
-/* A subquery's syntax tree is walked (and its text copied) each time it is
- * compiled, before any node of it is.  Walking this many bytes of it costs
- * no more than compiling one node. */
-#define VX_NODE_SRC 16
-
 /* Count n nodes against the statement, and let the loop's other fibers run
  * now and then.  1 if the statement must stop here. */
 static int
@@ -2296,7 +2362,8 @@ static vx_expr_t *
 compile_expr(struct vx_compiler *c, const sql_expr_t *e)
 {
 	if (c->fail || e == NULL || too_big(c, 1 +
-	    (e->sel != NULL ? e->srclen / VX_NODE_SRC : 0))) {
+	    (e->sel != NULL || e->op == SX_E_STRING || e->op == SX_E_BLOB ?
+	    e->srclen / VX_NODE_SRC : 0))) {
 		c->fail = 1;
 		return NULL;
 	}
@@ -3078,7 +3145,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 		if (b.type == VX_INT) { nb = (uint32_t)snprintf(tb, sizeof tb, "%lld", (long long)b.i); pb = (uint8_t *)tb; }
 		else if (b.type == VX_REAL) { nb = (uint32_t)real_text(b.r, tb, sizeof tb); pb = (uint8_t *)tb; }
 		else { pb = b.bytes; nb = b.nbytes; }
-		buf = (uint8_t *)arena_alloc(arena, (size_t)na + nb + 1);
+		buf = (uint8_t *)val_alloc(st, arena, (size_t)na + nb);
 		if (buf == NULL) { out->type = VX_NULL; return; }
 		if (na) memcpy(buf, pa, na);
 		if (nb) memcpy(buf + na, pb, nb);
@@ -3210,7 +3277,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 		case VX_TEXT: case VX_BLOB: {
 			const char *b = vx_result_text(r, 0, 0);
 			int nb = vx_result_bytes(r, 0, 0);
-			uint8_t *p = (uint8_t *)arena_alloc(arena, (size_t)nb + 1);
+			uint8_t *p = (uint8_t *)val_alloc(st, arena, (size_t)nb);
 			if (p == NULL) { out->type = VX_NULL; break; }
 			if (nb && b) memcpy(p, b, (size_t)nb);
 			p[nb] = '\0';
@@ -3246,7 +3313,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 			default: {
 				const char *b = vx_result_text(r, i, 0);
 				int nb = vx_result_bytes(r, i, 0);
-				uint8_t *p = (uint8_t *)arena_alloc(arena, (size_t)nb + 1);
+				uint8_t *p = (uint8_t *)val_alloc(st, arena, (size_t)nb);
 				if (p == NULL) { v.type = VX_NULL; break; }
 				if (nb && b) memcpy(p, b, (size_t)nb);
 				p[nb] = '\0';
@@ -3312,8 +3379,8 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 			 * different storage class should not reach here, but guard. */
 			out->type = VX_NULL; return;
 		}
-		ps = (char *)arena_alloc(arena, (size_t)pat.nbytes + 1);
-		vs = (char *)arena_alloc(arena, (size_t)val.nbytes + 1);
+		ps = (char *)val_alloc(st, arena, (size_t)pat.nbytes);
+		vs = (char *)val_alloc(st, arena, (size_t)val.nbytes);
 		if (ps == NULL || vs == NULL) { out->type = VX_NULL; return; }
 		if (pat.nbytes) memcpy(ps, pat.bytes, pat.nbytes);
 		ps[pat.nbytes] = '\0';
@@ -3332,10 +3399,12 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 		switch (e->func) {
 		case VXF_EXT: {
 			vx_cell_t av[16];
+			struct ext_ctx x = { st, arena };
 			int k;
 			for (k = 0; k < e->nargs && k < 16; k++)
 				eval(st, e->args[k], row, arena, &av[k]);
-			vxf_eval(e->col, av, e->nargs, st->now_ms, ext_alloc, arena, out);
+			vxf_eval(e->col, av, e->nargs, st->now_ms, ext_alloc, &x, out);
+			if (too_long(st, out->nbytes)) out->type = VX_NULL;
 			return;
 		}
 		case VXF_TYPEOF: {
@@ -3393,7 +3462,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 				if (a.type == VX_NULL) { out->type = VX_NULL; return; }
 				*out = a; return;
 			}
-			buf = (uint8_t *)arena_alloc(arena, (size_t)a.nbytes + 1);
+			buf = (uint8_t *)val_alloc(st, arena, (size_t)a.nbytes);
 			if (buf == NULL) { out->type = VX_NULL; return; }
 			for (k = 0; k < a.nbytes; k++) {
 				uint8_t ch = a.bytes[k];
@@ -3503,7 +3572,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 			if (isblob) {
 				if (p1 >= len) p1 = p2 = 0;
 				else if (p2 > len - p1) p2 = len - p1;
-				buf = (uint8_t *)arena_alloc(arena, (size_t)p2 + 1);
+				buf = (uint8_t *)val_alloc(st, arena, (size_t)p2);
 				if (buf == NULL) { out->type = VX_NULL; return; }
 				if (p2 > 0) memcpy(buf, sp + p1, (size_t)p2);
 				out->type = VX_BLOB; out->bytes = buf; out->nbytes = (uint32_t)p2;
@@ -3519,7 +3588,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 				z2++;
 				while (z2 < end && (*z2 & 0xC0) == 0x80) z2++;
 			}
-			buf = (uint8_t *)arena_alloc(arena, (size_t)(z2 - z) + 1);
+			buf = (uint8_t *)val_alloc(st, arena, (size_t)(z2 - z));
 			if (buf == NULL) { out->type = VX_NULL; return; }
 			if (z2 > z) memcpy(buf, z, (size_t)(z2 - z));
 			buf[z2 - z] = '\0';
@@ -3561,18 +3630,20 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 			rp = cell_text(&rc, arena, &rn);
 			if (sp == NULL || fp == NULL || rp == NULL) { out->type = VX_NULL; return; }
 			if (fn == 0) {
-				uint8_t *b2 = (uint8_t *)arena_alloc(arena, (size_t)sn + 1);
+				uint8_t *b2 = (uint8_t *)val_alloc(st, arena, (size_t)sn);
 				if (b2 == NULL) { out->type = VX_NULL; return; }
 				if (sn) memcpy(b2, sp, sn);
 				b2[sn] = '\0';
 				out->type = VX_TEXT; out->bytes = b2; out->nbytes = sn;
 				return;
 			}
-			/* Worst case: every char replaced by R (rn >= fn possible). */
-			cap = (size_t)sn * (rn > fn ? rn : 1) + rn + 1;
-			buf = (uint8_t *)arena_alloc(arena, cap);
+			end = sp + sn; cap = sn;
+			for (at = sp; (at = (const uint8_t *)memmem(at,
+			    (size_t)(end - at), fp, fn)) != NULL; at += fn)
+				cap += (size_t)rn - fn;   /* may wrap; the sum is right */
+			buf = (uint8_t *)val_alloc(st, arena, cap);
 			if (buf == NULL) { out->type = VX_NULL; return; }
-			oi = 0; end = sp + sn;
+			oi = 0;
 			while ((at = (const uint8_t *)memmem(sp, (size_t)(end - sp),
 			    fp, fn)) != NULL) {
 				memcpy(buf + oi, sp, (size_t)(at - sp));
@@ -3611,7 +3682,7 @@ eval(const struct vx_stmt *st, const vx_expr_t *e,
 				while (lo < hi && set[sp[lo]]) lo++;
 			if (e->func != VXF_LTRIM)
 				while (hi > lo && set[sp[hi - 1]]) hi--;
-			buf = (uint8_t *)arena_alloc(arena, (size_t)(hi - lo) + 1);
+			buf = (uint8_t *)val_alloc(st, arena, (size_t)(hi - lo));
 			if (buf == NULL) { out->type = VX_NULL; return; }
 			if (hi > lo) memcpy(buf, sp + lo, hi - lo);
 			buf[hi - lo] = '\0';
@@ -6982,6 +7053,10 @@ agg_step_row(const struct vx_stmt *st, const vx_aggplan_t *ap, vx_htab_t *ht,
 			grp->accs[k].gc_seplen = a->gc_seplen;
 		}
 		eval(st, a->arg, row, arena, &v);
+		if (a->kind == VXA_GROUP_CONCAT && too_long(st,
+		    (size_t)grp->accs[k].gc_len + grp->accs[k].gc_seplen +
+		    (v.type == VX_TEXT || v.type == VX_BLOB ? v.nbytes : 64)))
+			continue;
 		acc_step(&grp->accs[k], a->kind, &v, &ht->arena);
 	}
 	return grp;
@@ -8523,6 +8598,7 @@ par_worker(xtc_task_t *self, void *user)
 	 * independent -- the B-link tree's latch-free reads make concurrent
 	 * range scans safe). */
 	memset(&w, 0, sizeof w);
+	w.par_error = &par->error;
 	w.nout = par->plan->nout;
 	w.proj = par->plan->proj;
 	w.filter = par->plan->filter;
@@ -9023,6 +9099,7 @@ lit_cell(struct vx_arena_blk **arena, const sql_expr_t *e, vx_cell_t *out,
 		/* zeroblob(<literal>) is a constant (INSERT ... VALUES
 		 * (zeroblob(N))); vxfunc caps N (vxf_arg_ok). */
 		vx_cell_t arg;
+		struct ext_ctx x = { NULL, arena };
 		int id;
 		if (e->nname != 1 || !name_is(&e->name[0], "zeroblob") ||
 		    e->list == NULL || e->list->head == NULL ||
@@ -9031,7 +9108,7 @@ lit_cell(struct vx_arena_blk **arena, const sql_expr_t *e, vx_cell_t *out,
 		    lit_cell(arena, e->list->head->expr, &arg, binds, nbinds) != 0 ||
 		    !vxf_arg_ok(id, 0, &arg, 0))
 			return -1;
-		vxf_eval(id, &arg, 1, 0, ext_alloc, arena, out);
+		vxf_eval(id, &arg, 1, 0, ext_alloc, &x, out);
 		return out->type == VX_BLOB ? 0 : -1;
 	}
 	case SX_E_UNARY:
