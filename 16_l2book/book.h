@@ -49,6 +49,9 @@
 /* The largest price accepted: differences and sums of two prices, and a
  * price plus the window, never overflow an int64. */
 #define BOOK_PRICE_MAX	(INT64_MAX / 4)
+/* The most times an iceberg may refill (quantity / display).  Each refill
+ * is a fill of its own, so this bounds the work one order can make. */
+#define BOOK_MAX_REFILLS	1000
 
 typedef enum {
 	BOOK_BUY = 0,
@@ -135,7 +138,7 @@ typedef enum {
 	BOOK_R_NONE = 0,
 	BOOK_R_DUPLICATE_ID,
 	BOOK_R_UNKNOWN_ID,
-	BOOK_R_BAD_QTY,
+	BOOK_R_BAD_QTY,		/* <= 0, or too many refills */
 	/* a price <= 0, not a whole number of ticks, or > BOOK_PRICE_MAX;
 	 * also a side or a type the book does not have */
 	BOOK_R_BAD_PRICE,
@@ -167,11 +170,21 @@ typedef struct {
 	uint64_t	seq;		/* book sequence, gap-free */
 } book_event_t;
 
-typedef struct {
+/*
+ * Where a command's events go.  One command can make any number of them
+ * (an order that fills every order in the book, a cancel-all), so when
+ * ev[] is full the engine calls flush, which takes the first n events,
+ * and goes on from an empty buffer.  The book is mid-command then: flush
+ * must not call into it.  Without a flush the rest of the events are
+ * counted in overflow and lost.
+ */
+typedef struct book_out {
 	book_event_t	*ev;
 	uint32_t	cap;
 	uint32_t	n;
-	uint32_t	overflow;	/* events that did not fit (a bug) */
+	uint32_t	overflow;
+	void		(*flush)(struct book_out *out);
+	void		*arg;		/* flush's own */
 } book_out_t;
 
 /* One resting order (pool entry). */

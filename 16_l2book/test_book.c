@@ -721,6 +721,62 @@ t_rejects(void)
 	CHECK(book_check(b) == 0);
 }
 
+/* Events a flush was given, and the sequence of the last. */
+static uint32_t flushed;
+static uint64_t flush_seq;
+
+static void
+on_flush(book_out_t *o)
+{
+	uint32_t i;
+	for (i = 0; i < o->n; i++, flushed++)
+		if (o->ev[i].seq != ++flush_seq)
+			flush_seq = 0;	/* a gap: fails the caller's check */
+}
+
+/* A command with more events than the buffer holds hands them on a
+ * bufferful at a time, none lost and in order. */
+static void
+t_flush(void)
+{
+	book_t *b = mkbook(1024, 0, 0);
+	book_event_t ev[7];
+	book_out_t o7 = { .ev = ev, .cap = 7, .flush = on_flush };
+	book_order_t o;
+	uint64_t i;
+
+	flushed = 0;
+	flush_seq = 0;
+	for (i = 1; i <= 600; i++) {
+		o = lim(i, BOOK_SELL, 10010, 1);
+		book_submit(b, &o, 0, &o7);
+	}
+	o = lim(1000, BOOK_BUY, 10010, 600);
+	book_submit(b, &o, 0, &o7);
+	on_flush(&o7);
+	/* An accept and a level for each sell; 600 trades and a level. */
+	CHECK(flushed == 600 * 2 + 600 + 1 && flush_seq == flushed);
+	CHECK(o7.overflow == 0 && b->trades == 600 && book_check(b) == 0);
+}
+
+/* An iceberg may refill BOOK_MAX_REFILLS times: each refill is a fill,
+ * so the count is the work the order that takes it all has to do. */
+static void
+t_iceberg_bound(void)
+{
+	book_t *b = mkbook(64, 0, 0);
+	book_order_t o = lim(1, BOOK_SELL, 10010, 2 * BOOK_MAX_REFILLS);
+
+	o.display = 2;
+	book_submit(b, &o, 0, &out);
+	CHECK(count(BOOK_EV_ACCEPTED) == 1);
+	o = lim(2, BOOK_SELL, 10010, 1000000000000);
+	o.display = 1;
+	book_submit(b, &o, 0, &out);
+	CHECK(count(BOOK_EV_REJECTED) == 1 &&
+	    nth(BOOK_EV_REJECTED, 0)->reason == BOOK_R_BAD_QTY);
+}
+
 /* ---- any price: the window moves, the overflow holds the rest ------ */
 
 /*
@@ -1496,6 +1552,8 @@ main(int argc, char **argv)
 		{ "circuit_breaker", t_circuit_breaker },
 		{ "pro_rata", t_pro_rata },
 		{ "rejects", t_rejects },
+		{ "flush", t_flush },
+		{ "iceberg_bound", t_iceberg_bound },
 		{ "far_price", t_far_price },
 		{ "auction_wide", t_auction_wide },
 		{ "trend", t_trend },

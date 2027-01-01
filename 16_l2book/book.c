@@ -308,10 +308,14 @@ emit(book_t *b, book_out_t *out, uint8_t kind)
 
 	b->seq++;
 	if (out == NULL || out->n >= out->cap) {
-		if (out != NULL)
-			out->overflow++;
-		memset(&sink, 0, sizeof sink);
-		return &sink;
+		if (out == NULL || out->flush == NULL) {
+			if (out != NULL)
+				out->overflow++;
+			memset(&sink, 0, sizeof sink);
+			return &sink;
+		}
+		out->flush(out);
+		out->n = 0;
 	}
 	e = &out->ev[out->n++];
 	memset(e, 0, sizeof *e);
@@ -1207,6 +1211,10 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 	}
 	if (outside_band(b, price)) {
 		emit_reject(b, out, o, BOOK_R_BAND);
+		return;
+	}
+	if (o->display > 0 && o->qty / o->display > BOOK_MAX_REFILLS) {
+		emit_reject(b, out, o, BOOK_R_BAD_QTY);
 		return;
 	}
 	if (b->phase == BOOK_CONTINUOUS) {

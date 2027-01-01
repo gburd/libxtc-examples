@@ -39,6 +39,7 @@
 #define VENUE_MAX_SUBS		64	/* market-data subscribers per symbol */
 #define VENUE_SYM_LEN		8
 #define VENUE_MAX_ACCTS		1024	/* an account number is below this */
+#define VENUE_MAX_ORDERS	(1u << 17)	/* resting, in one book */
 
 /* Isolate message tags (xtc_tnt user tags). */
 enum {

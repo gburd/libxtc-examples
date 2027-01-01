@@ -93,7 +93,7 @@ static void
 step(run_t *r, const flow_t *f, long depth, hist_t *h)
 {
 	book_t *b = r->b;
-	book_out_t out = { evbuf, 1024, 0, 0 };
+	book_out_t out = { .ev = evbuf, .cap = 1024 };
 	uint64_t x = rnd(), s = 0, id;
 	int market = (int)(x % 100) < f->pct_market;
 	int side = (int)((x >> 8) & 1);

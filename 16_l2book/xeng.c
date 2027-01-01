@@ -214,7 +214,8 @@ int
 main(int argc, char **argv)
 {
 	static book_event_t evbuf[4096];
-	book_out_t out;
+	book_out_t out = { .ev = evbuf,
+		.cap = sizeof evbuf / sizeof evbuf[0] };
 	book_t *b = NULL;
 	void *mem = NULL;
 	uint64_t *ns, digest0 = 0;
@@ -245,8 +246,6 @@ main(int argc, char **argv)
 	ns = calloc((size_t)runs, sizeof *ns);
 	if (trades == NULL || ns == NULL)
 		die("out of memory");
-	out.ev = evbuf;
-	out.cap = sizeof evbuf / sizeof evbuf[0];
 	for (r = 0; r < runs; r++) {
 		if (b != NULL)
 			free(mem);

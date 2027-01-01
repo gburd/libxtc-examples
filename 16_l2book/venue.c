@@ -10,7 +10,8 @@
  *	the events out: execution reports to the owning session's mailbox,
  *	L2 level and trade updates to every market-data subscriber of the
  *	symbol.  It never blocks and never allocates: the book's memory is
- *	carved at boot, the event buffer is the shard's turn scratch.
+ *	carved at boot, and a command with more events than the Isolate's
+ *	buffer holds sends them on a bufferful at a time.
  *
  *	The handler measures two stages per command, into the symbol's
  *	stats: queue (session read -> handler start: the hop across the
@@ -187,7 +188,7 @@ report(book_iso_t *bi, const book_event_t *e, uint64_t id, uint8_t liq,
 	(void)xtc_send(bi->owner[acct], &r, sizeof r);
 }
 
-/* Fan one command's events out. */
+/* Fan the events in out to the sessions and the subscribers. */
 static void
 dispatch_events(book_iso_t *bi, const book_out_t *out,
     const struct venue_cmd *c, uint64_t t_matched)
@@ -244,6 +245,14 @@ dispatch_events(book_iso_t *bi, const book_out_t *out,
 			break;
 		}
 	}
+}
+
+/* Publish the top of the book for the readers on other threads. */
+static void
+publish_top(const book_iso_t *bi)
+{
+	struct sym *s = &syms[bi->sym];
+
 	xtc_atomic_store_i64(&s->bid, book_best(bi->b, BOOK_BUY),
 	    xtc_mo_seq_cst);
 	xtc_atomic_store_i64(&s->ask, book_best(bi->b, BOOK_SELL),
@@ -252,6 +261,19 @@ dispatch_events(book_iso_t *bi, const book_out_t *out,
 		xtc_atomic_store_i64(&s->last, bi->b->last_price,
 		    xtc_mo_seq_cst);
 	xtc_atomic_store_u64(&s->seq, bi->b->seq, xtc_mo_seq_cst);
+}
+
+/* The command a full event buffer belongs to (book_out_t.arg). */
+struct flush_arg {
+	book_iso_t *bi;
+	const struct venue_cmd *c;
+};
+
+static void
+flush_events(book_out_t *out)
+{
+	const struct flush_arg *a = out->arg;
+	dispatch_events(a->bi, out, a->c, venue_now_ns());
 }
 
 /* A new subscriber gets the whole book first (snapshot + every level),
@@ -294,7 +316,7 @@ book_init_fn(void *self, const void *args, size_t n)
 	memset(bi, 0, sizeof *bi);
 	bi->sym = a->sym;
 	memset(&cfg, 0, sizeof cfg);
-	cfg.max_orders = 1u << 17;
+	cfg.max_orders = VENUE_MAX_ORDERS;
 	cfg.tick = 1;
 	cfg.ref_price = g_ref;
 	cfg.band_pct_bp = 1000;		/* +-10%: a LULD-style band */
@@ -338,20 +360,24 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	book_iso_t *bi = self;
 	struct sym *s = &syms[bi->sym];
 	const struct venue_cmd *c = NULL;
-	book_out_t out = { bi->ev, BOOK_EVBUF, 0, 0 };
+	struct flush_arg fa = { bi, NULL };
+	book_out_t out = { .ev = bi->ev, .cap = BOOK_EVBUF,
+		.flush = flush_events, .arg = &fa };
 	book_order_t o;
 	uint64_t t0, t1;
 
 	if (msg->tag == VT_TICK) {
 		(void)book_expire(bi->b, (int64_t)venue_now_ns(), &out);
-		if (out.n)
+		if (out.n) {
 			dispatch_events(bi, &out, NULL, venue_now_ns());
+			publish_top(bi);
+		}
 		xtc_tnt_register_timer(100LL * 1000 * 1000, VT_TICK);
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 	}
 	if (msg->tag < VT_ORDER || msg->tag > VT_UNSUBSCRIBE)
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
-	c = xtc_tnt_payload_as(const struct venue_cmd, msg);
+	fa.c = c = xtc_tnt_payload_as(const struct venue_cmd, msg);
 	t0 = venue_now_ns();
 	if (c->t_ingress && t0 >= c->t_ingress)
 		hist_record(&s->stats.queue, t0 - c->t_ingress);
@@ -403,6 +429,7 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	xtc_atomic_fetch_add_u64(&s->stats.commands, 1, xtc_mo_seq_cst);
 	bi->commands++;
 	dispatch_events(bi, &out, c, t1);
+	publish_top(bi);
 	return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 }
 
