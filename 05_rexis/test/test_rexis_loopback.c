@@ -492,8 +492,15 @@ test_unknown_command(const MunitParameter p[], void *d)
 
 	n = build_cmd(cmd, sizeof cmd, 1, "NOTACMD");
 	munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp, sizeof resp), >, 0);
-	munit_assert_true(resp[0] == '-');  /* Error response */
-	munit_assert_ptr_not_null(strstr(resp, "unknown"));
+	munit_assert_string_equal(resp, "-ERR unknown command 'NOTACMD'\r\n");
+
+	/* The bytes after the name are not part of it, and a line break in
+	 * it does not end the reply: one reply a command. */
+	n = build_cmd(cmd, sizeof cmd, 2, "HELLO", "3");
+	n += build_cmd(cmd + n, sizeof cmd - (size_t)n, 1, "A\r\n+OK");
+	munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp, sizeof resp), >, 0);
+	munit_assert_string_equal(resp, "-ERR unknown command 'HELLO'\r\n"
+	    "-ERR unknown command 'A  +OK'\r\n");
 
 	close(fd);
 	return MUNIT_OK;

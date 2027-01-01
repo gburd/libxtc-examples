@@ -1129,8 +1129,14 @@ cmd_execute(cmd_ctx_t *ctx)
 	e = cmd_lookup(name, len);
 
 	if (!e) {
-		char err[128];
-		snprintf(err, sizeof err, "unknown command '%.64s'", name);
+		char err[128], *p;
+		/* The name is as long as the client says, not terminated,
+		 * and may hold any byte.  A line break would end the reply. */
+		snprintf(err, sizeof err, "unknown command '%.*s'",
+		    (int)(len < 64 ? len : 64), name);
+		for (p = err; *p != '\0'; p++)
+			if (*p == '\r' || *p == '\n')
+				*p = ' ';
 		resp_write_error(ctx->out, err);
 		if (rexis_stat_unknown_cmd != NULL)
 			xtc_counter_inc(rexis_stat_unknown_cmd);
