@@ -40,6 +40,7 @@
 #define VENUE_SYM_LEN		8
 #define VENUE_MAX_ACCTS		1024	/* an account number is below this */
 #define VENUE_MAX_ORDERS	(1u << 17)	/* resting, in one book */
+#define VENUE_MAX_REPORTS	(1u << 15)	/* waiting for one session */
 
 /* Isolate message tags (xtc_tnt user tags). */
 enum {

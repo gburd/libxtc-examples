@@ -547,6 +547,15 @@ x_remove(book_t *b, int s, uint32_t x)
 
 /* ---- level queue --------------------------------------------------- */
 
+/* The refills an order has left.  A fill takes the same from leaves and
+ * shown, so it does not change them. */
+static inline uint32_t
+refills(const book_slot_t *o)
+{
+	return o->display == 0 ? 0 :
+	    (uint32_t)((o->leaves - o->shown + o->display - 1) / o->display);
+}
+
 static void
 level_push(book_t *b, int s, uint32_t li, uint32_t ix)
 {
@@ -568,6 +577,7 @@ level_push(book_t *b, int s, uint32_t li, uint32_t ix)
 			b->side[s].nlevels++;
 		}
 	}
+	b->refills += refills(&b->pool[ix]);
 }
 
 static void
@@ -595,6 +605,7 @@ level_unlink(book_t *b, int s, uint32_t li, uint32_t ix)
 			b->side[s].nlevels--;
 		}
 	}
+	b->refills -= refills(&b->pool[ix]);
 }
 
 /* An iceberg's next peak. */
@@ -614,6 +625,7 @@ level_requeue(book_t *b, int s, uint32_t li, uint32_t ix, int64_t shown)
 
 	lv->qty += shown - o->shown;
 	o->shown = shown;
+	b->refills--;
 	if (lv->tail == ix)
 		return;
 	if (o->prev != BOOK_NONE)
@@ -1121,9 +1133,11 @@ match(book_t *b, const book_order_t *t, int64_t px, int is_market,
 							    BOOK_R_SELF_TRADE, out);
 						} else {
 							int64_t was = m->shown;
+							b->refills -= refills(m);
 							m->leaves -= d;
 							if (m->shown > m->leaves)
 								m->shown = m->leaves;
+							b->refills += refills(m);
 							lv->qty -= was - m->shown;
 							emit_level(b, out, os, i);
 						}
@@ -1213,9 +1227,16 @@ enter_limit(book_t *b, const book_order_t *o, int64_t price, int64_t now_ns,
 		emit_reject(b, out, o, BOOK_R_BAND);
 		return;
 	}
-	if (o->display > 0 && o->qty / o->display > BOOK_MAX_REFILLS) {
-		emit_reject(b, out, o, BOOK_R_BAD_QTY);
-		return;
+	if (o->display > 0) {
+		int64_t n = o->qty / o->display;
+		if (n > BOOK_MAX_REFILLS) {
+			emit_reject(b, out, o, BOOK_R_BAD_QTY);
+			return;
+		}
+		if (b->refills + n > BOOK_MAX_REFILLS_ALL) {
+			emit_reject(b, out, o, BOOK_R_FULL);
+			return;
+		}
 	}
 	if (b->phase == BOOK_CONTINUOUS) {
 		uint32_t opp = side_best(b, !o->side);
@@ -1592,9 +1613,11 @@ book_reduce(book_t *b, uint64_t id, uint32_t account, int64_t new_qty,
 		uint32_t li = lv_find(b, o->side, o->price);
 		book_level_t *lv = lv_at(b, o->side, li);
 		int64_t was = o->shown;
+		b->refills -= refills(o);
 		o->leaves = new_qty;
 		if (o->shown > new_qty)
 			o->shown = new_qty;
+		b->refills += refills(o);
 		lv->qty -= was - o->shown;
 		emit_order(b, out, BOOK_EV_REDUCED, o, BOOK_R_NONE);
 		emit_level(b, out, o->side, li);
@@ -1983,7 +2006,7 @@ int
 book_check(const book_t *b)
 {
 	int s, rc;
-	uint32_t live = 0, k, x, nfree = 0;
+	uint32_t live = 0, k, x, nfree = 0, left = 0;
 	int64_t nb;
 
 	if (b->base < b->cfg.tick || b->base % b->cfg.tick != 0)
@@ -2031,13 +2054,18 @@ book_check(const book_t *b)
 	if (live != b->n_live)
 		return 7;
 	/* What book_cancel_all and book_expire rely on to stop early: no
-	 * order above pool_hi, no GTD deadline before next_expire. */
+	 * order above pool_hi, no GTD deadline before next_expire.  And the
+	 * refills the icebergs have left add up. */
 	for (k = 0; k < b->cfg.max_orders; k++) {
 		const book_slot_t *o = &b->pool[k];
+		if (o->live == 1)
+			left += refills(o);
 		if (o->live && (k >= b->pool_hi || (o->tif == BOOK_GTD &&
 		    o->expire_ns < b->next_expire)))
 			return 11;
 	}
+	if (left != b->refills)
+		return 12;
 	/* Every live order has one id-map entry and nothing else does. */
 	if (b->map_used != b->n_live)
 		return 9;

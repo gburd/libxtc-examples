@@ -349,10 +349,15 @@ session_drain(struct session *s, int64_t wait_ns, int *wrote)
 	void *m;
 	size_t sz;
 	unsigned char rec[REC_MAX];
+	int n_recv = 0;
 	while (xtc_recv(&m, &sz, wait_ns) == XTC_OK) {
 		const struct venue_report *r = m;
 		int rc = 0;
 		wait_ns = 0;
+		/* Thousands can wait here: let the loop's other fibers run
+		 * between them. */
+		if (++n_recv % 64 == 0)
+			xtc_yield();
 		if (sz == sizeof *r && r->kind == VENUE_RP_CANCEL_ALL_DONE) {
 			/* An earlier one's second answer may come late. */
 			if (r->seq == s->cancel_all)
@@ -1139,10 +1144,11 @@ listen_on(int port, xtc_proc_fn fiber, const char *name)
 	g_listeners[g_nlisteners].fd = fd;
 	g_listeners[g_nlisteners].fiber = fiber;
 	g_listeners[g_nlisteners].name = name;
-	/* One command can fill, or cancel, every order in a book, and all of
-	 * them may be one session's. */
+	/* One command can fill, or cancel, every order in a book, faster
+	 * than a session writes the reports.  What waits costs about 300
+	 * bytes a report. */
 	g_listeners[g_nlisteners].mailbox_cap = fiber == session_fiber ?
-	    VENUE_MAX_ORDERS : 0;
+	    VENUE_MAX_REPORTS : 0;
 	g_nlisteners++;
 	return 0;
 }
