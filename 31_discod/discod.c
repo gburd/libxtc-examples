@@ -632,6 +632,7 @@ ask_out_of_fds(const char *query)
 	one.rlim_cur = (rlim_t)fd + 1;
 	check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
 	ask(query);
+	(void)setrlimit(RLIMIT_NOFILE, &was);
 }
 
 struct run {

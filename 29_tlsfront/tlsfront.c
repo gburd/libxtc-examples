@@ -950,6 +950,7 @@ out_of_fds(struct front *f)
 	check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
 	check(client(f, "front.test", ID_NONE) == XTC_OK,
 	    "served after the listener ran out of descriptors");
+	(void)setrlimit(RLIMIT_NOFILE, &was);
 }
 
 /* Run the scenarios one at a time, then stop the listeners. */
