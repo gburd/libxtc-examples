@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "venue.h"
+#include "xtc_inject.h"
 
 void venue_set_ready_fd(int fd);
 
@@ -288,6 +289,58 @@ login_refused(uint32_t account)
 	return closed;
 }
 
+/* The self-test's loss of cancel-alls (venue.c): how many, so far. */
+static int g_lost;
+
+static void
+count_lost(const char *name, void *user)
+{
+	(void)name;
+	(void)user;
+	(void)xtc_atomic_fetch_add_i32(&g_lost, 1, xtc_mo_seq_cst);
+}
+
+/* Lose every cancel-all from now on. */
+static int
+lose_cancel_alls(void)
+{
+	xtc_atomic_store_i32(&g_lost, 0, xtc_mo_seq_cst);
+	return xtc_inject_attach("l2book.cancel_all.lost", count_lost, NULL);
+}
+
+/* Wait until every book has lost one; 0, or -1 when they do not. */
+static int
+all_lost(void)
+{
+	int i;
+	for (i = 0; i < 3000; i++) {
+		if (xtc_atomic_load_i32(&g_lost, xtc_mo_seq_cst) >= venue_nsyms())
+			return 0;
+		(void)usleep(1000);
+	}
+	return -1;
+}
+
+/* Log in as `account`, as soon as the venue lets it, and rest order cid
+ * (buy 7 at 9100, symbol 0).  Returns the socket, or -1. */
+static int
+login_when_free(uint32_t account, uint64_t cid)
+{
+	unsigned char rec[256];
+	int i, fd;
+	for (i = 0; i < 3000; i++) {
+		if ((fd = dial(g_oe_port)) < 0)
+			return -1;
+		if (login(fd, account) == 0 && order(fd, cid, 0, BOOK_BUY,
+		    BOOK_LIMIT, BOOK_GTC, 9100, 7) == 0 &&
+		    expect(fd, 'A', cid, rec) > 0)
+			return fd;
+		close(fd);
+		(void)usleep(1000);
+	}
+	return -1;
+}
+
 /* One session after another, each asking for a number: how many of n
  * get a report for their order. */
 static int
@@ -479,6 +532,33 @@ self_test(void *arg)
 	T(rest_many(a, 20000, 5120) == 0);
 	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
 	T(expect_n(a, 'D', 5120) == 0);
+	/* A cancel-all that the books lose is sent again, and a later
+	 * order waits for it: the cancel's report comes first. */
+	T(order(a, 40000, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 5) == 0);
+	T(expect(a, 'A', 40000, rec) > 0);
+	T(lose_cancel_alls() == XTC_OK);
+	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
+	T(order(a, 40001, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 6) == 0);
+	T(all_lost() == 0);
+	(void)xtc_inject_detach("l2book.cancel_all.lost");
+	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'D' &&
+	    g64(rec + 1) == 40000);
+	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'A' &&
+	    g64(rec + 1) == 40001);
+	/* The one of a session that ends is too, and until the books have
+	 * done it no other session gets its number, or its order. */
+	close(a);
+	a = login_when_free(11, 40002);
+	T(a >= 0);
+	T(lose_cancel_alls() == XTC_OK);
+	close(a);
+	a = -1;
+	T(all_lost() == 0);
+	T(login_refused(11));
+	(void)xtc_inject_detach("l2book.cancel_all.lost");
+	a = login_when_free(11, 40003);
+	T(a >= 0 && cancel(a, 40002, 0) == 0);
+	T(expect(a, 'J', 40002, rec) > 0);
 	/* A client that does not read its reports holds up its own session
 	 * only: two connections in a row are on the two loops, and both
 	 * are answered. */

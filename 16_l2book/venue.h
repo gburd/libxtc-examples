@@ -47,7 +47,7 @@ enum {
 	VT_CANCEL,
 	VT_REDUCE,
 	VT_REPLACE,
-	VT_CANCEL_ALL,
+	VT_CANCEL_ALL,				/* aux: its number, or 0 */
 	VT_PHASE,
 	VT_SUBSCRIBE,				/* a fiber wants market data */
 	VT_UNSUBSCRIBE,
@@ -67,9 +67,13 @@ struct venue_cmd {
 	int64_t		price, stop, qty, display;
 };
 
+/* A venue_report that is not a book event: the book (symbol) has done the
+ * cancel-all whose number is seq. */
+#define VENUE_RP_CANCEL_ALL_DONE	0xff
+
 /* A report from a book to a session fiber (its mailbox). */
 struct venue_report {
-	uint8_t		kind;		/* book_ev_kind_t */
+	uint8_t		kind;		/* book_ev_kind_t, or VENUE_RP_* */
 	uint8_t		side, reason, liquidity;
 	uint16_t	symbol;
 	uint16_t	_pad;
@@ -124,7 +128,11 @@ xtc_tnt_handle_t venue_sym_book(int i);	/* the book Isolate */
 struct venue_stats *venue_sym_stats(int i);
 int		venue_sym_shard(int i);	/* the shard (core) a symbol's book is on */
 
-/* Session helpers (venue.c, used by the fibers). */
+/* Session helpers (venue.c, used by the fibers).  XTC_TNT_SEND_OK means
+ * that the shard's ring has the command.  The shard moves it to the book's
+ * mailbox later and drops it there, with no word to the sender, if the book
+ * is 65,536 commands behind.  A command that must not be lost needs an
+ * answer, and to be sent again without one (fibers.c, cancel_all). */
 xtc_tnt_send_result_t venue_to_book(int sym, uint16_t tag,
 	    const struct venue_cmd *c);
 uint64_t venue_now_ns(void);

@@ -40,14 +40,24 @@ cancels.  A client that falls 131,072 reports behind is disconnected,
 which cancels its orders, rather than left with a gap.  An iceberg may
 refill 1,000 times: one with qty / display above that is rejected.
 
+Overload: a book holds 65,536 commands that wait for it.  A command that
+finds the way to the book full is rejected (`J`, reason 10, full).  One
+that finds the book's own queue full, a step later, is lost without a
+report.  A client with no answer to an order should cancel it, and again
+until the answer to that comes (`D`, or `J` for an order that never
+arrived).  A cancel-all is not lost: the venue sends it to each book
+again until the book has done it, and reads the session's next command
+only then.
+
 Accounts: the login comes first, once.  A number from 2 to 1023 is the
-session's until it disconnects and its orders are cancelled; 0 asks the
-venue for a free number, from 100 up.  The venue closes a session that
-names a number out of range or in use (1 is the web console's), or that
-logs in twice; a client that reconnects with its old number may have to
-try again until the venue has seen it go.  The venue does not read the
-token: a number is a session's name here, not an identity, and it holds
-no orders once the session is gone.
+session's until it has disconnected and every book has cancelled its
+orders; 0 asks the venue for a free number, from 100 up.  The venue
+closes a session that names a number out of range or in use (1 is the web
+console's), or that logs in twice.  So a client that reconnects with its
+old number may have to try again, and longer while a book is behind.  The
+venue does not read the token: a number is a session's name here, not an
+identity.  Once it can be had again, no order of the session that had it
+is in a book.
 
 ## Market data (TCP, port 9001, and SSE on the web port)
 
