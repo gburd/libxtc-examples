@@ -308,14 +308,11 @@ verify(struct outcome *o)
 			    "writer %d: a reopen lost puts", i);
 			return -1;
 		}
-		/* Only a disk that lied leaves a log the store refuses. */
+		/* Only a disk that lied leaves a log the store refuses.  What
+		 * it read up to the bad record must be right all the same. */
 		if (f.torn && me->recover_rc == XTC_E_IO) {
 			refused++;
-			o->acked[i] = me->acked;
-			o->hash = fold(o->hash, (uint64_t)r->end);
-			continue;
-		}
-		if (me->recover_rc != XTC_OK) {
+		} else if (me->recover_rc != XTC_OK) {
 			(void)snprintf(o->why, sizeof o->why,
 			    "writer %d: recovery failed: %s", i,
 			    xtc_strerror(me->recover_rc));

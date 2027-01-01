@@ -117,6 +117,14 @@ bad_input(void *arg)
 	if (rc != XTC_E_IO)
 		failures++;
 
+	/* One good record behind the bad one is enough. */
+	if (five_puts(&kv) != 0 || kv_close(&kv) != XTC_OK)
+		failures++;
+	rc = open_with(&bad, 1, 3 * KV_REC + 9);
+	printf("record 4 of 5 damaged: open: %s\n", xtc_strerror(rc));
+	if (rc != XTC_E_IO)
+		failures++;
+
 	/* The last record alone: it reads as cut short, whatever spoiled it. */
 	if (five_puts(&kv) != 0 || kv_close(&kv) != XTC_OK ||
 	    open_with(&bad, 1, 4 * KV_REC + 9) != XTC_OK ||
