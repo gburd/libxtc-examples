@@ -22,9 +22,9 @@
 /* Planted bug 2: open creates the log without fsyncing its directory,
  * so a crash can lose the file and every put in it. */
 #define KV_BUG_NODIRSYNC 2
-/* Planted bug 3: open leaves what follows a bad record in the file, and
- * the puts after it bring those records back. */
-#define KV_BUG_NOCUT 3
+/* Planted bug 3: open accepts a log with a bad record in the middle, and
+ * the puts after it bring the records behind that one back. */
+#define KV_BUG_NOREFUSE 3
 
 /* Records kv_open reads per call when it replays the log: 4 KiB, which
  * sits on a proc's stack.  dst.c's build makes it 4 (see the Makefile),
@@ -111,22 +111,12 @@ full_io(int fd, void *buf, int n, int64_t off, int write)
 	return done;
 }
 
-/* The log ends at kv->end, at a record that does not check out.  Remove
- * the rest of the file, durably: the next put goes in the bad record's
- * place, and the records after it would then follow in sequence and be
- * replayed over it.  The truncate blocks the loop's thread, once, in an
- * open that found a bad record (libxtc has no xtc_aio_* call for it). */
+/* Does the record at r follow the sequence number seq? */
 static int
-cut_log(struct kv *kv)
+rec_ok(const unsigned char *r, uint64_t seq)
 {
-	int rc;
-
-	kv->torn++;
-	if (XTC_DST_BUG(KV_BUG_NOCUT))
-		return XTC_OK;
-	if ((rc = xtc_fs_ftruncate(kv->fd, kv->end)) != XTC_OK)
-		return rc;
-	return xtc_aio_fsync(kv->fd);
+	return rec_sum(r) == get64(r + 24) && get64(r) < KV_KEYS &&
+	    get64(r + 16) == seq + 1;
 }
 
 /* Replay the log: each record in order, until the end or the first one
@@ -136,24 +126,48 @@ cut_log(struct kv *kv)
 static int
 replay(struct kv *kv)
 {
-	unsigned char blk[KV_REPLAY_RECS * KV_REC], *r;
-	int rc;
+	unsigned char blk[KV_REPLAY_RECS * KV_REC];
+	int n, rc, again = 0;
 
-	do {
+	for (;;) {
 		rc = full_io(kv->fd, blk, (int)sizeof blk, kv->end, 0);
 		if (rc < 0)
 			return rc;
-		for (r = blk; r + KV_REC <= blk + rc; r += KV_REC) {
-			if (rec_sum(r) != get64(r + 24) || get64(r) >= KV_KEYS ||
-			    get64(r + 16) != kv->seq + 1)
-				return cut_log(kv);
+		/* A test can make the first read of a block go wrong. */
+		if (!again && rc > 9 &&
+		    xtc_inject_has_attachment("kvlog.open.bad_read")) {
+			xtc_inject_trigger("kvlog.open.bad_read");
+			blk[9] ^= 1;
+		}
+		for (n = 0; n + KV_REC <= rc && rec_ok(blk + n, kv->seq);
+		     n += KV_REC) {
+			const unsigned char *r = blk + n;
 			kv->val[get64(r)] = get64(r + 8);
 			kv->present[get64(r)] = 1;
 			kv->seq = get64(r + 16);
 			kv->end += KV_REC;
+			again = 0;
 		}
-	} while (rc == (int)sizeof blk);
-	return XTC_OK;
+		if (n == rc) {
+			if (rc < (int)sizeof blk)
+				return XTC_OK;
+			continue; /* the next block */
+		}
+		/* Read it again from the bad record on: a read can come back
+		 * wrong when the file is good. */
+		if (again++ == 0)
+			continue;
+		/* A put is synced before the next one starts, so a crash
+		 * leaves no more than one record's bytes here. */
+		if (rc > KV_REC && !XTC_DST_BUG(KV_BUG_NOREFUSE))
+			return XTC_E_IO;
+		/* Nor does a log begin like this, however short it is. */
+		memset(blk + rc, 0, sizeof blk - (size_t)rc);
+		if (kv->end == 0 && get64(blk) >= KV_KEYS)
+			return XTC_E_IO;
+		kv->torn = 1;
+		return XTC_OK;
+	}
 }
 
 int

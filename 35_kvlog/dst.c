@@ -36,10 +36,10 @@
  *      With torn writes on, the disk lies: a write reports success but
  *      persists a prefix, and the fsync makes the torn record durable.
  *      No log survives that without redundancy, so those seeds check
- *      only the first half: the checksum stops the replay at the torn
- *      record and nothing wrong comes back.  A writer that reopens such
- *      a log goes on from where it now ends, so a put lost there must
- *      stay lost.
+ *      only the first half: nothing wrong comes back.  The store refuses
+ *      a log with a torn record in the middle, and a writer that reopens
+ *      one whose last record is torn goes on from where it now ends, so a
+ *      put lost there must stay lost.
  *   4. Replay: the seed runs again from scratch and must give the same
  *      outcome: the same acknowledged puts and the same recovered logs.
  *
@@ -90,7 +90,7 @@ struct writer {
 	struct kv recovered;
 	int recover_rc;
 	int64_t durable;           /* the simulator's fsync frontier */
-	int reopens, reopen_bad;   /* mid-run reopens, and one that lost puts */
+	int reopens, reopen_bad;   /* mid-run reopens; a reopen lost puts */
 	int synced_bytes;          /* the writer's own: acked puts x KV_REC */
 };
 
@@ -112,7 +112,7 @@ static int verbose;
 /* Over the sweep: what the fault classes actually did.  A class that
  * never fired is a gap in the sweep, not a pass. */
 static uint64_t sectors_reverted, window_fires;
-static int buggify_on, reopens, resumed;
+static int buggify_on, reopens, resumed, refused;
 
 static uint64_t
 mix(uint64_t x)
@@ -235,9 +235,18 @@ recover_proc(void *arg)
 {
 	struct writer *me = arg;
 
+	struct kv again;
+
 	me->recover_rc = kv_open(&me->recovered, me->path);
-	if (me->recover_rc == XTC_OK)
-		(void)kv_close(&me->recovered);
+	if (me->recover_rc != XTC_OK)
+		return;
+	(void)kv_close(&me->recovered);
+	/* An open must leave every put it found for the next one. */
+	if (kv_open(&again, me->path) != XTC_OK ||
+	    again.seq != me->recovered.seq)
+		me->reopen_bad = 1;
+	else
+		(void)kv_close(&again);
 }
 
 /* ---- one seed ------------------------------------------------------ */
@@ -296,8 +305,15 @@ verify(struct outcome *o)
 
 		if (me->reopen_bad) {
 			(void)snprintf(o->why, sizeof o->why,
-			    "writer %d: a mid-run reopen lost acknowledged puts", i);
+			    "writer %d: a reopen lost puts", i);
 			return -1;
+		}
+		/* Only a disk that lied leaves a log the store refuses. */
+		if (f.torn && me->recover_rc == XTC_E_IO) {
+			refused++;
+			o->acked[i] = me->acked;
+			o->hash = fold(o->hash, (uint64_t)r->end);
+			continue;
 		}
 		if (me->recover_rc != XTC_OK) {
 			(void)snprintf(o->why, sizeof o->why,
@@ -529,9 +545,10 @@ main(int argc, char **argv)
 		printf("  faults that fired: %llu window yields, buggify on in "
 		       "%d run(s), %llu sectors reverted by the crash, %d "
 		       "mid-run reopens, %d of them of a log a torn record "
-		       "cut short\n",
+		       "cut short, %d logs refused\n",
 		    (unsigned long long)window_fires, buggify_on,
-		    (unsigned long long)sectors_reverted, reopens, resumed);
+		    (unsigned long long)sectors_reverted, reopens, resumed,
+		    refused);
 		if (window_fires == 0 || buggify_on == 0 ||
 		    sectors_reverted == 0 || reopens == 0) {
 			printf("FAIL: a fault class never fired: the sweep "

@@ -1,5 +1,7 @@
 wrote 40 puts over 16 keys, sequence 40
 reopened: sequence 40, key 3 = 1035, key 15 = 1031, 0 torn
-put of key -1 and of key 16: invalid argument, invalid argument; sequence 0
-record 2 of 5 damaged, then put of key 3 = 777, reopened: sequence 2, key 3 = 777
+put of key -1 and of key 16: invalid argument, invalid argument; sequence 5
+record 2 of 5 damaged: open: I/O error
+record 5 of 5 damaged, then put of key 5 = 777, reopened: sequence 5, key 5 = 777
+a file of 6 bytes and one of 44 that are no log: open: I/O error, I/O error
 OK

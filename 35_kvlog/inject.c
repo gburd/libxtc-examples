@@ -2,8 +2,8 @@
  * Copyright (c) 2026, The XTC Project
  * Use of this source code is governed by the ISC License.
  *
- * examples/35_kvlog/inject.c -- drive the store into the two states a
- * crash test cares about, on real I/O, with injection points.
+ * examples/35_kvlog/inject.c -- drive the store into the states a crash
+ * test cares about, on real I/O, with injection points.
  *
  * A storage engine has a window between writing a record and making it
  * durable.  A random test almost never stops inside it; an injection
@@ -24,6 +24,8 @@
  *      after a failed one proves nothing), and after the reopen every
  *      acknowledged put must be there.  The failed one may be too: its
  *      write reached the file, and only the fsync failed.
+ *   3. A read of the open comes back wrong once ("kvlog.open.bad_read").
+ *      The file is good, so no put may be lost.
  *
  * In production nothing is attached, and each point costs one atomic
  * load (xtc_inject_attached_count is 0).
@@ -39,7 +41,7 @@
 #include "kvlog.h"
 
 static char path[512];
-static int failures, sync_failures;
+static int failures, sync_failures, bad_reads;
 static int put_returned; /* xtc_atomic */
 
 static void
@@ -85,9 +87,18 @@ count_sync_failure(const char *name, void *user)
 }
 
 static void
+count_bad_read(const char *name, void *user)
+{
+	(void)name;
+	(void)user;
+	bad_reads++;
+}
+
+static void
 store_proc(void *arg)
 {
 	struct kv kv;
+	uint64_t seq;
 	int rc;
 
 	(void)arg;
@@ -136,7 +147,17 @@ store_proc(void *arg)
 	check(kv_get(&kv, 1) == 111 && kv_get(&kv, 3) == 333 &&
 	        kv.seq == (kv_get(&kv, 2) == 222 ? 3 : 2),
 	    "reopened: both acknowledged puts are there; the failed one may be");
+	seq = kv.seq;
 	(void)kv_close(&kv);
+
+	/* Case 3: a read comes back wrong once, and the file is good. */
+	(void)xtc_inject_attach("kvlog.open.bad_read", count_bad_read, NULL);
+	rc = kv_open(&kv, path);
+	(void)xtc_inject_detach("kvlog.open.bad_read");
+	check(rc == XTC_OK && bad_reads > 0 && kv.seq == seq,
+	    "a read that comes back wrong once loses no put");
+	if (rc == XTC_OK)
+		(void)kv_close(&kv);
 }
 
 int

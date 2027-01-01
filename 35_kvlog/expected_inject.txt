@@ -6,4 +6,5 @@ ok: nothing attached any more
 ok: after a failed fsync the store refuses puts until reopened
 ok: reopened, the next put succeeds
 ok: reopened: both acknowledged puts are there; the failed one may be
+ok: a read that comes back wrong once loses no put
 OK
