@@ -61,9 +61,9 @@ static const venue_opts_t *g_opts;
 static int g_ready_fd = -1;
 
 /*
- * The accounts in use.  A session holds its number from login until the
- * books have been told to cancel its orders, so an order belongs to one
- * connection: the book knows its owner by this number only.
+ * The accounts in use.  A session holds its number from login until every
+ * book has confirmed that its orders are cancelled, so an order belongs to
+ * one connection: the book knows its owner by this number only.
  */
 #define ACCT_WEB	1u	/* the console's orders (web_order) */
 #define ACCT_ASSIGNED	100u	/* the numbers from here up are handed out */
@@ -312,25 +312,84 @@ decode_cmd(const unsigned char *b, uint32_t n, uint32_t account,
 	return 0;
 }
 
-/* Drain the mailbox: every report the books sent, written back.
- * *wrote is set when there was one. */
+struct session {
+	int		fd;		/* -1: the client is gone */
+	uint32_t	account;	/* 0: not logged in */
+	uint64_t	cancel_all;	/* the number of its last cancel-all */
+	uint64_t	unconfirmed;	/* the books that have not done it yet, a
+					 * bit for each symbol */
+};
+
+/* Drain the mailbox: every report the books sent, written back.  Waits
+ * up to wait_ns for the first.  *wrote is set when there was one. */
 static int
-session_drain(int fd, int *wrote)
+session_drain(struct session *s, int64_t wait_ns, int *wrote)
 {
 	void *m;
 	size_t sz;
 	unsigned char rec[REC_MAX];
-	while (xtc_recv(&m, &sz, 0) == XTC_OK) {
+	while (xtc_recv(&m, &sz, wait_ns) == XTC_OK) {
+		const struct venue_report *r = m;
 		int rc = 0;
-		if (sz == sizeof(struct venue_report)) {
-			uint32_t n = encode_report(m, rec);
-			if (n > 0)
-				rc = send_frame(fd, rec, n);
+		wait_ns = 0;
+		if (sz == sizeof *r && r->kind == VENUE_RP_CANCEL_ALL_DONE) {
+			/* An earlier one's second answer may come late. */
+			if (r->seq == s->cancel_all)
+				s->unconfirmed &= ~(1ull << r->symbol);
+		} else if (sz == sizeof *r) {
+			uint32_t n = encode_report(r, rec);
+			if (n > 0 && s->fd >= 0)
+				rc = send_frame(s->fd, rec, n);
 			*wrote = 1;
 		}
 		xtc_free(m);
 		if (rc != 0)
 			return -1;
+	}
+	return 0;
+}
+
+/* How long a book has to confirm a cancel-all before it is sent again. */
+#define CANCEL_ALL_RESEND_NS	(200LL * 1000 * 1000)
+
+/*
+ * Cancel every order of the session's account, and return when each book
+ * has confirmed it: 0, or -1 if the client is gone.  A book with a full
+ * mailbox loses the command, so it is sent again until it is answered.
+ * Nothing else may be sent meanwhile, or a later copy would cancel an order
+ * the client sent after the cancel-all.  A copy that turns out not to have
+ * been needed is harmless: a ring is first in, first out, so it is done
+ * before any command that is sent once this returns.
+ */
+static int
+cancel_all(struct session *s)
+{
+	struct venue_cmd c;
+	int i, wrote = 0;
+
+	memset(&c, 0, sizeof c);
+	c.account = s->account;
+	c.reply = xtc_self();
+	c.aux = ++s->cancel_all;
+	for (i = 0; i < venue_nsyms(); i++)
+		s->unconfirmed |= 1ull << i;
+	while (s->unconfirmed != 0) {
+		int64_t until, left;
+		c.t_ingress = venue_now_ns();
+		for (i = 0; i < venue_nsyms(); i++)
+			/* A book that is gone took its orders with it. */
+			if ((s->unconfirmed >> i & 1) != 0 &&
+			    venue_to_book(i, VT_CANCEL_ALL, &c) ==
+			    XTC_TNT_SEND_STALE_HANDLE)
+				s->unconfirmed &= ~(1ull << i);
+		until = (int64_t)c.t_ingress + CANCEL_ALL_RESEND_NS;
+		while (s->unconfirmed != 0 &&
+		    (left = until - (int64_t)venue_now_ns()) > 0) {
+			if (xtc_atomic_load_i32(&venue_stopping,
+			        xtc_mo_seq_cst) ||
+			    session_drain(s, left, &wrote) != 0)
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -357,12 +416,12 @@ session_drain(int fd, int *wrote)
  * is runnable, so the same loop there never reaches `until`.
  */
 static int
-session_await(int fd)
+session_await(struct session *s)
 {
 	uint64_t until = venue_now_ns() + (uint64_t)g_opts->spin_ns;
 	int wrote = 0, rc;
 
-	while ((rc = session_drain(fd, &wrote)) == 0 && !wrote &&
+	while ((rc = session_drain(s, 0, &wrote)) == 0 && !wrote &&
 	    venue_now_ns() < until)
 		xtc_yield();
 	return rc;
@@ -384,8 +443,7 @@ struct conn_args {
 
 /* Handle one complete client record. 0 = ok, -1 = drop the session. */
 static int
-session_record(int fd, const unsigned char *rec, uint32_t len,
-    uint32_t *account)
+session_record(struct session *s, const unsigned char *rec, uint32_t len)
 {
 	struct venue_cmd c;
 	unsigned char out[REC_MAX];
@@ -393,23 +451,19 @@ session_record(int fd, const unsigned char *rec, uint32_t len,
 	uint16_t tag;
 
 	if (rec[0] == 'L' && len >= 5) {
-		if (*account != 0)
+		if (s->account != 0)
 			return -1;	/* one login */
-		*account = acct_take(le32(rec + 1));
-		return *account != 0 ? 0 : -1;
+		s->account = acct_take(le32(rec + 1));
+		return s->account != 0 ? 0 : -1;
 	}
-	if (*account == 0)
+	if (s->account == 0)
 		return -1;		/* login first */
-	tag = decode_cmd(rec, len, *account, &c, &sym);
+	tag = decode_cmd(rec, len, s->account, &c, &sym);
 	if (tag == 0)
 		return -1;
+	if (tag == VT_CANCEL_ALL)
+		return cancel_all(s);
 	c.t_ingress = venue_now_ns();
-	if (tag == VT_CANCEL_ALL) {
-		int i;
-		for (i = 0; i < venue_nsyms(); i++)
-			(void)venue_to_book(i, tag, &c);
-		return 0;
-	}
 	if (venue_to_book(sym, tag, &c) != XTC_TNT_SEND_OK) {
 		/* The book's ring is full (or the symbol is unknown): reject
 		 * here, visibly, rather than queue without bound. */
@@ -419,7 +473,7 @@ session_record(int fd, const unsigned char *rec, uint32_t len,
 		rj.client_id = c.client_id;
 		rj.symbol = (uint16_t)(sym < 0 ? 0 : sym);
 		rj.reason = BOOK_R_FULL;
-		return send_frame(fd, out, encode_report(&rj, out));
+		return send_frame(s->fd, out, encode_report(&rj, out));
 	}
 	return 0;
 }
@@ -428,8 +482,8 @@ static void
 session_fiber(void *arg)
 {
 	struct conn_args *ca = arg;
+	struct session s = { .fd = ca->fd };
 	int fd = ca->fd;
-	uint32_t account = 0;
 	/* Read buffer: frames are parsed out of it as they complete. */
 	unsigned char buf[8192];
 	size_t have = 0;
@@ -441,7 +495,7 @@ session_fiber(void *arg)
 		size_t off;
 		int wrote = 0;
 
-		if (session_drain(fd, &wrote) != 0 || session_lost_mail())
+		if (session_drain(&s, 0, &wrote) != 0 || session_lost_mail())
 			break;
 		r = recv(fd, buf + have, sizeof buf - have, 0);
 		if (r == 0)
@@ -463,36 +517,24 @@ session_fiber(void *arg)
 				goto out;
 			if (have - off < 4 + len)
 				break;
-			if (session_record(fd, buf + off + 4, len, &account) != 0)
+			if (session_record(&s, buf + off + 4, len) != 0)
 				goto out;
 			off += 4 + len;
 		}
 		if (off > 0) {
 			memmove(buf, buf + off, have - off);
 			have -= off;
-			if (session_await(fd) != 0)
+			if (session_await(&s) != 0)
 				break;
 		}
 	}
 out:
-	if (account != 0) {
-		/* Cancel on disconnect.  A book's ring is first in, first
-		 * out, so once every book has the cancel the number is free:
-		 * its next holder's commands come behind it. */
-		struct venue_cmd c;
-		int i;
-		memset(&c, 0, sizeof c);
-		c.account = account;
-		c.reply = xtc_self();
-		for (i = 0; i < venue_nsyms(); i++)
-			while (venue_to_book(i, VT_CANCEL_ALL, &c) ==
-			    XTC_TNT_SEND_MAILBOX_FULL &&
-			    !xtc_atomic_load_i32(&venue_stopping,
-			        xtc_mo_seq_cst))
-				(void)xtc_proc_sleep(1000 * 1000);
-		xtc_atomic_store_i32(&g_acct_used[account], 0,
+	/* Cancel on disconnect.  The number is free once no book holds an
+	 * order of its last holder's. */
+	s.fd = -1;
+	if (s.account != 0 && cancel_all(&s) == 0)
+		xtc_atomic_store_i32(&g_acct_used[s.account], 0,
 		    xtc_mo_seq_cst);
-	}
 	xtc_net_close(fd);
 }
 

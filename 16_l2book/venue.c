@@ -26,6 +26,7 @@
 
 #include "venue.h"
 #include "xtc_exec.h"
+#include "xtc_inject.h"
 
 /* ---- symbols ------------------------------------------------------- */
 
@@ -377,6 +378,12 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	}
 	if (msg->tag < VT_ORDER || msg->tag > VT_UNSUBSCRIBE)
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
+	/* The self-test loses cancel-alls here, as a full mailbox does. */
+	if (msg->tag == VT_CANCEL_ALL &&
+	    xtc_inject_has_attachment("l2book.cancel_all.lost")) {
+		xtc_inject_trigger("l2book.cancel_all.lost");
+		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
+	}
 	fa.c = c = xtc_tnt_payload_as(const struct venue_cmd, msg);
 	t0 = venue_now_ns();
 	if (c->t_ingress && t0 >= c->t_ingress)
@@ -430,6 +437,15 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	bi->commands++;
 	dispatch_events(bi, &out, c, t1);
 	publish_top(bi);
+	if (msg->tag == VT_CANCEL_ALL && c->aux != 0) {
+		struct venue_report r;
+		memset(&r, 0, sizeof r);
+		r.kind = VENUE_RP_CANCEL_ALL_DONE;
+		r.symbol = (uint16_t)bi->sym;
+		r.seq = c->aux;
+		/* Lost if the session's mailbox is full: it asks again. */
+		(void)xtc_send(c->reply, &r, sizeof r);
+	}
 	return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 }
 
