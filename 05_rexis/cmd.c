@@ -43,45 +43,6 @@ static inline int64_t xtc_now_ns(void) {
 }
 
 /*
- * Parse a whole decimal integer into *out, accepting exactly what
- * Redis's string2ll accepts: "0", or an optional '-' and digits with no
- * leading zero (so "007" and "-0" are refused), in under 21 characters.
- * Returns 0, or -1 for anything else or a value outside int64_t.
- * Unlike atoll, it does not stop at the first non-digit and never
- * overflows.
- */
-static int
-parse_i64(const char *s, size_t len, int64_t *out)
-{
-	uint64_t v = 0, lim = (uint64_t)INT64_MAX;
-	size_t i = 0;
-	int neg = 0;
-
-	if (len == 1 && s[0] == '0') {
-		*out = 0;
-		return 0;
-	}
-	if (len >= 21)
-		return -1;
-	if (len > 0 && s[0] == '-') {
-		neg = 1;
-		lim++;                      /* -INT64_MIN */
-		i = 1;
-	}
-	if (i == len || s[i] == '0')
-		return -1;
-	for (; i < len; i++) {
-		if (s[i] < '0' || s[i] > '9')
-			return -1;
-		if (v > (lim - (uint64_t)(s[i] - '0')) / 10)
-			return -1;
-		v = v * 10 + (uint64_t)(s[i] - '0');
-	}
-	*out = neg ? (int64_t)(0 - v) : (int64_t)v;
-	return 0;
-}
-
-/*
  * The monotonic expiry `n` units (unit_ns each, n > 0) from now, in
  * *out.  Returns 0, or -1 if it is too far out: the expiry, and the
  * wall-clock time the log converts it to (db.c), must both fit in
@@ -117,6 +78,17 @@ strcasecmp_n(const char *a, size_t alen, const char *b, size_t blen)
 }
 
 /* ----- Command handlers ----- */
+
+/* Parse argument i as an integer, or reply with the error. */
+static int
+int_arg(cmd_ctx_t *ctx, int i, int64_t *out)
+{
+	if (db_parse_i64(ctx->argv[i].u.str.data, ctx->argv[i].u.str.len,
+	    out) == 0)
+		return 0;
+	resp_write_error(ctx->out, "value is not an integer or out of range");
+	return -1;
+}
 
 static int
 cmd_ping(cmd_ctx_t *ctx)
@@ -197,17 +169,21 @@ cmd_get(cmd_ctx_t *ctx)
 }
 
 /*
- * SET k v [EX s | PX ms].  As in Redis, an EX or PX that is not an
- * integer is refused with "value is not an integer or out of range",
- * and one that is not positive, or too far out to represent
- * (expire_from_now), with "invalid expire time in 'set' command".  A
- * refused SET changes nothing, in memory or in the log.
+ * SET k v [EX s | PX ms] [NX | XX].  As in Redis, NX sets the key only
+ * if it does not exist and XX only if it does, and the answer is null
+ * when the key was not set.  An EX or PX that is not an integer is
+ * refused with "value is not an integer or out of range", and one that
+ * is not positive, or too far out to represent (expire_from_now), with
+ * "invalid expire time in 'set' command".  Any other option is a syntax
+ * error: a client that asks for KEEPTTL must not be told OK without it.
+ * A SET refused for its arguments changes nothing, in memory or in the
+ * log.
  */
 static int
 cmd_set(cmd_ctx_t *ctx)
 {
 	int64_t expire_ns = 0, n, unit;
-	int i;
+	int i, nx = 0, xx = 0;
 	db_keyset_t ks = cmd_keyset(ctx, 0);
 
 	/* Parse options: EX seconds, PX milliseconds, NX, XX */
@@ -215,29 +191,40 @@ cmd_set(cmd_ctx_t *ctx)
 		const char *opt = ctx->argv[i].u.str.data;
 		size_t olen = ctx->argv[i].u.str.len;
 
-		if (strcasecmp_n(opt, olen, "EX", 2) == 0)
+		unit = 0;
+		if (strcasecmp_n(opt, olen, "NX", 2) == 0)
+			nx = 1;
+		else if (strcasecmp_n(opt, olen, "XX", 2) == 0)
+			xx = 1;
+		else if (strcasecmp_n(opt, olen, "EX", 2) == 0)
 			unit = 1000000000LL;
 		else if (strcasecmp_n(opt, olen, "PX", 2) == 0)
 			unit = 1000000LL;
 		else
-			continue;           /* NX/XX ignored for simplicity */
-		if (i + 1 >= ctx->argc)
+			goto syntax;
+		if (unit == 0)
 			continue;
+		if (expire_ns != 0 || i + 1 >= ctx->argc)
+			goto syntax;
 		i++;
-		if (parse_i64(ctx->argv[i].u.str.data, ctx->argv[i].u.str.len,
-		    &n) != 0) {
-			resp_write_error(ctx->out,
-			    "value is not an integer or out of range");
+		if (int_arg(ctx, i, &n) != 0)
 			return 0;
-		}
 		if (n <= 0 || expire_from_now(n, unit, &expire_ns) != 0) {
 			resp_write_error(ctx->out,
 			    "invalid expire time in 'set' command");
 			return 0;
 		}
 	}
+	if (nx && xx)
+		goto syntax;
 
 	db_lock(ctx->db, ks, 1);
+	if ((nx || xx) && db_has(ctx->db, ctx->argv[1].u.str.data,
+	    ctx->argv[1].u.str.len) != xx) {
+		db_unlock(ctx->db, ks, 1);
+		resp_write_bulk_null(ctx->out);
+		return 0;
+	}
 	if (db_set_ex(ctx->db, ctx->argv[1].u.str.data, ctx->argv[1].u.str.len,
 	              ctx->argv[2].u.str.data, ctx->argv[2].u.str.len,
 	              expire_ns) < 0) {
@@ -247,6 +234,9 @@ cmd_set(cmd_ctx_t *ctx)
 	}
 	db_unlock(ctx->db, ks, 1);
 	resp_write_ok(ctx->out);
+	return 0;
+syntax:
+	resp_write_error(ctx->out, "syntax error");
 	return 0;
 }
 
@@ -296,84 +286,66 @@ cmd_exists(cmd_ctx_t *ctx)
 	return 0;
 }
 
+/* INCR, DECR, INCRBY and DECRBY: add delta to the key's integer. */
 static int
-cmd_incr(cmd_ctx_t *ctx)
+add_to_key(cmd_ctx_t *ctx, int64_t delta)
 {
 	int64_t val;
+	int rc;
 	db_keyset_t ks = cmd_keyset(ctx, 0);
 
 	db_lock(ctx->db, ks, 1);
-	val = db_incr(ctx->db, ctx->argv[1].u.str.data,
-	              ctx->argv[1].u.str.len, 1);
+	rc = db_incr(ctx->db, ctx->argv[1].u.str.data,
+	    ctx->argv[1].u.str.len, delta, &val);
 	db_unlock(ctx->db, ks, 1);
 
-	if (val == -1) {
-		resp_write_error(ctx->out, "value is not an integer");
-		return 0;
-	}
-	resp_write_int(ctx->out, val);
+	if (rc == DB_INCR_NOTINT)
+		resp_write_error(ctx->out,
+		    "value is not an integer or out of range");
+	else if (rc == DB_INCR_OVERFLOW)
+		resp_write_error(ctx->out,
+		    "increment or decrement would overflow");
+	else if (rc != 0)
+		resp_write_error_n(ctx->out, "OOM",
+		    "out of memory or key limit reached");
+	else
+		resp_write_int(ctx->out, val);
 	return 0;
+}
+
+static int
+cmd_incr(cmd_ctx_t *ctx)
+{
+	return add_to_key(ctx, 1);
 }
 
 static int
 cmd_decr(cmd_ctx_t *ctx)
 {
-	int64_t val;
-	db_keyset_t ks = cmd_keyset(ctx, 0);
-
-	db_lock(ctx->db, ks, 1);
-	val = db_incr(ctx->db, ctx->argv[1].u.str.data,
-	              ctx->argv[1].u.str.len, -1);
-	db_unlock(ctx->db, ks, 1);
-
-	if (val == -1) {
-		resp_write_error(ctx->out, "value is not an integer");
-		return 0;
-	}
-	resp_write_int(ctx->out, val);
-	return 0;
+	return add_to_key(ctx, -1);
 }
 
 static int
 cmd_incrby(cmd_ctx_t *ctx)
 {
-	int64_t delta, val;
-	db_keyset_t ks = cmd_keyset(ctx, 0);
+	int64_t delta;
 
-	delta = atoll(ctx->argv[2].u.str.data);
-
-	db_lock(ctx->db, ks, 1);
-	val = db_incr(ctx->db, ctx->argv[1].u.str.data,
-	              ctx->argv[1].u.str.len, delta);
-	db_unlock(ctx->db, ks, 1);
-
-	if (val == -1) {
-		resp_write_error(ctx->out, "value is not an integer");
-		return 0;
-	}
-	resp_write_int(ctx->out, val);
-	return 0;
+	return int_arg(ctx, 2, &delta) != 0 ? 0 : add_to_key(ctx, delta);
 }
 
 static int
 cmd_decrby(cmd_ctx_t *ctx)
 {
-	int64_t delta, val;
-	db_keyset_t ks = cmd_keyset(ctx, 0);
+	int64_t delta;
 
-	delta = atoll(ctx->argv[2].u.str.data);
-
-	db_lock(ctx->db, ks, 1);
-	val = db_incr(ctx->db, ctx->argv[1].u.str.data,
-	              ctx->argv[1].u.str.len, -delta);
-	db_unlock(ctx->db, ks, 1);
-
-	if (val == -1) {
-		resp_write_error(ctx->out, "value is not an integer");
+	if (int_arg(ctx, 2, &delta) != 0)
+		return 0;
+	if (delta == INT64_MIN) {       /* has no negation */
+		resp_write_error(ctx->out,
+		    "increment or decrement would overflow");
 		return 0;
 	}
-	resp_write_int(ctx->out, val);
-	return 0;
+	return add_to_key(ctx, -delta);
 }
 
 /*
@@ -391,12 +363,8 @@ cmd_expire(cmd_ctx_t *ctx)
 	int n;
 	db_keyset_t ks = cmd_keyset(ctx, 0);
 
-	if (parse_i64(ctx->argv[2].u.str.data, ctx->argv[2].u.str.len,
-	    &secs) != 0) {
-		resp_write_error(ctx->out,
-		    "value is not an integer or out of range");
+	if (int_arg(ctx, 2, &secs) != 0)
 		return 0;
-	}
 	if (secs < INT64_MIN / 1000) {
 		resp_write_error(ctx->out,
 		    "invalid expire time in 'expire' command");
@@ -627,8 +595,8 @@ cmd_lrange(cmd_ctx_t *ctx)
 	int64_t start, stop;
 	db_keyset_t ks = cmd_keyset(ctx, 0);
 
-	start = atoll(ctx->argv[2].u.str.data);
-	stop = atoll(ctx->argv[3].u.str.data);
+	if (int_arg(ctx, 2, &start) != 0 || int_arg(ctx, 3, &stop) != 0)
+		return 0;
 
 	db_lock(ctx->db, ks, 0);
 	(void)db_lrange(ctx->db, ctx->argv[1].u.str.data,

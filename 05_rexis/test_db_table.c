@@ -464,6 +464,39 @@ test_tables_draw_own_key(void)
 	printf("  ok   tables_draw_own_key\n");
 }
 
+/* An INCR that needs memory for a longer number, and is refused it,
+ * leaves the old one. */
+static void
+test_refused_incr_keeps_value(void)
+{
+	db_t *db = NULL;
+	db_opts_t o = DB_OPTS_DEFAULT;
+	const char *v;
+	char *pad;
+	size_t vl, len = 1000000;
+	int64_t out;
+
+	o.max_mem_bytes = (int64_t)len;
+	ASSERT((pad = calloc(1, len)) != NULL);
+	ASSERT(db_create(&o, &db) == 0);
+	db_write_begin(db);
+	ASSERT(db_set(db, "n", 1, "99", 2) == 0);
+	/* The longest value that fits leaves not one byte. */
+	while (db_set(db, "pad", 3, pad, len) != 0)
+		len--;
+	ASSERT(db_mem_used(db) == (size_t)o.max_mem_bytes);
+	ASSERT(db_incr(db, "n", 1, 1, &out) == DB_INCR_NOMEM);
+	ASSERT(db_incr(db, "n", 1, -1, &out) == 0 && out == 98);
+	db_write_end(db);
+	db_read_begin(db);
+	ASSERT(db_get(db, "n", 1, &v, &vl) == 0 && vl == 2 &&
+	    memcmp(v, "98", 2) == 0);
+	db_read_end(db);
+	db_destroy(db);
+	free(pad);
+	printf("  ok   refused_incr_keeps_value\n");
+}
+
 int
 main(void)
 {
@@ -472,6 +505,7 @@ main(void)
 	test_tables_draw_own_key();
 	test_grows_and_stays_fast();
 	test_growth_is_budgeted();
+	test_refused_incr_keeps_value();
 	test_expiry_covers_table();
 	test_shards_write_in_parallel();
 	printf("All db table tests passed.\n");

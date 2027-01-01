@@ -253,8 +253,17 @@ void db_persist(db_t *db, const char *key, size_t key_len);
 /* Returns 0 on success, -1 if key not found */
 int  db_expire(db_t *db, const char *key, size_t key_len, int64_t expire_ns);
 
-/* Returns new value on success, -1 on type error */
-int64_t db_incr(db_t *db, const char *key, size_t key_len, int64_t delta);
+/* 1 if key exists, for a write section (db_exists is for a read one). */
+int  db_has(db_t *db, const char *key, size_t key_len);
+
+/* Add delta to key's integer (0 if there is no key).  Returns 0 with the
+ * new value in *out, or one of these, and then the key is unchanged. */
+#define DB_INCR_NOTINT   (-1)   /* not a string that db_parse_i64 takes */
+#define DB_INCR_OVERFLOW (-2)
+#define DB_INCR_NOMEM    (-3)   /* out of memory, or --max-keys reached */
+int  db_incr(db_t *db, const char *key, size_t key_len, int64_t delta,
+             int64_t *out);
+int  db_parse_i64(const char *s, size_t len, int64_t *out);
 
 /* List operations.  Returns new list length, or -1 on error.  Not
  * logged: see db_persist. */

@@ -35,7 +35,7 @@ redis-cli -p 16379 GET hello
 
 | Category | Commands |
 |---|---|
-| Strings | GET, SET, DEL, EXISTS, INCR, DECR, INCRBY, DECRBY |
+| Strings | GET, SET (EX, PX, NX, XX), DEL, EXISTS, INCR, DECR, INCRBY, DECRBY |
 | Keys | EXPIRE, TTL, KEYS, FLUSHDB, DBSIZE |
 | Lists | LPUSH, RPUSH, LPOP, RPOP, LLEN, LRANGE |
 | Hashes | HSET, HGET, HDEL, HKEYS, HVALS, HGETALL, HLEN |

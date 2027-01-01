@@ -360,6 +360,26 @@ entry_remove(db_t *db, db_table_t *tbl, db_entry_t *e)
 	key_unreserve(db);
 }
 
+/*
+ * The entry a write works on: NULL if the key does not exist, and an
+ * expired key does not, whether or not the expire process has reached
+ * it.  Such an entry is removed here, which needs no record in the log,
+ * as the key's last one holds its expiry.
+ */
+static db_entry_t *
+entry_live(db_t *db, db_table_t *tbl, const char *key, size_t key_len,
+           uint64_t h)
+{
+	db_entry_t *e = entry_find(tbl, key, key_len, h);
+
+	if (e != NULL && e->expire_at_ns > 0 &&
+	    xtc_now_ns() >= e->expire_at_ns) {
+		entry_remove(db, tbl, e);
+		return NULL;
+	}
+	return e;
+}
+
 /* ----- lrlock callbacks ----- */
 
 /* Op record for apply_op */
@@ -1270,11 +1290,19 @@ persist:
 }
 
 int
+db_has(db_t *db, const char *key, size_t key_len)
+{
+	uint64_t h = lh_hash(&db->hkey, key, key_len);
+
+	return entry_live(db, wtable(db, h), key, key_len, h) != NULL;
+}
+
+int
 db_del(db_t *db, const char *key, size_t key_len)
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 
 	if (!e)
 		return 0;
@@ -1309,7 +1337,7 @@ db_del_keys(db_t *db, const char *const *keys, const size_t *lens, int n)
 	for (i = 0; i < n; i++) {
 		h = lh_hash(&db->hkey, keys[i], lens[i]);
 		tbl = wtable(db, h);
-		if ((e = entry_find(tbl, keys[i], lens[i], h)) == NULL)
+		if ((e = entry_live(db, tbl, keys[i], lens[i], h)) == NULL)
 			continue;
 		entry_remove(db, tbl, e);
 		gone[count] = keys[i];
@@ -1335,7 +1363,7 @@ db_expire(db_t *db, const char *key, size_t key_len, int64_t expire_ns)
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 
 	if (!e)
 		return -1;
@@ -1344,64 +1372,83 @@ db_expire(db_t *db, const char *key, size_t key_len, int64_t expire_ns)
 	return 0;
 }
 
-int64_t
-db_incr(db_t *db, const char *key, size_t key_len, int64_t delta)
+/*
+ * Parse a whole decimal integer into *out, accepting exactly what
+ * Redis's string2ll accepts: "0", or an optional '-' and digits with no
+ * leading zero (so "007" and "-0" are refused), in under 21 characters.
+ * Returns 0, or -1 for anything else or a value outside int64_t.
+ * Unlike atoll, it does not stop at the first non-digit and never
+ * overflows.
+ */
+int
+db_parse_i64(const char *s, size_t len, int64_t *out)
+{
+	uint64_t v = 0, lim = (uint64_t)INT64_MAX;
+	size_t i = 0;
+	int neg = 0;
+
+	if (len == 1 && s[0] == '0') {
+		*out = 0;
+		return 0;
+	}
+	if (len >= 21)
+		return -1;
+	if (len > 0 && s[0] == '-') {
+		neg = 1;
+		lim++;                      /* -INT64_MIN */
+		i = 1;
+	}
+	if (i == len || s[i] == '0')
+		return -1;
+	for (; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		if (v > (lim - (uint64_t)(s[i] - '0')) / 10)
+			return -1;
+		v = v * 10 + (uint64_t)(s[i] - '0');
+	}
+	*out = neg ? (int64_t)(0 - v) : (int64_t)v;
+	return 0;
+}
+
+int
+db_incr(db_t *db, const char *key, size_t key_len, int64_t delta,
+        int64_t *out)
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
-	int64_t val;
-	char buf[32];
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
+	int64_t val = 0;
+	char buf[32], *data;
 	int n;
 
-	if (!e) {
-		/* Create new key with value=delta */
-		n = snprintf(buf, sizeof buf, "%lld", (long long)delta);
-		if (db_set(db, key, key_len, buf, (size_t)n) < 0)
-			return -1;
-		return delta;
-	}
-
-	if (e->type != DB_VAL_STRING)
-		return -1;
-
-	/* Parse existing value */
-	val = 0;
-	{
-		const char *s = e->val.str.data;
-		size_t slen = e->val.str.len;
-		int neg = 0;
-		size_t i = 0;
-
-		if (slen > 0 && s[0] == '-') {
-			neg = 1;
-			i = 1;
-		}
-		for (; i < slen; i++) {
-			if (s[i] < '0' || s[i] > '9')
-				return -1;
-			val = val * 10 + (s[i] - '0');
-		}
-		if (neg) val = -val;
-	}
-
+	if (e != NULL && (e->type != DB_VAL_STRING ||
+	    db_parse_i64(e->val.str.data, e->val.str.len, &val) != 0))
+		return DB_INCR_NOTINT;
+	if (delta > 0 ? val > INT64_MAX - delta : val < INT64_MIN - delta)
+		return DB_INCR_OVERFLOW;
 	val += delta;
-
-	/* Update */
 	n = snprintf(buf, sizeof buf, "%lld", (long long)val);
-	val_free(db, e->val.str.data, e->val.str.len);
-	e->val.str.data = db_malloc(db, (size_t)n + 1);   /* < DB_REF_MIN */
-	if (!e->val.str.data) {
-		/* Entry is now corrupted; remove it */
-		entry_remove(db, tbl, e);
+	if (e == NULL) {
+		if (db_set(db, key, key_len, buf, (size_t)n) < 0)
+			return DB_INCR_NOMEM;
+	} else {
+		/* As many digits as before go in the same place, which needs
+		 * no memory.  Else the new value first: a refused INCR keeps
+		 * the old one. */
+		data = e->val.str.data;
+		if ((size_t)n != e->val.str.len) {
+			if ((data = val_alloc(db, (size_t)n)) == NULL)
+				return DB_INCR_NOMEM;
+			val_free(db, e->val.str.data, e->val.str.len);
+		}
+		memcpy(data, buf, (size_t)n + 1);
+		e->val.str.data = data;
+		e->val.str.len = (size_t)n;
 		persist_key(db, key, key_len);
-		return -1;
 	}
-	memcpy(e->val.str.data, buf, (size_t)n + 1);
-	e->val.str.len = (size_t)n;
-	persist_key(db, key, key_len);
-
-	return val;
+	*out = val;
+	return 0;
 }
 
 /* ----- List operations ----- */
@@ -1411,7 +1458,7 @@ db_get_or_create_list(db_t *db, const char *key, size_t key_len)
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 
 	if (e) {
 		if (e->type != DB_VAL_LIST)
@@ -1507,7 +1554,7 @@ db_lpop(db_t *db, const char *key, size_t key_len,
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 	db_list_node_t *n;
 
 	if (!e || e->type != DB_VAL_LIST || !e->val.list.head)
@@ -1539,7 +1586,7 @@ db_rpop(db_t *db, const char *key, size_t key_len,
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 	db_list_node_t *n;
 
 	if (!e || e->type != DB_VAL_LIST || !e->val.list.tail)
@@ -1572,7 +1619,7 @@ db_get_or_create_hash(db_t *db, const char *key, size_t key_len)
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 
 	if (e) {
 		if (e->type != DB_VAL_HASH)
@@ -1665,7 +1712,7 @@ db_hdel(db_t *db, const char *key, size_t key_len,
 {
 	uint64_t h = lh_hash(&db->hkey, key, key_len);
 	db_table_t *tbl = wtable(db, h);
-	db_entry_t *e = entry_find(tbl, key, key_len, h);
+	db_entry_t *e = entry_live(db, tbl, key, key_len, h);
 	db_hash_field_t **pp, *f;
 
 	if (!e || e->type != DB_VAL_HASH)

@@ -194,6 +194,103 @@ test_incr(const MunitParameter p[], void *d)
 	return MUNIT_OK;
 }
 
+/* Send one command of up to five arguments and compare the whole reply. */
+static void
+check_reply(int fd, const char *want, int argc, const char *a0, const char *a1,
+    const char *a2, const char *a3, const char *a4)
+{
+	char cmd[256], resp[256];
+	int n = build_cmd(cmd, sizeof cmd, argc, a0, a1, a2, a3, a4);
+
+	munit_assert_int(send_cmd(fd, cmd, (size_t)n, resp, sizeof resp), >, 0);
+	munit_assert_string_equal(resp, want);
+}
+#define REPLY2(w, a, b)          check_reply(fd, w, 2, a, b, "", "", "")
+#define REPLY3(w, a, b, c)       check_reply(fd, w, 3, a, b, c, "", "")
+#define REPLY4(w, a, b, c, d_)   check_reply(fd, w, 4, a, b, c, d_, "")
+#define REPLY5(w, a, b, c, d_, e) check_reply(fd, w, 5, a, b, c, d_, e)
+#define NOT_INT "-ERR value is not an integer or out of range\r\n"
+#define OVERFLOW_ERR "-ERR increment or decrement would overflow\r\n"
+
+/* The answer is the value, -1 included; a sum past 64 bits and text that
+ * is not a whole number are errors, and leave the key as it was. */
+static MunitResult
+test_integers(const MunitParameter p[], void *d)
+{
+	int fd = connect_server();
+	(void)p; (void)d;
+
+	munit_assert_int(fd, >=, 0);
+	REPLY3("+OK\r\n", "SET", "n", "0");
+	REPLY2(":-1\r\n", "DECR", "n");
+	REPLY3(":9\r\n", "INCRBY", "n", "10");
+	REPLY3("+OK\r\n", "SET", "big", "9223372036854775807");
+	REPLY2(OVERFLOW_ERR, "INCR", "big");
+	REPLY3(OVERFLOW_ERR, "DECRBY", "big", "-9223372036854775808");
+	REPLY2("$19\r\n9223372036854775807\r\n", "GET", "big");
+	REPLY3(":-1\r\n", "INCRBY", "big", "-9223372036854775808");
+	REPLY3(NOT_INT, "INCRBY", "n", "12abc");
+	REPLY3(NOT_INT, "DECRBY", "n", "abc");
+	REPLY2("$1\r\n9\r\n", "GET", "n");
+	REPLY3("+OK\r\n", "SET", "huge", "99999999999999999999");
+	REPLY2(NOT_INT, "INCR", "huge");
+	REPLY3(":1\r\n", "RPUSH", "l", "a");
+	REPLY4(NOT_INT, "LRANGE", "l", "0x", "-1");
+	REPLY2(NOT_INT, "INCR", "l");
+	close(fd);
+	return MUNIT_OK;
+}
+
+static MunitResult
+test_set_options(const MunitParameter p[], void *d)
+{
+	int fd = connect_server();
+	(void)p; (void)d;
+
+	munit_assert_int(fd, >=, 0);
+	/* The lock idiom: the second SET NX does not get it. */
+	REPLY4("+OK\r\n", "SET", "lock", "a", "NX");
+	REPLY4("$-1\r\n", "SET", "lock", "b", "nx");
+	REPLY2("$1\r\na\r\n", "GET", "lock");
+	REPLY4("+OK\r\n", "SET", "lock", "c", "XX");
+	REPLY4("$-1\r\n", "SET", "none", "c", "XX");
+	REPLY2("$-1\r\n", "GET", "none");
+	/* What the server does not do, it does not answer OK. */
+	REPLY4("-ERR syntax error\r\n", "SET", "lock", "d", "KEEPTTL");
+	REPLY4("-ERR syntax error\r\n", "SET", "lock", "d", "EX");
+	REPLY5("-ERR syntax error\r\n", "SET", "lock", "d", "NX", "XX");
+	REPLY2("$1\r\nc\r\n", "GET", "lock");
+	close(fd);
+	return MUNIT_OK;
+}
+
+/* An expired key is gone for a write too, whether or not the expire
+ * process has come by (it may have, for some of these 20). */
+static MunitResult
+test_expired_key_is_gone(const MunitParameter p[], void *d)
+{
+	char k[16];
+	int fd = connect_server(), i;
+	(void)p; (void)d;
+
+	munit_assert_int(fd, >=, 0);
+	for (i = 0; i < 20; i++) {
+		(void)snprintf(k, sizeof k, "k%d", i);
+		REPLY5("+OK\r\n", "SET", k, "5", "PX", "1");
+		(void)usleep(3000);
+		switch (i % 5) {
+		case 0: REPLY2(":1\r\n", "INCR", k); break;
+		case 1: REPLY2(":0\r\n", "DEL", k); break;
+		case 2: REPLY3(":0\r\n", "EXPIRE", k, "100"); break;
+		case 3: REPLY4("$-1\r\n", "SET", k, "6", "XX"); break;
+		case 4: REPLY3(":1\r\n", "RPUSH", k, "a"); break;
+		}
+	}
+	REPLY2("$1\r\n1\r\n", "GET", "k0");
+	close(fd);
+	return MUNIT_OK;
+}
+
 static MunitResult
 test_list_ops(const MunitParameter p[], void *d)
 {
@@ -1042,6 +1139,9 @@ static MunitTest tests[] = {
 	{ "/set_get",          test_set_get,          setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/del",              test_del,              setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/incr",             test_incr,             setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/integers",         test_integers,         setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/set_options",      test_set_options,      setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/expired_key_is_gone", test_expired_key_is_gone, setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/list_ops",         test_list_ops,         setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/hash_ops",         test_hash_ops,         setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/expire_ttl",       test_expire_ttl,       setup, teardown, MUNIT_TEST_OPTION_NONE, NULL },
