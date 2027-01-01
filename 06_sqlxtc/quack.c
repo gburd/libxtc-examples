@@ -579,8 +579,14 @@ jp_number(jp_t *j, int *is_dbl, int64_t *iv, double *dv)
 	return 0;
 }
 
-/* Skip a JSON value (any type) without keeping it. */
-static int jp_skip_value(jp_t *j);
+/* The deepest nesting a skipped value may have: jp_skip_value() calls
+ * itself once per level, on a fiber's stack, and the client chooses the
+ * nesting. */
+#define JP_MAX_DEPTH 64
+
+/* Skip a JSON value (any type) without keeping it.  depth is the number
+ * of arrays and objects already open around it. */
+static int jp_skip_value(jp_t *j, int depth);
 
 static int
 jp_skip_string(jp_t *j)
@@ -590,11 +596,15 @@ jp_skip_string(jp_t *j)
 }
 
 static int
-jp_skip_value(jp_t *j)
+jp_skip_value(jp_t *j, int depth)
 {
 	char c;
 	if (jp_peek(j, &c) < 0) { j->err = "unexpected eof"; return -1; }
 	if (c == '"') return jp_skip_string(j);
+	if ((c == '{' || c == '[') && depth >= JP_MAX_DEPTH) {
+		j->err = "json: nested too deeply";
+		return -1;
+	}
 	if (c == '{') {
 		j->pos++;
 		jp_skip(j);
@@ -602,7 +612,7 @@ jp_skip_value(jp_t *j)
 		for (;;) {
 			if (jp_skip_string(j) < 0) return -1;
 			if (jp_eat(j, ':') < 0) return -1;
-			if (jp_skip_value(j) < 0) return -1;
+			if (jp_skip_value(j, depth + 1) < 0) return -1;
 			jp_skip(j);
 			if (j->pos < j->len && j->p[j->pos] == ',') {
 				j->pos++; continue;
@@ -616,7 +626,7 @@ jp_skip_value(jp_t *j)
 		jp_skip(j);
 		if (jp_peek(j, &c) == 0 && c == ']') { j->pos++; return 0; }
 		for (;;) {
-			if (jp_skip_value(j) < 0) return -1;
+			if (jp_skip_value(j, depth + 1) < 0) return -1;
 			jp_skip(j);
 			if (j->pos < j->len && j->p[j->pos] == ',') {
 				j->pos++; continue;
@@ -744,7 +754,7 @@ quack_parse(char *line, size_t len, quack_msg_t *msg)
 					prm->sval = sp;
 					prm->slen = sn;
 				} else if (pc == 'n') {
-					if (jp_skip_value(&j) < 0) {
+					if (jp_skip_value(&j, 0) < 0) {
 						msg->err = "json: bad param"; return -1;
 					}
 					prm->type = QUACK_P_NULL;
@@ -813,7 +823,7 @@ quack_parse(char *line, size_t len, quack_msg_t *msg)
 			}
 			saw_quit = 1;
 		} else {
-			if (jp_skip_value(&j) < 0) {
+			if (jp_skip_value(&j, 0) < 0) {
 				msg->err = j.err ? j.err :
 				    "json: unrecognized value";
 				return -1;
