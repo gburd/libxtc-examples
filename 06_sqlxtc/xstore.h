@@ -712,6 +712,14 @@ void xstore_read_err_catalog(struct xsql *db, int rc);
  * it began (xstore_stmt_begin, xstore_stmt_pin): its error, if it has
  * none yet, is then "statement nested too deeply".  0 off a statement. */
 int  xstore_stmt_too_deep(struct xsql *db, size_t max);
+/* Counts n more expression nodes compiled for the connection's statement:
+ * 1 once it has more than max, and its error, if it has none yet, is then
+ * "statement too complex".  Yields now and then, and is 1 too when the
+ * connection is killed meanwhile.  0 off a statement. */
+int  xstore_stmt_too_big(struct xsql *db, size_t n, size_t max);
+/* The count so far, and a count to go on from. */
+size_t xstore_stmt_nodes(struct xsql *db);
+void   xstore_stmt_nodes_set(struct xsql *db, size_t n);
 /* Forget the last statement's read error.  The engine calls it
  * when any statement starts, so a statement that never reaches the store
  * (PRAGMA table_info) cannot report an earlier one's. */

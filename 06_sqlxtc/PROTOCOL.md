@@ -97,6 +97,10 @@ NULL            -> null
   100,000.  A statement over it changes nothing and fails with the error
   `too many rows: UPDATE on t changes more than 100000 rows, the limit
   for one statement`.
+* Max expression nodes one statement compiles, its subqueries and views
+  included: 2,000,000.  The operand of BETWEEN and of IN (SELECT) is
+  compiled twice, so each level of them in an operand doubles the count.
+  A statement over it fails with the error `statement too complex`.
 
 ## Errors
 
