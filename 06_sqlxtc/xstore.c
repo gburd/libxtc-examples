@@ -573,6 +573,7 @@ typedef struct xstore_ctx {
 	int              implicit;     /* an autocommit statement's own txn */
 	uint64_t         stmt_snap;    /* the statement's pinned snapshot */
 	uintptr_t        stmt_sp;      /* stack address it began at; 0: none */
+	size_t           stmt_nodes;   /* expression nodes it has compiled */
 
 	/* (tableid,rowid) -> newest wbuf index (O(1) read-your-writes) and
 	 * (unique index, key tuple hash) -> wbuf index (own-write UNIQUE
@@ -7169,6 +7170,44 @@ xstore_stmt_too_deep(struct xsql *db, size_t max)
 	return 1;
 }
 
+/* Count compiled nodes (see xstore.h).  4096 take about half a
+ * millisecond. */
+int
+xstore_stmt_too_big(struct xsql *db, size_t n, size_t max)
+{
+	xstore_ctx_t *cx = xstore_ctx_of(db);
+	size_t was;
+	if (cx == NULL || cx->stmt_sp == 0)
+		return 0;
+	was = cx->stmt_nodes;
+	cx->stmt_nodes += n;
+	if (cx->stmt_nodes / 4096 != was / 4096) {
+		xtc_yield();
+		if (xtc_cancel_requested())
+			return 1;
+	}
+	if (cx->stmt_nodes <= max)
+		return 0;
+	if (cx->rd_err[0] == '\0')
+		snprintf(cx->rd_err, sizeof cx->rd_err, "statement too complex");
+	return 1;
+}
+
+size_t
+xstore_stmt_nodes(struct xsql *db)
+{
+	xstore_ctx_t *cx = xstore_ctx_of(db);
+	return cx != NULL ? cx->stmt_nodes : 0;
+}
+
+void
+xstore_stmt_nodes_set(struct xsql *db, size_t n)
+{
+	xstore_ctx_t *cx = xstore_ctx_of(db);
+	if (cx != NULL)
+		cx->stmt_nodes = n;
+}
+
 /* Clear the connection's read error (see xstore.h). */
 void
 xstore_read_err_clear(struct xsql *db)
@@ -7290,6 +7329,7 @@ xs_stmt_pin(xstore_ctx_t *cx, struct xsql *db)
 	cx->stmt_puts = 0;
 	cx->last_conflict = 0;       /* an INSERT must not see the last one's */
 	cx->stmt_sp = (uintptr_t)__builtin_frame_address(0);
+	cx->stmt_nodes = 0;
 	xs_rd_err_clear(cx);
 	if (!cx->in_txn &&
 	    xtc_atomic_load_u64(&cx->read_snap, xtc_mo_relaxed) == 0)
