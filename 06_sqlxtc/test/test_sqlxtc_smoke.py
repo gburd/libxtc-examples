@@ -211,6 +211,42 @@ def main():
         "WHERE b.id = deep.id) AS y FROM deep)" % (" BETWEEN 0 AND 2" * 9))
     check("correlated subquery over 3000 rows", rows == [[3000]])
 
+    # A value may be 16 MiB long and no longer, whatever makes it, and a
+    # row's expressions together may take 256 MiB.
+    def grow(n, m):
+        return "replace('%s', 'a', '%s')" % ("a" * n, "b" * m)
+    cols, rows, n = c.query("SELECT length(%s)" % grow(4096, 4096))
+    check("a value of 16 MiB", rows == [[1 << 24]])
+    for name, sql, why in (
+            ("replace", "SELECT length(%s)" % grow(4096, 4097), "too long"),
+            ("nested replace", "SELECT length(" + "replace(" * 4
+             + "'aaaaaaaaaa'" + (",'a','%s')" % ("a" * 60)) * 4 + ")",
+             "too long"),
+            ("||", "SELECT length(%s || 'c')" % grow(4096, 4096), "too long"),
+            ("printf", "SELECT length(printf('%s', 1))"
+             % ("%100000d" * 10000), "too long"),
+            ("group_concat", "SELECT length(group_concat(%s)) FROM deep "
+             "WHERE id < 40"
+             % grow(1024, 1024), "too long"),
+            ("INSERT", "INSERT INTO deep SELECT 9999, length(%s)"
+             % grow(4096, 4097), "too long"),
+            ("a row of many", "SELECT length(" + grow(4096, 4000)
+             + " || 'c'" * 150 + ")", "too much memory")):
+        try:
+            c.query(sql)
+            check(name + " refused", False)
+        except RuntimeError as e:
+            check(name + " refused", why in str(e))
+    cols, rows, n = c.query("SELECT count(*) FROM deep WHERE id = 9999")
+    check("the refused INSERT stored nothing", rows == [[0]])
+    # A literal is copied each time it is compiled, so its length counts.
+    try:
+        c.query("SELECT '%s'%s" % ("a" * 400000, " BETWEEN '0' AND 'b'"
+                                  + " BETWEEN 0 AND 2" * 8))
+        check("512 copies of a long literal refused", False)
+    except RuntimeError as e:
+        check("512 copies of a long literal refused", "too complex" in str(e))
+
     # A pattern of many wildcards needs no stack of its own, and one that
     # does not match gives up in the product of the two lengths.
     many = 200000

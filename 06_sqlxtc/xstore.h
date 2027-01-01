@@ -717,6 +717,9 @@ int  xstore_stmt_too_deep(struct xsql *db, size_t max);
  * "statement too complex".  Yields now and then, and is 1 too when the
  * connection is killed meanwhile.  0 off a statement. */
 int  xstore_stmt_too_big(struct xsql *db, size_t n, size_t max);
+/* Fail the connection's statement with this error, if it has none yet, for
+ * an expression that cannot: its value is then not used. */
+void xstore_stmt_fail(struct xsql *db, const char *why);
 /* The count so far, and a count to go on from. */
 size_t xstore_stmt_nodes(struct xsql *db);
 void   xstore_stmt_nodes_set(struct xsql *db, size_t n);

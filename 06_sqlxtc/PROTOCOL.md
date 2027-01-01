@@ -97,6 +97,10 @@ NULL            -> null
   100,000.  A statement over it changes nothing and fails with the error
   `too many rows: UPDATE on t changes more than 100000 rows, the limit
   for one statement`.
+* Max length of a value that an expression makes: 16 MiB.  A statement
+  over it fails with the error `value too long`.  One whose expressions
+  need more than 256 MiB at once fails with `expression needs too much
+  memory`.
 * Max depth of an expression: 200.  Each operator counts one level, so a
   chain of AND, OR, `+`, or `||` may have 199 of them; a BETWEEN and an IN
   (SELECT) count 20 for what is in their operand.  A statement over it

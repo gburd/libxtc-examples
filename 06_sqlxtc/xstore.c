@@ -7193,6 +7193,14 @@ xstore_stmt_too_big(struct xsql *db, size_t n, size_t max)
 	return 1;
 }
 
+void
+xstore_stmt_fail(struct xsql *db, const char *why)
+{
+	xstore_ctx_t *cx = xstore_ctx_of(db);
+	if (cx != NULL && cx->rd_err[0] == '\0')
+		snprintf(cx->rd_err, sizeof cx->rd_err, "%s", why);
+}
+
 size_t
 xstore_stmt_nodes(struct xsql *db)
 {

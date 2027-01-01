@@ -203,7 +203,12 @@ sb_put(struct sbuf *b, const char *s, size_t n)
 static void
 sb_pad(struct sbuf *b, char c, long n)
 {
-	for (; n > 0; n--) sb_put(b, &c, 1);
+	if (n <= 0) return;
+	sb_reserve(b, (size_t)n);
+	if (b->oom) return;
+	memset(b->p + b->n, c, (size_t)n);
+	b->n += (size_t)n;
+	b->p[b->n] = '\0';
 }
 
 static void
