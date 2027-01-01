@@ -328,6 +328,11 @@ self_test(void *arg)
 	T(cancel(a, 1, 0) == 0);
 	n = expect(a, 'D', 1, rec);
 	T(n > 0 && g64(rec + 11) == 200);
+	/* A side that is neither buy nor sell is refused, and the book
+	 * goes on. */
+	T(order(a, 3, 0, 255, BOOK_LIMIT, BOOK_GTC, 9990, 50) == 0);
+	n = expect(a, 'J', 3, rec);
+	T(n > 0 && rec[11] == BOOK_R_BAD_PRICE);
 	/* Market data: a subscriber sees the snapshot and later changes. */
 	md = dial(g_oe_port + 1);
 	T(md >= 0);

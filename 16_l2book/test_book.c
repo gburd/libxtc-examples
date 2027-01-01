@@ -699,6 +699,16 @@ t_rejects(void)
 	CHECK(nth(BOOK_EV_REJECTED, 1)->reason == BOOK_R_BAD_PRICE);
 	CHECK(nth(BOOK_EV_REJECTED, 2)->reason == BOOK_R_BAD_PRICE);
 	reset_out();
+	o = lim(2, 2, 9990, 1);			/* not a side */
+	book_submit(b, &o, 0, &out);
+	o = lim(2, 255, 9990, 1);
+	o.type = BOOK_STOP;
+	o.stop = 9990;
+	book_submit(b, &o, 0, &out);
+	CHECK(count(BOOK_EV_REJECTED) == 2 && out.n == 2);
+	CHECK(nth(BOOK_EV_REJECTED, 0)->reason == BOOK_R_BAD_PRICE);
+	CHECK(nth(BOOK_EV_REJECTED, 1)->reason == BOOK_R_BAD_PRICE);
+	reset_out();
 	o = lim(3, BOOK_BUY, 9991, 1);
 	book_submit(b, &o, 0, &out);
 	o = lim(4, BOOK_BUY, 9992, 1);
