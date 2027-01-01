@@ -156,7 +156,7 @@ static sql_expr_t *using_on(sql_parse_state_t *ps, sql_src_t *left,
     sql_expr_t *on = NULL;
     sql_str_t lq, rq;
     if (left == NULL || cols == NULL) return NULL;
-    while (left->next) left = left->next;
+    if (left->last != NULL) left = left->last;
     lq = left->alias.len ? left->alias : left->table;
     rq = right->alias.len ? right->alias : right->table;
     if (lq.len == 0 || rq.len == 0) return NULL;
@@ -169,6 +169,15 @@ static sql_expr_t *using_on(sql_parse_state_t *ps, sql_src_t *left,
     }
     return on;
 }
+
+/* Put node n at the end of the list that l heads.  l knows the last one: a
+ * walk to it for each of the 400,000 items a line can have holds the loop. */
+#define APPEND(l, n) do { \
+    if ((n) != NULL) { \
+        if ((l)->last != NULL) (l)->last->next = (n); else (l)->next = (n); \
+        (l)->last = (n); \
+    } \
+} while (0)
 
 static sql_exprlist_t *list_add(sql_parse_state_t *ps, sql_exprlist_t *l,
                                 sql_expr_t *e) {
@@ -364,7 +373,7 @@ stmt_list(R) ::= stmt(S). { R = S; }
 stmt_list(R) ::= stmt_list(L) TK_SEMI stmt(S). {
     /* append S to the tail of L */
     if (L == NULL) { R = S; }
-    else { sql_stmt_t *t = L; while (t->next) t = t->next; t->next = S; R = L; }
+    else { APPEND(L, S); R = L; }
 }
 
 stmt(R) ::= select_stmt(S).  { R = AST(pstate, sql_stmt_t); if (R) { R->kind = SQL_KIND_SELECT; R->readonly = 1; R->u.select = S; } }
@@ -453,14 +462,14 @@ table_list(R) ::= table_ref(T). { R = T; }
 table_list(R) ::= table_list(L) TK_COMMA table_ref(T). {
     if (T) T->join = SX_J_NONE;
     if (L == NULL) { R = T; }
-    else { sql_src_t *s = L; while (s->next) s = s->next; s->next = T; R = L; }
+    else { APPEND(L, T); R = L; }
 }
 table_list(R) ::= table_list(L) join_op(J) table_ref(T) join_constraint(JC). {
     if (T) { T->join = (sql_join_type_t)J; T->on = JC.on; T->using_cols = JC.using_cols; }
     if (T && JC.using_cols != NULL)
         T->on = using_on(pstate, L, T, JC.using_cols, TK_EQ, TK_AND);
     if (L == NULL) { R = T; }
-    else { sql_src_t *s = L; while (s->next) s = s->next; s->next = T; R = L; }
+    else { APPEND(L, T); R = L; }
 }
 
 join_op(R) ::= TK_JOIN.                       { R = SX_J_INNER; }
@@ -550,7 +559,7 @@ with_clause(R) ::= TK_WITH TK_RECURSIVE cte_list(L). { R.list = L; R.rec = 1; }
 cte_list(R) ::= cte(C). { R = C; }
 cte_list(R) ::= cte_list(L) TK_COMMA cte(C). {
     if (L == NULL) { R = C; }
-    else { sql_cte_t *s = L; while (s->next) s = s->next; s->next = C; R = L; }
+    else { APPEND(L, C); R = L; }
 }
 
 cte(R) ::= TK_ID(N) TK_AS TK_LP(L) select_stmt(S) TK_RP(P). {
@@ -644,7 +653,7 @@ update_stmt(R) ::= TK_UPDATE qname(Q) TK_SET assign_list(A) where_opt(W). {
 assign_list(R) ::= assign(A). { R = A; }
 assign_list(R) ::= assign_list(L) TK_COMMA assign(A). {
     if (L == NULL) { R = A; }
-    else { sql_assign_t *s = L; while (s->next) s = s->next; s->next = A; R = L; }
+    else { APPEND(L, A); R = L; }
 }
 
 assign(R) ::= TK_ID(C) TK_EQ expr(E). {
@@ -755,7 +764,7 @@ table_body(R) ::= table_elem(E). { R = E; }
 table_body(R) ::= table_body(L) TK_COMMA table_elem(E). {
     if (E == NULL) { R = L; }                    /* a constraint: no column */
     else if (L == NULL) { R = E; }
-    else { sql_coldef_t *s = L; while (s->next) s = s->next; s->next = E; R = L; }
+    else { APPEND(L, E); R = L; }
 }
 
 table_elem(R) ::= coldef(C). { R = C; }
@@ -1100,7 +1109,7 @@ case_arms(R) ::= case_arms(L) TK_WHEN expr(W) TK_THEN expr(T). {
     sql_case_arm_t *arm = AST(pstate, sql_case_arm_t);
     if (arm) { arm->when = W; arm->then = T; }
     if (L == NULL) { R = arm; }
-    else { sql_case_arm_t *s = L; while (s->next) s = s->next; s->next = arm; R = L; }
+    else { APPEND(L, arm); R = L; }
 }
 
 case_else(R) ::= .                { R = NULL; }

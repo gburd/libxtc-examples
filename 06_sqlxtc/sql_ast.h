@@ -86,6 +86,7 @@ typedef struct sql_case_arm {
 	sql_expr_t          *when;
 	sql_expr_t          *then;
 	struct sql_case_arm *next;
+	struct sql_case_arm *last;  /* of the list this one heads; NULL: itself */
 } sql_case_arm_t;
 
 struct sql_expr {
@@ -161,6 +162,7 @@ typedef struct sql_src {
 	sql_expr_t    *on;        /* ON expr (NULL if USING or none) */
 	sql_exprlist_t *using_cols; /* USING (a,b) as a name list (.expr = COLUMN) */
 	struct sql_src *next;
+	struct sql_src *last;  /* of the list this one heads; NULL: itself */
 } sql_src_t;
 
 /* ---- SELECT ------------------------------------------------------- */
@@ -177,6 +179,7 @@ typedef struct sql_cte {
 	const char      *src;      /* verbatim source span of the ( select ), or NULL */
 	uint32_t         srclen;
 	struct sql_cte  *next;
+	struct sql_cte *last;  /* of the list this one heads; NULL: itself */
 } sql_cte_t;
 
 struct sql_select {
@@ -215,6 +218,7 @@ typedef struct sql_assign {
 	sql_str_t          col;
 	sql_expr_t        *val;
 	struct sql_assign *next;
+	struct sql_assign *last;  /* of the list this one heads; NULL: itself */
 } sql_assign_t;
 
 typedef struct sql_update {
@@ -241,6 +245,7 @@ typedef struct sql_coldef {
 	int                cons;     /* SX_CONS_*: table constraint node */
 	sql_exprlist_t    *cons_cols; /* its columns (COLUMN exprs) */
 	struct sql_coldef *next;
+	struct sql_coldef *last;  /* of the list this one heads; NULL: itself */
 } sql_coldef_t;
 
 typedef enum sql_create_kind {
@@ -303,6 +308,7 @@ typedef struct sql_stmt {
 		sql_str_t     detach;   /* DETACH name */
 	} u;
 	struct sql_stmt *next;      /* statements are chained (a; b; c) */
+	struct sql_stmt *last;  /* of the list this one heads; NULL: itself */
 } sql_stmt_t;
 
 /* Compute the verbatim source span of an expression: the union of the
