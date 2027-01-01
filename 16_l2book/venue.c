@@ -397,7 +397,7 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	 * session gets a second answer to the one before it instead, which a
 	 * slow book can send that late. */
 	if (msg->tag == VT_CANCEL_ALL &&
-	    xtc_inject_has_attachment("l2book.cancel_all.lost")) {
+	    xtc_inject_check("l2book.cancel_all.lost")) {
 		confirm_cancel_all(bi, c, c->aux - 1);
 		xtc_inject_trigger("l2book.cancel_all.lost");
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
