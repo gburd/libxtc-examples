@@ -307,6 +307,35 @@ assigned_sessions(int n)
 	return ok ? i : i - 1;
 }
 
+/* Read until n `want` reports came; 0, or -1 when they stop coming. */
+static int
+expect_n(int fd, char want, int n)
+{
+	unsigned char rec[256];
+	while (n > 0) {
+		if (recv_rec(fd, rec, sizeof rec, 3000) < 0)
+			return -1;
+		n -= rec[0] == want;
+	}
+	return 0;
+}
+
+/* Rest n sells of one share on symbol 2, client ids from base. */
+static int
+rest_many(int fd, uint64_t base, int n)
+{
+	int i, j;
+	for (i = 0; i < n; i += 64) {
+		for (j = i; j < i + 64; j++)
+			if (order(fd, base + (uint64_t)j, 2, BOOK_SELL, BOOK_LIMIT,
+			    BOOK_GTC, 10400, 1) != 0)
+				return -1;
+		if (expect_all(fd, 'A', base + (uint64_t)i, 64, 0) != 0)
+			return -1;
+	}
+	return 0;
+}
+
 /* A session that sends orders and cancels and never reads a report, until
  * the venue stops reading it too.  Returns its socket, or -1. */
 static int
@@ -442,6 +471,14 @@ self_test(void *arg)
 		        xtc_mo_seq_cst);
 	for (i = 0; i < g_shards; i++)
 		T(shard_cmds[i] > 0);
+	/* One command that fills 5120 orders, then one that cancels 5120:
+	 * every fill and every cancel is reported, to each side. */
+	T(rest_many(a, 10000, 5120) == 0);
+	T(order(b, 250, 2, BOOK_BUY, BOOK_LIMIT, BOOK_IOC, 10400, 5120) == 0);
+	T(expect_n(b, 'E', 5120) == 0 && expect_n(a, 'E', 5120) == 0);
+	T(rest_many(a, 20000, 5120) == 0);
+	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
+	T(expect_n(a, 'D', 5120) == 0);
 	/* A client that does not read its reports holds up its own session
 	 * only: two connections in a row are on the two loops, and both
 	 * are answered. */

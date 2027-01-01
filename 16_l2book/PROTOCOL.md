@@ -35,6 +35,11 @@ Venue to client (the events of book.h, for this account only):
 Order ids: the venue keeps (account, client_id) -> venue id per symbol;
 a client never names another account's order.
 
+Every event of a command is reported, however many orders it fills or
+cancels.  A client that falls 131,072 reports behind is disconnected,
+which cancels its orders, rather than left with a gap.  An iceberg may
+refill 1,000 times: one with qty / display above that is rejected.
+
 Accounts: the login comes first, once.  A number from 2 to 1023 is the
 session's until it disconnects and its orders are cancelled; 0 asks the
 venue for a free number, from 100 up.  The venue closes a session that

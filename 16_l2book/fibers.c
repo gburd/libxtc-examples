@@ -333,6 +333,16 @@ session_drain(int fd)
 	return 0;
 }
 
+/* Did a report not fit in this session's mailbox?  The client would
+ * never learn of it, so its session ends, and its orders with it. */
+static int
+session_lost_mail(void)
+{
+	xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
+	return xtc_proc_mailbox_stats(xtc_self(), &st) != XTC_OK ||
+	    st.drop_total != 0;
+}
+
 struct conn_args {
 	int fd;
 };
@@ -395,7 +405,7 @@ session_fiber(void *arg)
 		ssize_t r;
 		size_t off;
 
-		if (session_drain(fd) != 0)
+		if (session_drain(fd) != 0 || session_lost_mail())
 			break;
 		r = recv(fd, buf + have, sizeof buf - have, 0);
 		if (r == 0)
@@ -812,6 +822,7 @@ struct listener {
 	int		fd;
 	xtc_proc_fn	fiber;
 	const char	*name;
+	size_t		mailbox_cap;	/* a connection's; 0 = the default */
 };
 
 static struct listener g_listeners[3];
@@ -837,6 +848,7 @@ listener_fiber(void *arg)
 			}
 			ca->fd = cfd;
 			po.name = l->name;
+			po.mailbox_cap = l->mailbox_cap;
 			if (xtc_proc_spawn(conn_loop(), l->fiber, ca, &po, &pid) !=
 			    XTC_OK) {
 				xtc_free(ca);
@@ -980,6 +992,10 @@ listen_on(int port, xtc_proc_fn fiber, const char *name)
 	g_listeners[g_nlisteners].fd = fd;
 	g_listeners[g_nlisteners].fiber = fiber;
 	g_listeners[g_nlisteners].name = name;
+	/* One command can fill, or cancel, every order in a book, and all of
+	 * them may be one session's. */
+	g_listeners[g_nlisteners].mailbox_cap = fiber == session_fiber ?
+	    VENUE_MAX_ORDERS : 0;
 	g_nlisteners++;
 	return 0;
 }

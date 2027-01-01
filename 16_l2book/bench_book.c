@@ -65,7 +65,7 @@ run(const flow_t *f, long ops, int timed, hist_t *h, double *mops)
 	static uint64_t live[LIVE_MAX];
 	int nlive = 0;
 	uint64_t id = 1, t0, t1;
-	book_out_t out = { evbuf, 1024, 0, 0 };
+	book_out_t out = { .ev = evbuf, .cap = 1024 };
 	long i;
 
 	memset(&cfg, 0, sizeof cfg);
