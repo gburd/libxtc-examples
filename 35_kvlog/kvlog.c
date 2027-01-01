@@ -24,6 +24,16 @@
 /* Planted bug 2: open creates the log without fsyncing its directory,
  * so a crash can lose the file and every put in it. */
 #define KV_BUG_NODIRSYNC 2
+/* Planted bug 3: open accepts a log with a bad record in the middle, and
+ * the puts after it bring the records behind that one back. */
+#define KV_BUG_NOREFUSE 3
+
+/* Records kv_open reads per call when it replays the log: 4 KiB, which
+ * sits on a proc's stack.  dst.c's build makes it 4 (see the Makefile),
+ * so that every replay the simulator runs has to cross blocks. */
+#ifndef KV_REPLAY_RECS
+#define KV_REPLAY_RECS 128
+#endif
 
 /* FNV-1a over the record's first 24 bytes. */
 static uint64_t
@@ -103,10 +113,68 @@ full_io(int fd, void *buf, int n, int64_t off, int write)
 	return done;
 }
 
+/* Does the record at r follow the sequence number seq? */
+static int
+rec_ok(const unsigned char *r, uint64_t seq)
+{
+	return rec_sum(r) == get64(r + 24) && get64(r) < KV_KEYS &&
+	    get64(r + 16) == seq + 1;
+}
+
+/* Replay the log: each record in order, until the end or the first one
+ * that does not check out.  The log is read a block of records at a
+ * time: a read per record would make the replay of a long log one trip
+ * to the kernel for every 32 bytes. */
+static int
+replay(struct kv *kv)
+{
+	unsigned char blk[KV_REPLAY_RECS * KV_REC];
+	int n, rc, again = 0;
+
+	for (;;) {
+		rc = full_io(kv->fd, blk, (int)sizeof blk, kv->end, 0);
+		if (rc < 0)
+			return rc;
+		/* A test can make the first read of a block go wrong. */
+		if (!again && rc > 9 &&
+		    xtc_inject_check("kvlog.open.bad_read")) {
+			xtc_inject_trigger("kvlog.open.bad_read");
+			blk[9] ^= 1;
+		}
+		for (n = 0; n + KV_REC <= rc && rec_ok(blk + n, kv->seq);
+		     n += KV_REC) {
+			const unsigned char *r = blk + n;
+			kv->val[get64(r)] = get64(r + 8);
+			kv->present[get64(r)] = 1;
+			kv->seq = get64(r + 16);
+			kv->end += KV_REC;
+			again = 0;
+		}
+		if (n == rc) {
+			if (rc < (int)sizeof blk)
+				return XTC_OK;
+			continue; /* the next block */
+		}
+		/* Read it again from the bad record on: a read can come back
+		 * wrong when the file is good. */
+		if (again++ == 0)
+			continue;
+		/* A put is synced before the next one starts, so a crash
+		 * leaves no more than one record's bytes here. */
+		if (rc > KV_REC && !XTC_DST_BUG(KV_BUG_NOREFUSE))
+			return XTC_E_IO;
+		/* Nor does a log begin like this, however short it is. */
+		memset(blk + rc, 0, sizeof blk - (size_t)rc);
+		if (kv->end == 0 && get64(blk) >= KV_KEYS)
+			return XTC_E_IO;
+		kv->torn = 1;
+		return XTC_OK;
+	}
+}
+
 int
 kv_open(struct kv *kv, const char *path)
 {
-	unsigned char r[KV_REC];
 	int rc;
 
 	memset(kv, 0, sizeof *kv);
@@ -114,29 +182,11 @@ kv_open(struct kv *kv, const char *path)
 	    &kv->fd);
 	if (rc != XTC_OK)
 		return rc;
-	if (!XTC_DST_BUG(KV_BUG_NODIRSYNC) && (rc = sync_dir(path)) != XTC_OK) {
+	if ((!XTC_DST_BUG(KV_BUG_NODIRSYNC) &&
+	        (rc = sync_dir(path)) != XTC_OK) ||
+	    (rc = replay(kv)) != XTC_OK)
 		(void)xtc_fs_close(kv->fd);
-		return rc;
-	}
-	/* Replay: each record in order, until the end or the first one
-	 * that does not check out (a write the crash cut short). */
-	for (;;) {
-		rc = full_io(kv->fd, r, KV_REC, kv->end, 0);
-		if (rc < 0)
-			return rc;
-		if (rc < KV_REC)
-			break;
-		if (rec_sum(r) != get64(r + 24) || get64(r) >= KV_KEYS ||
-		    get64(r + 16) != kv->seq + 1) {
-			kv->torn++;
-			break;
-		}
-		kv->val[get64(r)] = get64(r + 8);
-		kv->present[get64(r)] = 1;
-		kv->seq = get64(r + 16);
-		kv->end += KV_REC;
-	}
-	return XTC_OK;
+	return rc;
 }
 
 int
@@ -145,6 +195,8 @@ kv_put(struct kv *kv, int key, uint64_t val)
 	unsigned char r[KV_REC];
 	int rc;
 
+	if (key < 0 || key >= KV_KEYS)
+		return XTC_E_INVAL;
 	if (kv->failed)
 		return XTC_E_STATE;
 	put64(r, (uint64_t)key);
@@ -193,7 +245,9 @@ kv_put(struct kv *kv, int key, uint64_t val)
 int64_t
 kv_get(const struct kv *kv, int key)
 {
-	return kv->present[key] ? (int64_t)kv->val[key] : -1;
+	if (key < 0 || key >= KV_KEYS || !kv->present[key])
+		return -1;
+	return (int64_t)kv->val[key];
 }
 
 int

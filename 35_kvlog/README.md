@@ -5,8 +5,25 @@ records (key, value, sequence number, checksum) and an in-memory table
 of each key's latest value.  `kv_put` appends a record and fsyncs it
 before it returns, so a put that returned `XTC_OK` survives a crash.
 `kv_open` replays the file and stops at the first record whose checksum
-or sequence number does not check out: that is where a crash cut a
-write short, and nothing after it was acknowledged.
+or sequence number does not check out.  What it does then depends on what
+follows:
+
+- At most one record's bytes: a crash cut the last put short, and nobody
+  saw it acknowledged.  The open ignores them, and the next put takes
+  their place.
+- More than that: no crash leaves such a file, since a put is synced
+  before the next one starts.  The file is damaged, or it is no log.  The
+  open fails with `XTC_E_IO` and leaves the file as it was, with the
+  offset of the bad record in `kv->end`.
+
+Going on past damage in the middle would do harm twice.  The
+acknowledged puts behind it would be missing, and the next put would go
+in the bad record's place, so the old records after it would follow in
+sequence and be replayed over newer ones.  Before it decides, the open
+reads the record a second time, because a read can come back wrong when
+the file is good.  Damage to the last record looks like a put cut short,
+and that put is lost; a log that must survive a bad sector needs a
+second copy.
 
 Every file call is an `xtc_aio_*` call from a proc, so the same engine
 runs on a real loop (`main.c`) and under the deterministic simulator
@@ -17,7 +34,9 @@ make XTC_BUILD=../../build_unix test       # from this directory
 ```
 
 `main.c` is the plain use: forty puts over sixteen keys, close, reopen,
-and the table must come back from the file alone.
+and the table must come back from the file alone.  Then two inputs that
+are not plain: a key out of range, refused with nothing written, and
+files with damage in them, or that are no log at all.
 
 ## Stopping it where it matters: inject.c
 
@@ -43,6 +62,8 @@ an injection point does, every time.  `kv_put` has
   replays what actually survived: both acknowledged puts, and possibly
   the failed one, whose write reached the file before the fsync failed.
   A client that did not get `XTC_OK` must not assume either way.
+- A callback on `kvlog.open.bad_read` spoils a byte of what the open
+  reads, once.  The open must read again and lose no put.
 - `xtc_inject_detach` removes each attachment, and
   `xtc_inject_n_attached` is 0 at the end.  With nothing attached a
   point costs one atomic load, so the points stay in the shipped engine.
@@ -79,6 +100,12 @@ than asked without an error, as the kernel may.  The first version of
 record after it; the DST sweep found that at seed 12, and `full_io` now
 re-issues the rest.
 
+`kv_open` replays the log a block of records at a time
+(`KV_REPLAY_RECS`, 128 in the store).  A writer here makes at most 64
+puts, so with that block no replay under the simulator would read a
+second one; the Makefile builds the harness's copy of the store with a
+block of 4, and every replay then crosses blocks under the faults.
+
 After the run, `xtc_sim_io_ns_crash` applies the power cut: with the
 write-back model (`xtc_sim_io_wb_enable`) each file keeps only what its
 last fsync covered, and with the namespace model (`xtc_sim_io_ns_enable`)
@@ -93,28 +120,41 @@ covers every put it saw acknowledged.  N can exceed the acknowledged
 count by one, a put whose fsync finished just before the crash and
 whose reply had not yet reached the writer.  On seeds with torn writes
 the disk lies (it reports a full write and persists a prefix), so those
-seeds check only that nothing wrong comes back: the checksum stops the
-replay at the torn record.
+seeds check only that nothing wrong comes back: the store refuses a log
+with a torn record in the middle, and what it read before that must be
+right.  A writer whose mid-run reopen finds the last record torn goes on
+from there, and the puts it lost must stay lost.  Recovery opens each log
+twice, and both opens must find the same puts.
 
 Each run must end clean: `xtc_sim_check` holds, and in count mode
 (`xtc_sim_strict(0)`) `xtc_sim_nondeterminism_count` is 0, so nothing
 the run did read the real clock or the environment.  Each writer
 compares the simulator's fsync frontier for its fd
-(`xtc_sim_io_durable_end`) with the bytes it acknowledged.  Every seed
-runs twice, and the two runs must agree on what was acknowledged and
-what was recovered.  A failing seed prints the command that replays
-it.  After the sweep the harness prints what the fault classes did
-(window yields counted by `xtc_sim_fault_point_fires`, the store's one
-point by `xtc_sim_fault_points_seen`, buggify sites on by
+(`xtc_sim_io_durable_end`) with the bytes it acknowledged, once a put
+has been acknowledged on that descriptor: a log reopened mid-run has a
+new descriptor, through which nothing has been synced until then.
+Every seed runs twice, and the two runs must agree on what was
+acknowledged and what was recovered.  A failing seed prints the command
+that replays it, and a seed that failed once is kept: `make test`
+replays the seeds the Makefile lists as `PINNED`, the reproducers of a
+defect found in this harness, so that its fix cannot be undone
+unnoticed.  A seed fixes the store's exact sequence of reads and
+writes, so a pin holds only until that sequence changes; the Makefile
+says what to do then.  After the sweep the harness prints what the
+fault classes did (window yields counted by
+`xtc_sim_fault_point_fires`, the store's one point by
+`xtc_sim_fault_points_seen`, buggify sites on by
 `xtc_sim_buggify_active_count`, sectors reverted, mid-run reopens) and
 fails if one never fired: a sweep that never reached a fault tested
 less than it claims.
 
-Two planted bugs prove the harness finds what it is for, the AGENTS.md
+Three planted bugs prove the harness finds what it is for, the AGENTS.md
 "bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
 without its fsync; `XTC_DST_BUG(2)` creates the log without fsyncing its
-directory.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n`
-and requires a failing seed; both fail at seed 2.
+directory; `XTC_DST_BUG(3)` accepts a log with a bad record in the
+middle.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n` and
+requires a failing seed.  The first two fail at seed 1 and the third at 8:
+it takes a torn write, more puts after it, and a reopen.
 
 ```sh
 make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test
