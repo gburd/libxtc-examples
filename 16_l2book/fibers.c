@@ -649,11 +649,18 @@ serve_file(int fd, const char *rel)
 	(void)fclose(f);
 }
 
-static size_t
-stats_json(char *b, size_t cap)
+/* The /stats document, in a buffer the caller frees (NULL: no memory).
+ * The web fibers run on several threads, so each needs its own, and it is
+ * a quarter of a fiber's stack. */
+static char *
+stats_json(size_t *len)
 {
-	size_t n = 0;
+	size_t n = 0, cap = 16384;
+	char *b = xtc_malloc(cap);
 	int i;
+
+	if (b == NULL)
+		return NULL;
 	n += (size_t)snprintf(b + n, cap - n, "{\"shards\":%d,\"symbols\":[",
 	    g_opts->shards);
 	for (i = 0; i < venue_nsyms() && n < cap - 512; i++) {
@@ -686,7 +693,8 @@ stats_json(char *b, size_t cap)
 		    (unsigned long long)hist_q(&s->queue, 0.999));
 	}
 	n += (size_t)snprintf(b + n, cap - n, "]}\n");
-	return n;
+	*len = n;
+	return b;
 }
 
 static int
@@ -769,12 +777,17 @@ sse_stream(int fd, int sym)
 		if (rc == XTC_OK)
 			xtc_yield();
 		if (now - last_stats > 1000LL * 1000 * 1000) {
-			static char js[16384];
-			size_t k = stats_json(js, sizeof js);
+			size_t k;
+			char *js = stats_json(&k);
+			int bad;
 			last_stats = now;
-			if (write_full(fd, "event: stats\ndata: ", 19) != 0 ||
+			if (js == NULL)
+				continue;
+			bad = write_full(fd, "event: stats\ndata: ", 19) != 0 ||
 			    write_full(fd, js, k - 1) != 0 ||
-			    write_full(fd, "\n\n", 2) != 0)
+			    write_full(fd, "\n\n", 2) != 0;
+			xtc_free(js);
+			if (bad)
 				break;
 		}
 	}
@@ -860,9 +873,13 @@ web_fiber(void *arg)
 		http_reply(fd, ready ? 200 : 503, "text/plain",
 		    ready ? "ready\n" : "booting\n", ready ? 6 : 8);
 	} else if (strcmp(path, "/stats") == 0) {
-		static char js[16384];
-		http_reply(fd, 200, "application/json", js,
-		    stats_json(js, sizeof js));
+		size_t k;
+		char *js = stats_json(&k);
+		if (js != NULL)
+			http_reply(fd, 200, "application/json", js, k);
+		else
+			http_reply(fd, 500, "text/plain", "memory\n", 7);
+		xtc_free(js);
 	} else if (strcmp(path, "/symbols") == 0) {
 		char js[2048];
 		size_t n = 0;

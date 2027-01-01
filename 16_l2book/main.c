@@ -394,6 +394,56 @@ deaf_session(void)
 	return pf.fd;
 }
 
+/* GET /stats on port; 1 if the reply is a whole document, one object for
+ * each symbol in order. */
+static int
+stats_ok(int port)
+{
+	static const char req[] = "GET /stats HTTP/1.1\r\n\r\n";
+#define Q3 "{\"p50\":%*u,\"p99\":%*u,\"p999\":%*u}"
+	static const char obj[] = "{\"sym\":\"%7[A-Z]\",\"bid\":%*d,"
+	    "\"ask\":%*d,\"last\":%*d,\"commands\":%*u,\"trades\":%*u,"
+	    "\"volume\":%*u,\"rejects\":%*u,\"drops\":%*u,"
+	    "\"match_ns\":" Q3 ",\"queue_ns\":" Q3 "}%n";
+	char b[20000], *p, sym[VENUE_SYM_LEN];
+	size_t n = 0;
+	ssize_t r = -1;
+	int fd = dial(port), i, len;
+
+	if (fd >= 0 && xwrite(fd, req, sizeof req - 1) == 0)
+		while (n < sizeof b - 1 &&
+		    (r = read(fd, b + n, sizeof b - 1 - n)) > 0)
+			n += (size_t)r;
+	if (fd >= 0)
+		close(fd);
+	b[n] = '\0';
+	if (r != 0 || (p = strstr(b, "\"symbols\":[")) == NULL)
+		return 0;
+	p += strlen("\"symbols\":[");
+	for (i = 0; i < venue_nsyms(); i++) {
+		len = 0;	/* set at the end of a match only */
+		if (i > 0 && *p++ != ',')
+			return 0;
+		if (sscanf(p, obj, sym, &len) != 1 || len == 0 ||
+		    strcmp(sym, venue_sym_name(i)) != 0)
+			return 0;
+		p += len;
+	}
+	return strcmp(p, "]}\n") == 0;
+}
+
+/* Ask for /stats 400 times; the number of bad replies. */
+static void *
+stats_reader(void *arg)
+{
+	intptr_t bad = 0;
+	int i;
+	(void)arg;
+	for (i = 0; i < 400; i++)
+		bad += !stats_ok(g_vopts->web_port);
+	return (void *)bad;
+}
+
 /* CPU time this process has used, in ms. */
 static long
 cpu_ms(void)
@@ -437,6 +487,8 @@ self_test(void *arg)
 	unsigned char rec[256];
 	int n, i, saw_level = 0, saw_trade = 0, burst;
 	long ms = 0;
+	pthread_t readers[4];
+	void *bad = NULL;
 	uint64_t shard_cmds[VENUE_MAX_SHARDS];
 	(void)arg;
 
@@ -577,6 +629,20 @@ self_test(void *arg)
 	T(b >= 0 && login(b, 0) == 0);
 	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
 	T(expect(b, 'A', 1, rec) > 0);
+	/* Four browsers ask for /stats at once, on both fiber loops, while
+	 * the numbers in it change: each gets a whole document. */
+	for (i = 0; i < 4; i++)
+		T(pthread_create(&readers[i], NULL, stats_reader, NULL) == 0);
+	for (i = 0; i < 4000; i++)
+		if (order(a, 30000 + (uint64_t)i, (uint16_t)(i % venue_nsyms()),
+		    BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9200, 1) != 0 ||
+		    expect(a, 'A', 30000 + (uint64_t)i, rec) < 0)
+			break;
+	T(i == 4000);
+	for (i = 0; i < 4; i++) {
+		T(pthread_join(readers[i], &bad) == 0);
+		T(bad == NULL);
+	}
 	/* Out of descriptors, the listener waits; it does not spin, and it
 	 * accepts the connection when it can. */
 	close(b);
@@ -789,10 +855,10 @@ main(int argc, char **argv)
 		    o.fiber_loops);
 	if (o.self_test || o.bench_ops > 0) {
 		/* Ephemeral-ish ports so a test does not collide with a
-		 * running venue; no web, no flow. */
-		o.oe_port = 19000 + (int)(getpid() % 2000) * 2;
+		 * running venue; no flow, and the web only for the test. */
+		o.oe_port = 19000 + (int)(getpid() % 2000) * 3;
 		o.md_port = o.oe_port + 1;
-		o.web_port = 0;
+		o.web_port = o.self_test ? o.oe_port + 2 : 0;
 		o.flow = 0;
 	}
 	g_oe_port = o.oe_port;
