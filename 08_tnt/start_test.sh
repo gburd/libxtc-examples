@@ -58,9 +58,23 @@ stopped_cleanly() {
 	return 1
 }
 
+# Wait up to five seconds until nothing answers on the port.  The kernel
+# takes an io_uring apart after its process is gone, and may hold the
+# listening socket for a moment: the next server then cannot bind, or
+# its first client reaches the last one's socket.
+port_free() {
+	for _ in $(seq 500); do
+		{ exec 8<>"/dev/tcp/127.0.0.1/$PORT"; } 2>/dev/null || return 0
+		exec 8<&- 8>&-
+		sleep 0.01
+	done
+	return 1
+}
+
 # Start a server and connect fd 9 to it the moment its port accepts.
 start() {
 	local end=$((SECONDS + 5))
+	port_free || return 1
 	"$SERVER" "$PORT" 2 2>"$log" &
 	pid=$!
 	while [ "$SECONDS" -le "$end" ]; do
