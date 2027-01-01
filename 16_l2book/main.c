@@ -298,6 +298,19 @@ expect_all(int fd, char want, uint64_t base, int n, uint64_t qty)
 	return got == n ? 0 : -1;
 }
 
+/* Read what the venue has sent; 1 if it then closes the connection, 0 if
+ * 3 seconds pass without a byte. */
+static int
+closed_by_venue(int fd)
+{
+	struct pollfd p = { fd, POLLIN, 0 };
+	char x[4096];
+	while (poll(&p, 1, 3000) == 1)
+		if (read(fd, x, sizeof x) <= 0)
+			return 1;
+	return 0;
+}
+
 /* Log in as `account` on a connection of its own, try to cancel order
  * (1, symbol 0), and return 1 if the venue's answer is to close. */
 static int
@@ -592,6 +605,12 @@ self_test(void *arg)
 	T(login_refused(1));
 	T(login_refused(VENUE_MAX_ACCTS));
 	T(login_refused((1u << 24) + 12));
+	/* One login: a second one on the same connection ends it. */
+	deaf = dial(g_oe_port);
+	T(deaf >= 0 && login(deaf, 30) == 0 && login(deaf, 31) == 0);
+	T(closed_by_venue(deaf));
+	close(deaf);
+	deaf = -1;
 	/* A cannot cancel B's orders; A cancels its own remainder. */
 	T(cancel(a, 7, 0) == 0);
 	n = expect(a, 'J', 7, rec);
@@ -739,6 +758,11 @@ self_test(void *arg)
 	close(b);
 	b = login_when_free(20, 1);
 	T(b >= 0);
+	/* So is one that does read, when a command of its own makes many
+	 * more reports than the session can write in time. */
+	T(rest_many(b, 60000, 1 << 16) == 0);
+	T(send_rec(b, (const unsigned char *)"C", 1) == 0);
+	T(closed_by_venue(b));
 	/* Four browsers ask for /stats at once, on both fiber loops, while
 	 * the numbers in it change: each gets a whole document. */
 	for (i = 0; i < 4; i++)
