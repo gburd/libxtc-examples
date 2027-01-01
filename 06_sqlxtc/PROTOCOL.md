@@ -97,6 +97,14 @@ NULL            -> null
   100,000.  A statement over it changes nothing and fails with the error
   `too many rows: UPDATE on t changes more than 100000 rows, the limit
   for one statement`.
+* Max depth of an expression: 200.  Each operator counts one level, so a
+  chain of AND, OR, `+`, or `||` may have 199 of them; a BETWEEN and an IN
+  (SELECT) count 20 for what is in their operand.  A statement over it
+  fails with the error `expression nested too deeply`.  A long list of
+  values belongs in an IN list, which is one level however long it is.
+* Max nesting of SELECTs: 192 KiB of stack, which is about nine levels of
+  subqueries, derived tables, and views read through views.  A statement
+  over it fails with the error `statement nested too deeply`.
 * Max expression nodes one statement compiles, its subqueries and views
   included: 2,000,000.  The operand of BETWEEN and of IN (SELECT) is
   compiled twice, so each level of them in an operand doubles the count.
