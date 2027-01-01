@@ -154,6 +154,25 @@ def main():
         except RuntimeError as e:
             check(name + " refused", "nested too deeply" in str(e))
 
+    # A subquery refused where its value is used reads as NULL there: the
+    # statement must fail all the same, and store nothing.
+    c.query("CREATE TABLE deep(id INTEGER PRIMARY KEY, v INT)")
+    c.query("INSERT INTO deep VALUES (1, 1)")
+    src = ("SELECT id, EXISTS (SELECT 1 FROM deep b WHERE b.id = deep.id)"
+           + "+1" * 198 + " AS x FROM deep")
+    wrong = 0
+    for n in range(12):
+        try:
+            c.query("INSERT INTO deep SELECT id + %d, x FROM (%s)"
+                    % (n + 1, src))
+        except RuntimeError as e:
+            wrong += "nested too deeply" not in str(e)
+        cols, rows, _ = c.query("SELECT v FROM deep WHERE id > 1")
+        wrong += any(r != [199] for r in rows)
+        c.query("DELETE FROM deep WHERE id > 1")
+        src = "SELECT id, x FROM (%s)" % src
+    check("no row from a refused subquery", wrong == 0)
+
     # Row size limit: a row just under it stores and reads back; one over
     # it is refused with an error that names the limit (not "unsupported
     # SQL"), and the connection survives.
