@@ -45,8 +45,9 @@ session's until it disconnects and its orders are cancelled; 0 asks the
 venue for a free number, from 100 up.  The venue closes a session that
 names a number out of range or in use (1 is the web console's), or that
 logs in twice; a client that reconnects with its old number may have to
-try again until the venue has seen it go.  It does not read the token: a number is a session's name
-here, not an identity, and it holds no orders once the session is gone.
+try again until the venue has seen it go.  The venue does not read the
+token: a number is a session's name here, not an identity, and it holds
+no orders once the session is gone.
 
 The venue does not read `expire_ns`: an order with tif GTD is rejected
 (`J`, reason 12, expired), whatever deadline it carries.  The engine
