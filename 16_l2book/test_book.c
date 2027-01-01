@@ -376,6 +376,42 @@ t_stops(void)
 	CHECK(book_check(b) == 0);
 }
 
+/* Stops that fire one another, and a chain of OCO partners, as long as a
+ * client can make them: the first trade, and the first cancel, do it all. */
+static void
+t_long_chains(void)
+{
+	book_t *b = mkbook(3 * BOOK_MAX_STOPS, 0, 0);
+	book_order_t o;
+	int i;
+
+	for (i = 0; i < BOOK_MAX_STOPS; i++) {
+		o = lim(1 + (uint64_t)i, BOOK_BUY, 10000, 1);
+		o.type = i % 2 ? BOOK_STOP_LIMIT : BOOK_TRAILING_STOP;
+		o.stop = i % 2 ? 10000 : 1 + i;
+		book_submit(b, &o, 0, &out);
+	}
+	CHECK(b->n_stops[0] == BOOK_MAX_STOPS);
+	o.id = 9000;
+	book_submit(b, &o, 0, &out);
+	CHECK(nth(BOOK_EV_REJECTED, 0)->reason == BOOK_R_FULL);
+	for (i = 0; i < 2; i++) {
+		o = lim(9001 + (uint64_t)i, !i, 10000, 1);
+		book_submit(b, &o, 0, &out);
+	}
+	/* The stop-limits rest at 10000; the trailing stops follow. */
+	CHECK(b->n_stops[0] == BOOK_MAX_STOPS / 2 && b->trades == 1);
+	CHECK(book_level_qty(b, BOOK_BUY, 10000) == BOOK_MAX_STOPS / 2);
+	CHECK(book_check(b) == 0);
+	for (i = 0; i < BOOK_MAX_STOPS; i++) {
+		o = lim(10000 + (uint64_t)i, BOOK_BUY, 9000, 1);
+		o.oco = o.id + 1;
+		book_submit(b, &o, 0, &out);
+	}
+	book_cancel(b, 10000, 0, &out);
+	CHECK(book_level_qty(b, BOOK_BUY, 9000) == 0 && book_check(b) == 0);
+}
+
 static void
 t_stop_limit_and_oco(void)
 {
@@ -1458,6 +1494,7 @@ main(int argc, char **argv)
 		{ "iceberg", t_iceberg },
 		{ "stp", t_stp },
 		{ "stops", t_stops },
+		{ "long_chains", t_long_chains },
 		{ "stop_limit_and_oco", t_stop_limit_and_oco },
 		{ "trailing_stop", t_trailing_stop },
 		{ "pegged", t_pegged },

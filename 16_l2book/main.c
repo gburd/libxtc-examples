@@ -181,26 +181,33 @@ login(int fd, uint32_t account)
 	return send_rec(fd, r, sizeof r);
 }
 
+/* An order as the wire carries it (PROTOCOL.md, 'O'). */
+struct oe {
+	uint64_t cid, oco;
+	uint16_t sym;
+	uint8_t side, type, tif;
+	int64_t price, stop, qty, display;
+};
+
 static int
-order_shown(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
-    int64_t price, int64_t qty, int64_t display)
+send_order(int fd, struct oe o)
 {
 	unsigned char r[1 + 8 + 2 + 6 + 5 * 8 + 8 + 8], *p = r;
 	memset(r, 0, sizeof r);
 	*p++ = 'O';
-	p = p64(p, cid);
-	*p++ = (unsigned char)sym;
-	*p++ = (unsigned char)(sym >> 8);
-	*p++ = (unsigned char)side;
-	*p++ = (unsigned char)type;
-	*p++ = (unsigned char)tif;
-	*p++ = 0;	/* stp */
-	*p++ = 0;	/* flags */
-	*p++ = 0;	/* peg */
-	p = p64(p, (uint64_t)price);
-	p = p64(p, 0);
-	p = p64(p, (uint64_t)qty);
-	p = p64(p, (uint64_t)display);
+	p = p64(p, o.cid);
+	*p++ = (unsigned char)o.sym;
+	*p++ = (unsigned char)(o.sym >> 8);
+	*p++ = o.side;
+	*p++ = o.type;
+	*p++ = o.tif;
+	p += 3;			/* stp, flags, peg */
+	p = p64(p, (uint64_t)o.price);
+	p = p64(p, (uint64_t)o.stop);
+	p = p64(p, (uint64_t)o.qty);
+	p = p64(p, (uint64_t)o.display);
+	p += 8;			/* peg_offset */
+	(void)p64(p, o.oco);
 	return send_rec(fd, r, sizeof r);
 }
 
@@ -208,7 +215,9 @@ static int
 order(int fd, uint64_t cid, uint16_t sym, int side, int type, int tif,
     int64_t price, int64_t qty)
 {
-	return order_shown(fd, cid, sym, side, type, tif, price, qty, 0);
+	return send_order(fd, (struct oe){ .cid = cid, .sym = sym,
+	    .side = (uint8_t)side, .type = (uint8_t)type, .tif = (uint8_t)tif,
+	    .price = price, .qty = qty });
 }
 
 static int
@@ -427,8 +436,9 @@ deaf_session(void)
 	if ((pf.fd = dial(g_oe_port)) < 0 || login(pf.fd, 20) != 0)
 		return pf.fd;
 	while (cid < DEAF_ICEBERGS)
-		if (order_shown(pf.fd, ++cid, 3, BOOK_SELL, BOOK_LIMIT,
-		    BOOK_GTC, 10450, 1000, 1) != 0)
+		if (send_order(pf.fd, (struct oe){ .cid = ++cid, .sym = 3,
+		    .side = BOOK_SELL, .price = 10450, .qty = 1000,
+		    .display = 1 }) != 0)
 			return pf.fd;
 	while (poll(&pf, 1, 300) == 1) {
 		ssize_t r;
@@ -569,6 +579,25 @@ self_test(void *arg)
 	T(rest_many(a, 20000, 5120) == 0);
 	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
 	T(expect_n(a, 'D', 5120) == 0);
+	/* 2048 stop-limits above the last trade, which one trade fires, and
+	 * 2048 orders that cancel one another, which one cancel takes out.
+	 * A shard's stack is small: neither may need more of it. */
+	for (i = 1; i <= 2048; i++) {
+		T(send_order(a, (struct oe){ .cid = 70000 + (uint64_t)i, .sym = 4,
+		    .type = BOOK_STOP_LIMIT, .price = 10200, .stop = 10200,
+		    .qty = 1 }) == 0);
+		T(send_order(a, (struct oe){ .cid = 80000 + (uint64_t)i, .sym = 5,
+		    .price = 9000, .qty = 1,
+		    .oco = 80001 + (uint64_t)i }) == 0);
+	}
+	T(expect_n(a, 'A', 4096) == 0);
+	T(order(b, 260, 4, BOOK_SELL, BOOK_LIMIT, BOOK_GTC, 10200, 1) == 0);
+	T(order(b, 261, 4, BOOK_BUY, BOOK_LIMIT, BOOK_IOC, 10200, 1) == 0);
+	T(expect_n(a, 'A', 2048) == 0);		/* they rest now */
+	T(cancel(a, 80001, 5) == 0);
+	T(expect_n(a, 'D', 2048) == 0);
+	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
+	T(expect_n(a, 'D', 2048) == 0);
 	/* A cancel-all that the books lose is sent again, and a later
 	 * order waits for it: the cancel's report comes first. */
 	T(order(a, 40000, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 5) == 0);

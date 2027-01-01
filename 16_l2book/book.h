@@ -56,6 +56,11 @@
 #define BOOK_MAX_REFILLS	1000
 #define BOOK_MAX_REFILLS_ALL	(1u << 16)
 
+/* The most stops a book holds.  One trade can fire them all, each at a
+ * price of its own, and the trailing stops follow every one of those
+ * prices: the work is the product of the two numbers. */
+#define BOOK_MAX_STOPS		4096
+
 typedef enum {
 	BOOK_BUY = 0,
 	BOOK_SELL = 1
@@ -150,8 +155,8 @@ typedef enum {
 	BOOK_R_NO_LIQUIDITY,	/* a market order met an empty side */
 	BOOK_R_PHASE,		/* not accepted in this session phase */
 	BOOK_R_BAND,		/* outside the price band (circuit breaker) */
-	BOOK_R_FULL,		/* order pool or id map full, or no refills
-				 * left for an iceberg */
+	BOOK_R_FULL,		/* order pool or id map full, no refills left
+				 * for an iceberg, or no room for a stop */
 	BOOK_R_SELF_TRADE,	/* STP cancelled it */
 	BOOK_R_EXPIRED,
 	BOOK_R_OCO,		/* its partner traded or was cancelled */
