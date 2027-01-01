@@ -748,11 +748,13 @@ self_test(void *arg)
 	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'A' &&
 	    g64(rec + 1) == 40001);
 	/* The one of a session that ends is too, and until the books have
-	 * done it no other session gets its number, or its order. */
+	 * done it no other session gets its number, or its order.  The
+	 * connection closes at once. */
 	close(a);
 	a = login_when_free(11, 40002);
 	T(a >= 0);
 	T(lose_cancel_alls() == XTC_OK);
+	T(shutdown(a, SHUT_WR) == 0 && closed_by_venue(a));
 	close(a);
 	a = -1;
 	T(all_lost() == 0);
