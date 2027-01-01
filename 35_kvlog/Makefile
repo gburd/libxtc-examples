@@ -31,16 +31,17 @@ LIBXTC_SIM = $(XTC_SIM_BUILD)/libxtc.a -pthread \
 
 SEEDS ?= 2000
 BASE  ?= 0
-PLANTS = 1 2
+PLANTS = 1 2 3
 # Seeds that failed once, kept as reproducers: `make test` replays each.
-# Both made the harness report "the fsync frontier N is short of the M
-# acknowledged bytes" for a log that had lost nothing, before dst.c
-# waited for a put on the descriptor it asks about.  NB: a seed fixes the
-# store's exact sequence of reads and writes, so a change to that
-# sequence retires a pin.  Check then that each still fails with its fix
-# taken out, and search for successors if not; a pin that passes without
-# its fix guards nothing.
-PINNED = 70 3050
+# 70 and 3050 made the harness report "the fsync frontier N is short of
+# the M acknowledged bytes" for a log that had lost nothing, before dst.c
+# waited for a put on the descriptor it asks about.  165 is the first
+# that fails when kv_open leaves what follows a bad record in the file
+# (planted bug 3).  NB: a seed fixes the store's exact sequence of reads
+# and writes, so a change to that sequence retires a pin.  Check then
+# that each still fails with its fix taken out, and search for
+# successors if not; a pin that passes without its fix guards nothing.
+PINNED = 70 165 3050
 DST_CFLAGS = -D_GNU_SOURCE -DKV_REPLAY_RECS=4
 
 .PHONY: all test sweep check-plant clean
@@ -79,8 +80,8 @@ check-plant:
 		$(CC) $(CFLAGS) $(DST_CFLAGS) -DXTC_DST_INJECT_BUG=$$p \
 		    -I$(XTC_INC) -I$(XTC_SIM_BUILD) -o kvlog_plant$$p \
 		    dst.c kvlog.c $(LIBXTC_SIM) || exit 1; \
-		if ./kvlog_plant$$p 0 100 >kvlog_plant$$p.out; then \
-			echo "plant $$p: NOT caught in 100 seeds"; exit 1; \
+		if ./kvlog_plant$$p 0 250 >kvlog_plant$$p.out; then \
+			echo "plant $$p: NOT caught in 250 seeds"; exit 1; \
 		fi; \
 		echo "plant $$p: caught: $$(head -1 kvlog_plant$$p.out)"; \
 		rm -f kvlog_plant$$p kvlog_plant$$p.out; \

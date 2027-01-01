@@ -25,15 +25,19 @@ struct kv {
 	uint64_t seq;           /* the last sequence number */
 	uint64_t val[KV_KEYS];  /* the latest value of each key */
 	int present[KV_KEYS];
-	int torn;               /* records the last open dropped */
+	int torn;               /* 1 if the last open cut the log short */
 	int failed;             /* a write or fsync failed: reopen */
 };
 
-/* Open (or create) the log at path and replay it.  A record whose
- * checksum fails ends the log there: what follows it was not
- * acknowledged.  Returns XTC_OK or the failing call's code. */
+/* Open (or create) the log at path and replay it.  The first record that
+ * does not check out ends the log, and the open removes it and what
+ * follows it from the file.  After a crash that is the last record, a
+ * put nobody saw acknowledged.  Damage to the file can be anywhere, and
+ * then the puts after it are lost too, acknowledged or not.  Returns
+ * XTC_OK or the failing call's code. */
 int kv_open(struct kv *kv, const char *path);
-/* Append key = val and make it durable.  Returns XTC_OK, or the failing
+/* Append key = val and make it durable.  Returns XTC_OK, XTC_E_INVAL for
+ * a key out of range (nothing is written), or the failing
  * call's code, in which case the put may or may not survive a crash and
  * the store refuses every later put (XTC_E_STATE) until it is closed and
  * opened again. */

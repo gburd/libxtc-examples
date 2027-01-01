@@ -5,8 +5,15 @@ records (key, value, sequence number, checksum) and an in-memory table
 of each key's latest value.  `kv_put` appends a record and fsyncs it
 before it returns, so a put that returned `XTC_OK` survives a crash.
 `kv_open` replays the file and stops at the first record whose checksum
-or sequence number does not check out: that is where a crash cut a
-write short, and nothing after it was acknowledged.
+or sequence number does not check out.  After a crash that is where a
+write was cut short, and nothing after it was acknowledged.
+
+The open also cuts the file there, and syncs the cut before it returns.
+Without that, damage in the middle of the log does harm twice: the
+replay stops at the bad record, the next put is written in its place,
+and the records after it then follow in sequence and are replayed over
+newer, acknowledged puts.  The puts behind the damage are lost either
+way; a log that must survive a bad sector needs a second copy.
 
 Every file call is an `xtc_aio_*` call from a proc, so the same engine
 runs on a real loop (`main.c`) and under the deterministic simulator
@@ -17,7 +24,9 @@ make XTC_BUILD=../../build_unix test       # from this directory
 ```
 
 `main.c` is the plain use: forty puts over sixteen keys, close, reopen,
-and the table must come back from the file alone.
+and the table must come back from the file alone.  Then two inputs that
+are not plain: a key out of range, refused with nothing written, and a
+log with one bad byte in its second record.
 
 ## What it costs
 
@@ -121,7 +130,8 @@ count by one, a put whose fsync finished just before the crash and
 whose reply had not yet reached the writer.  On seeds with torn writes
 the disk lies (it reports a full write and persists a prefix), so those
 seeds check only that nothing wrong comes back: the checksum stops the
-replay at the torn record.
+replay at the torn record.  A writer whose mid-run reopen finds its log
+cut short goes on from there, and the puts it lost must stay lost.
 
 Each run must end clean: `xtc_sim_check` holds, and in count mode
 (`xtc_sim_strict(0)`) `xtc_sim_nondeterminism_count` is 0, so nothing
@@ -145,11 +155,13 @@ fault classes did (window yields counted by
 fails if one never fired: a sweep that never reached a fault tested
 less than it claims.
 
-Two planted bugs prove the harness finds what it is for, the AGENTS.md
+Three planted bugs prove the harness finds what it is for, the AGENTS.md
 "bug-detection latency" yardstick.  `XTC_DST_BUG(1)` acknowledges a put
 without its fsync; `XTC_DST_BUG(2)` creates the log without fsyncing its
-directory.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n`
-and requires a failing seed; both fail at seed 1.
+directory; `XTC_DST_BUG(3)` leaves what follows a bad record in the
+file.  `make check-plant` builds each with `-DXTC_DST_INJECT_BUG=n` and
+requires a failing seed.  The first two fail at seed 1 and the third at
+165: it takes a torn write, more puts after it, and a reopen.
 
 ```sh
 make XTC_BUILD=../../build_unix XTC_SIM_BUILD=../../build_sim test

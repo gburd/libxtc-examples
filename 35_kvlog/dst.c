@@ -37,7 +37,9 @@
  *      persists a prefix, and the fsync makes the torn record durable.
  *      No log survives that without redundancy, so those seeds check
  *      only the first half: the checksum stops the replay at the torn
- *      record and nothing wrong comes back.
+ *      record and nothing wrong comes back.  A writer that reopens such
+ *      a log goes on from where it now ends, so a put lost there must
+ *      stay lost.
  *   4. Replay: the seed runs again from scratch and must give the same
  *      outcome: the same acknowledged puts and the same recovered logs.
  *
@@ -110,7 +112,7 @@ static int verbose;
 /* Over the sweep: what the fault classes actually did.  A class that
  * never fired is a gap in the sweep, not a pass. */
 static uint64_t sectors_reverted, window_fires;
-static int buggify_on, reopens;
+static int buggify_on, reopens, resumed;
 
 static uint64_t
 mix(uint64_t x)
@@ -161,7 +163,8 @@ writer_proc(void *arg)
 		/* The application's draws come from their own stream, so
 		 * adding one never moves the schedule. */
 		key = (int)xtc_sim_rand(KV_KEYS);
-		val = ((uint64_t)(me - w) << 32) | (uint64_t)i;
+		val = ((uint64_t)(me - w) << 32) |
+		    ((uint64_t)me->reopens << 16) | (uint64_t)i;
 		me->key[i] = key;
 		me->val[i] = val;
 		me->attempted = (uint64_t)i + 1;
@@ -196,8 +199,14 @@ writer_proc(void *arg)
 			}
 			me->reopens++;
 			acked_on_fd = 0;
-			if (kv.seq != (uint64_t)me->acked)
-				break; /* a torn record ended the log: stop */
+			/* A torn record ended the log early.  Go on from
+			 * there: none of the puts it lost may come back. */
+			if (kv.seq != (uint64_t)me->acked) {
+				me->acked = (int)kv.seq;
+				me->attempted = kv.seq;
+				i = (int)kv.seq - 1;
+				resumed++;
+			}
 		}
 	}
 	/* The simulator's view of what an fsync covered on this fd must
@@ -519,9 +528,10 @@ main(int argc, char **argv)
 	if (fails == 0 && count >= 40) {
 		printf("  faults that fired: %llu window yields, buggify on in "
 		       "%d run(s), %llu sectors reverted by the crash, %d "
-		       "mid-run reopens\n",
+		       "mid-run reopens, %d of them of a log a torn record "
+		       "cut short\n",
 		    (unsigned long long)window_fires, buggify_on,
-		    (unsigned long long)sectors_reverted, reopens);
+		    (unsigned long long)sectors_reverted, reopens, resumed);
 		if (window_fires == 0 || buggify_on == 0 ||
 		    sectors_reverted == 0 || reopens == 0) {
 			printf("FAIL: a fault class never fired: the sweep "

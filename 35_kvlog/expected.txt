@@ -1,3 +1,5 @@
 wrote 40 puts over 16 keys, sequence 40
 reopened: sequence 40, key 3 = 1035, key 15 = 1031, 0 torn
+put of key -1 and of key 16: invalid argument, invalid argument; sequence 0
+record 2 of 5 damaged, then put of key 3 = 777, reopened: sequence 2, key 3 = 777
 OK
