@@ -327,11 +327,48 @@ assigned_sessions(int n)
 	return ok ? i : i - 1;
 }
 
+/* A session that sends orders and cancels and never reads a report, until
+ * the venue stops reading it too.  Returns its socket, or -1. */
+static int
+deaf_session(void)
+{
+	unsigned char b[16 * (4 + 73 + 4 + 11)], *p;
+	struct pollfd pf = { -1, POLLOUT, 0 };
+	uint64_t cid = 0;
+	size_t off = sizeof b;
+	int i;
+
+	if ((pf.fd = dial(g_oe_port)) < 0 || login(pf.fd, 0) != 0)
+		return pf.fd;
+	while (poll(&pf, 1, 300) == 1) {
+		ssize_t r;
+		if (off == sizeof b) {
+			memset(b, 0, sizeof b);
+			for (p = b, i = 0; i < 16; i++) {
+				p[0] = 73;
+				p[4] = 'O';
+				(void)p64(p + 5, ++cid);
+				(void)p64(p + 21, 9400);	/* price */
+				(void)p64(p + 37, 1);		/* quantity */
+				p[77] = 11;
+				p[81] = 'X';
+				(void)p64(p + 82, cid);
+				p += 4 + 73 + 4 + 11;
+			}
+			off = 0;
+		}
+		r = send(pf.fd, b + off, sizeof b - off, MSG_DONTWAIT);
+		if (r > 0)
+			off += (size_t)r;
+	}
+	return pf.fd;
+}
+
 static void *
 self_test(void *arg)
 {
 	static const venue_opts_t v22 = { .shards = 2, .fiber_loops = 2 };
-	int a = -1, b = -1, md = -1;
+	int a = -1, b = -1, md = -1, deaf = -1;
 	unsigned char rec[256];
 	int n, i, saw_level = 0, saw_trade = 0, burst;
 	uint64_t shard_cmds[VENUE_MAX_SHARDS];
@@ -452,6 +489,20 @@ self_test(void *arg)
 		        xtc_mo_seq_cst);
 	for (i = 0; i < g_shards; i++)
 		T(shard_cmds[i] > 0);
+	/* A client that does not read its reports holds up its own session
+	 * only: two connections in a row are on the two loops, and both
+	 * are answered. */
+	close(b);
+	deaf = deaf_session();
+	b = dial(g_oe_port);
+	T(deaf >= 0 && b >= 0 && login(b, 0) == 0);
+	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
+	T(expect(b, 'A', 1, rec) > 0);
+	close(b);
+	b = dial(g_oe_port);
+	T(b >= 0 && login(b, 0) == 0);
+	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
+	T(expect(b, 'A', 1, rec) > 0);
 	fprintf(stderr, "  self-test: order entry, fills both sides, "
 	    "ownership, cancel, market data, cancel-on-disconnect, every "
 	    "symbol on %d shard(s): OK\n", g_shards);
@@ -462,6 +513,8 @@ done:
 		close(b);
 	if (md >= 0)
 		close(md);
+	if (deaf >= 0)
+		close(deaf);
 	xtc_tnt_stop();
 	return NULL;
 }

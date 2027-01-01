@@ -108,7 +108,11 @@ write_full(int fd, const void *buf, size_t n)
 			if (xtc_atomic_load_i32(&venue_stopping,
 			        xtc_mo_seq_cst))
 				return -1;
-			(void)xtc_proc_wait_fd(fd, XTC_IO_WRITABLE,
+			/* Not woken by mail: the books keep sending reports
+			 * while the client reads none, and a wait that each
+			 * one ends at once would hold the whole loop. */
+			(void)xtc_proc_wait_fd(fd,
+			    XTC_IO_WRITABLE | XTC_WAIT_FD_ONLY,
 			    200LL * 1000 * 1000, &rev);
 			continue;
 		}
