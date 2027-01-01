@@ -708,6 +708,10 @@ const char *xstore_read_err(struct xsql *db);
  * xstore_read_err says "cannot read the catalog: ...".  A statement's
  * first read error wins. */
 void xstore_read_err_catalog(struct xsql *db, int rc);
+/* 1 if the current statement has used more than max bytes of stack since
+ * it began (xstore_stmt_begin, xstore_stmt_pin): its error, if it has
+ * none yet, is then "statement nested too deeply".  0 off a statement. */
+int  xstore_stmt_too_deep(struct xsql *db, size_t max);
 /* Forget the last statement's read error.  The engine calls it
  * when any statement starts, so a statement that never reaches the store
  * (PRAGMA table_info) cannot report an earlier one's. */
