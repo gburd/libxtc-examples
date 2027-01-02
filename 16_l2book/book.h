@@ -151,7 +151,7 @@ typedef enum {
 	 * also a side or a type the book does not have */
 	BOOK_R_BAD_PRICE,
 	BOOK_R_POST_ONLY_CROSS,
-	BOOK_R_FOK_UNFILLABLE,
+	BOOK_R_FOK_UNFILLABLE,	/* also a stop with this tif: not taken */
 	BOOK_R_NO_LIQUIDITY,	/* a market order met an empty side */
 	BOOK_R_PHASE,		/* not accepted in this session phase */
 	BOOK_R_BAND,		/* outside the price band (circuit breaker) */

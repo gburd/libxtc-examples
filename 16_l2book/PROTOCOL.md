@@ -46,7 +46,8 @@ An iceberg may refill 1,000 times: one with qty / display above that is
 rejected (`J`, reason 3, bad quantity).  The icebergs resting in one book
 may have 65,536 refills left between them: one that would take them past
 that is rejected (`J`, reason 10, full).  A book holds 4,096 stops of all
-clients, and rejects the next one in the same way.
+clients, and rejects the next one in the same way.  A stop of any type
+cannot be fill-or-kill: it is rejected (`J`, reason 6).
 
 Overload: a book holds 65,536 commands that wait for it.  A command that
 finds the way to the book full is rejected (`J`, reason 10, full).  One

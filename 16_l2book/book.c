@@ -1550,6 +1550,13 @@ submit(book_t *b, const book_order_t *o, int64_t now_ns, book_out_t *out)
 			emit_reject(b, out, o, BOOK_R_PHASE);
 			return;
 		}
+		/* A fill-or-kill counts what it could trade with before it
+		 * trades, and one price can fire every stop in the book: the
+		 * work would be the product of the stops and the orders. */
+		if (o->tif == BOOK_FOK) {
+			emit_reject(b, out, o, BOOK_R_FOK_UNFILLABLE);
+			return;
+		}
 		if (o->type == BOOK_STOP_LIMIT && !valid_price(b, o->price)) {
 			emit_reject(b, out, o, BOOK_R_BAD_PRICE);
 			return;

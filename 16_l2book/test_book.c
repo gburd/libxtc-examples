@@ -376,6 +376,28 @@ t_stops(void)
 	CHECK(book_check(b) == 0);
 }
 
+/* No stop is fill-or-kill (see submit). */
+static void
+t_fok_stop(void)
+{
+	static const uint8_t type[] = { BOOK_STOP, BOOK_STOP_LIMIT,
+		BOOK_TRAILING_STOP };
+	book_t *b = mkbook(64, 0, 0);
+	book_order_t o;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		o = lim(1 + (uint64_t)i, BOOK_BUY, 10100, 1);
+		o.type = type[i];
+		o.stop = 10100;
+		o.tif = BOOK_FOK;
+		book_submit(b, &o, 0, &out);
+		CHECK(count(BOOK_EV_REJECTED) == i + 1 && nth(BOOK_EV_REJECTED,
+		    i)->reason == BOOK_R_FOK_UNFILLABLE);
+	}
+	CHECK(b->n_live == 0 && book_check(b) == 0);
+}
+
 /* Stops that fire one another, and a chain of OCO partners, as long as a
  * client can make them: the first trade, and the first cancel, do it all. */
 static void
@@ -1598,6 +1620,7 @@ main(int argc, char **argv)
 		{ "iceberg", t_iceberg },
 		{ "stp", t_stp },
 		{ "stops", t_stops },
+		{ "fok_stop", t_fok_stop },
 		{ "long_chains", t_long_chains },
 		{ "stop_limit_and_oco", t_stop_limit_and_oco },
 		{ "trailing_stop", t_trailing_stop },
