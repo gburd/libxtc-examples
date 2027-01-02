@@ -844,13 +844,16 @@ self_test(void *arg)
 		T(bad == NULL);
 	}
 	/* Out of descriptors, the listener waits; it does not spin, and it
-	 * accepts the connection when it can. */
-	close(b);
-	b = dial_out_of_fds(&ms);
-	T(b >= 0 && ms < 200);
-	T(login(b, 0) == 0);
-	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
-	T(expect(b, 'A', 1, rec) > 0);
+	 * accepts the connection when it can.  Not under valgrind: its
+	 * accept() takes a connection over the limit and drops it. */
+	if (getenv("XTC_UNDER_VALGRIND") == NULL) {
+		close(b);
+		b = dial_out_of_fds(&ms);
+		T(b >= 0 && ms < 200);
+		T(login(b, 0) == 0);
+		T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
+		T(expect(b, 'A', 1, rec) > 0);
+	}
 	fprintf(stderr, "  self-test: order entry, fills both sides, "
 	    "ownership, cancel, market data, cancel-on-disconnect, every "
 	    "symbol on %d shard(s): OK\n", g_shards);

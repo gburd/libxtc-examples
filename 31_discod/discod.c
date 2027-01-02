@@ -630,7 +630,9 @@ ask_out_of_fds(const char *query)
 	(void)close(fd);
 	one = was;
 	one.rlim_cur = (rlim_t)fd + 1;
-	check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
+	/* Valgrind's accept() takes a connection over the limit and drops it. */
+	if (getenv("XTC_UNDER_VALGRIND") == NULL)
+		check(setrlimit(RLIMIT_NOFILE, &one) == 0, "lower the limit");
 	ask(query);
 	(void)setrlimit(RLIMIT_NOFILE, &was);
 }
