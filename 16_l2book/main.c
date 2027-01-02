@@ -65,13 +65,26 @@ usage(FILE *f)
 static int g_oe_port;
 static int g_ready_rd = -1;
 
+/* How long the self-test waits for what must happen.  Only a failure takes
+ * this long, so it is far more than a slow host needs. */
+#define WAIT_MS		30000
+#define WAIT_NS		(WAIT_MS * 1000000ull)
+
+static uint64_t
+mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 /* Block until the venue's boot fiber says the listeners are up. */
 static void
 wait_ready(void)
 {
 	char x;
 	struct pollfd p = { g_ready_rd, POLLIN, 0 };
-	if (g_ready_rd >= 0 && poll(&p, 1, 10000) > 0 &&
+	if (g_ready_rd >= 0 && poll(&p, 1, WAIT_MS) > 0 &&
 	    read(g_ready_rd, &x, 1) != 1)
 		fprintf(stderr, "l2book: ready pipe\n");
 }
@@ -117,13 +130,13 @@ xwrite(int fd, const void *b, size_t n)
 }
 
 static int
-xread(int fd, void *b, size_t n, int timeout_ms)
+xread(int fd, void *b, size_t n)
 {
 	size_t off = 0;
 	while (off < n) {
 		struct pollfd p = { fd, POLLIN, 0 };
 		ssize_t r;
-		if (poll(&p, 1, timeout_ms) <= 0)
+		if (poll(&p, 1, WAIT_MS) <= 0)
 			return -1;
 		r = read(fd, (char *)b + off, n - off);
 		if (r <= 0)
@@ -166,15 +179,15 @@ send_rec(int fd, const unsigned char *rec, uint32_t n)
 
 /* One reply frame into rec; returns its length or -1. */
 static int
-recv_rec(int fd, unsigned char *rec, size_t cap, int timeout_ms)
+recv_rec(int fd, unsigned char *rec, size_t cap)
 {
 	unsigned char h[4];
 	uint32_t n;
-	if (xread(fd, h, 4, timeout_ms) != 0)
+	if (xread(fd, h, 4) != 0)
 		return -1;
 	n = (uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 |
 	    (uint32_t)h[3] << 24;
-	if (n > cap || xread(fd, rec, n, timeout_ms) != 0)
+	if (n > cap || xread(fd, rec, n) != 0)
 		return -1;
 	return (int)n;
 }
@@ -239,14 +252,6 @@ cancel(int fd, uint64_t cid, uint16_t sym)
 	return send_rec(fd, r, sizeof r);
 }
 
-static uint64_t
-mono_ns(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 static int g_shards = 2;	/* the shard count the run started with */
 static int failures;
 #define T(c) do { if (!(c)) { fprintf(stderr, "  self-test FAIL %s:%d: %s\n", \
@@ -258,7 +263,7 @@ expect(int fd, char want, uint64_t cid, unsigned char *rec)
 {
 	int i;
 	for (i = 0; i < 64; i++) {
-		int n = recv_rec(fd, rec, 256, 3000);
+		int n = recv_rec(fd, rec, 256);
 		if (n < 0)
 			return -1;
 		if (rec[0] == want && (cid == 0 || g64(rec + 1) == cid))
@@ -281,7 +286,7 @@ expect_all(int fd, char want, uint64_t base, int n, uint64_t qty)
 	memset(seen, 0, sizeof seen);
 	for (i = 0; i < 64 * n && got < n; i++) {
 		uint64_t id;
-		if (recv_rec(fd, rec, sizeof rec, 3000) < 0)
+		if (recv_rec(fd, rec, sizeof rec) < 0)
 			return -1;
 		id = g64(rec + 1);
 		if (rec[0] != want || id < base || id >= base + (uint64_t)n ||
@@ -302,7 +307,7 @@ closed_by_venue(int fd)
 {
 	struct pollfd p = { fd, POLLIN, 0 };
 	char x[4096];
-	while (poll(&p, 1, 3000) == 1)
+	while (poll(&p, 1, WAIT_MS) == 1)
 		if (read(fd, x, sizeof x) <= 0)
 			return 1;
 	return 0;
@@ -322,30 +327,30 @@ login_refused(uint32_t account)
 	if (login(p.fd, account) == 0) {
 		(void)cancel(p.fd, 1, 0);
 		/* A close with the cancel unread is a reset. */
-		closed = poll(&p, 1, 3000) == 1 && read(p.fd, &x, 1) <= 0;
+		closed = poll(&p, 1, WAIT_MS) == 1 && read(p.fd, &x, 1) <= 0;
 	}
 	close(p.fd);
 	return closed;
+}
+
+/* Count the times that an injection point is reached, in *user. */
+static void
+count_it(const char *name, void *user)
+{
+	(void)name;
+	(void)xtc_atomic_fetch_add_i32((int *)user, 1, xtc_mo_seq_cst);
 }
 
 /* The self-test's loss of cancel-alls, or of the answers to them
  * (venue.c): how many, so far. */
 static int g_lost;
 
-static void
-count_lost(const char *name, void *user)
-{
-	(void)name;
-	(void)user;
-	(void)xtc_atomic_fetch_add_i32(&g_lost, 1, xtc_mo_seq_cst);
-}
-
 /* Lose every cancel-all from now on. */
 static int
 lose_cancel_alls(void)
 {
 	xtc_atomic_store_i32(&g_lost, 0, xtc_mo_seq_cst);
-	return xtc_inject_attach("l2book.cancel_all.lost", count_lost, NULL);
+	return xtc_inject_attach("l2book.cancel_all.lost", count_it, &g_lost);
 }
 
 /* The commands all books have done. */
@@ -364,13 +369,13 @@ commands_done(void)
 static int
 wait_lost(int n)
 {
-	int i;
-	for (i = 0; i < 3000; i++) {
-		if (xtc_atomic_load_i32(&g_lost, xtc_mo_seq_cst) >= n)
-			return 0;
+	uint64_t until = mono_ns() + WAIT_NS;
+	while (xtc_atomic_load_i32(&g_lost, xtc_mo_seq_cst) < n) {
+		if (mono_ns() > until)
+			return -1;
 		(void)usleep(1000);
 	}
-	return -1;
+	return 0;
 }
 
 /* Log in as `account`, as soon as the venue lets it, and rest order cid
@@ -379,8 +384,9 @@ static int
 login_when_free(uint32_t account, uint64_t cid)
 {
 	unsigned char rec[256];
-	int i, fd;
-	for (i = 0; i < 3000; i++) {
+	uint64_t until = mono_ns() + WAIT_NS;
+	int fd;
+	while (mono_ns() < until) {
 		if ((fd = dial(g_oe_port)) < 0)
 			return -1;
 		if (login(fd, account) == 0 && order(fd, cid, 0, BOOK_BUY,
@@ -398,18 +404,11 @@ login_when_free(uint32_t account, uint64_t cid)
 static int
 assigned_sessions(int n)
 {
-	unsigned char rec[256];
-	int i, ok = 1;
+	int i, fd;
 
-	for (i = 0; i < n && ok; i++) {
-		int fd = dial(g_oe_port);
-		ok = fd >= 0 && login(fd, 0) == 0 &&
-		    order(fd, 1, 1, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9500, 1) == 0 &&
-		    expect(fd, 'A', 1, rec) > 0;
-		if (fd >= 0)
-			close(fd);
-	}
-	return ok ? i : i - 1;
+	for (i = 0; i < n && (fd = login_when_free(0, 1)) >= 0; i++)
+		close(fd);
+	return i;
 }
 
 /* Read until n `want` reports came; 0, or -1 when they stop coming. */
@@ -418,7 +417,7 @@ expect_n(int fd, char want, int n)
 {
 	unsigned char rec[256];
 	while (n > 0) {
-		if (recv_rec(fd, rec, sizeof rec, 3000) < 0)
+		if (recv_rec(fd, rec, sizeof rec) < 0)
 			return -1;
 		n -= rec[0] == want;
 	}
@@ -454,26 +453,33 @@ rest_many(int fd, uint64_t base, int n)
 #define DEAF_TCP	0
 #endif
 
-/* Times that a session's write has waited for its client (fibers.c). */
-static int g_write_waits;
+/* Times that a session's write has waited 200 ms for its client and found
+ * no room (fibers.c). */
+static int g_write_stuck;
 
+/* Hold a session that has sent a cancel-all until a report did not fit in
+ * its mailbox.  Runs in the session's fiber, and ends with its detach. */
 static void
-count_write_wait(const char *name, void *user)
+hold_until_lost(const char *name, void *user)
 {
-	(void)name;
+	xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
 	(void)user;
-	(void)xtc_atomic_fetch_add_i32(&g_write_waits, 1, xtc_mo_seq_cst);
+	while (xtc_proc_mailbox_stats(xtc_self(), &st) == XTC_OK &&
+	    st.drop_total == 0 && xtc_inject_check(name))
+		(void)xtc_proc_sleep(1000 * 1000);
 }
 
 /* A session, account 20, that rests icebergs on symbol 3, then sends
  * orders and cancels on symbol 0 and never reads a report, until the
- * venue's write to it waits.  It sends no more than the book has done, so
- * few reports wait for it then.  Returns its socket, or -1. */
+ * venue's write to it is stuck: two waits in a row found no room.  One can
+ * be a busy host that is late to say there is some.  It sends no more than
+ * the book has done, so few reports wait for it then.  Returns its socket,
+ * or -1. */
 static int
 deaf_session(void)
 {
 	const uint64_t *done = &venue_sym_stats(0)->commands;
-	uint64_t cid = 0, want;
+	uint64_t cid = 0, want, until;
 	int fd = dial_with(g_oe_port, DEAF_TCP), i;
 
 	if (fd < 0 || login(fd, 20) != 0)
@@ -485,15 +491,18 @@ deaf_session(void)
 			goto fail;
 	while (cid < DEAF_ORDERS) {
 		want = xtc_atomic_load_u64(done, xtc_mo_seq_cst) + 128;
+		xtc_atomic_store_i32(&g_write_stuck, 0, xtc_mo_seq_cst);
 		for (i = 0; i < 64; i++)
 			if (order(fd, ++cid, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC,
 			    9400, 1) != 0 || cancel(fd, cid, 0) != 0)
 				goto fail;
-		for (i = 0; i < 300000 &&
-		    xtc_atomic_load_u64(done, xtc_mo_seq_cst) < want; i++) {
-			if (xtc_atomic_load_i32(&g_write_waits,
-			    xtc_mo_seq_cst) > 0)
+		until = mono_ns() + WAIT_NS;
+		while (xtc_atomic_load_u64(done, xtc_mo_seq_cst) < want) {
+			if (xtc_atomic_load_i32(&g_write_stuck,
+			    xtc_mo_seq_cst) >= 2)
 				return fd;
+			if (mono_ns() > until)
+				goto fail;
 			(void)usleep(10);
 		}
 	}
@@ -553,16 +562,18 @@ self_test(void *arg)
 	T(order(a, 3, 0, 255, BOOK_LIMIT, BOOK_GTC, 9990, 50) == 0);
 	n = expect(a, 'J', 3, rec);
 	T(n > 0 && rec[11] == BOOK_R_BAD_PRICE);
-	/* Market data: a subscriber sees the snapshot and later changes. */
+	/* Market data: a subscriber sees the snapshot of each book and
+	 * later changes. */
 	md = dial(g_oe_port + 1);
 	T(md >= 0);
-	(void)usleep(50000);
+	for (i = 0; i < venue_nsyms(); i += rec[0] == 'S')
+		T(recv_rec(md, rec, sizeof rec) > 0);
 	T(order(a, 2, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9990, 50) == 0);
 	T(expect(a, 'A', 2, rec) > 0);
 	T(order(b, 8, 0, BOOK_SELL, BOOK_MARKET, BOOK_IOC, 0, 50) == 0);
 	T(expect(b, 'E', 8, rec) > 0);
 	for (i = 0; i < 200 && !(saw_level && saw_trade); i++) {
-		n = recv_rec(md, rec, sizeof rec, 2000);
+		n = recv_rec(md, rec, sizeof rec);
 		if (n < 0)
 			break;
 		if (rec[0] == 'B' && (int64_t)g64(rec + 4) == 9990)
@@ -577,7 +588,7 @@ self_test(void *arg)
 	close(b);
 	b = -1;
 	for (i = 0; i < 200; i++) {
-		n = recv_rec(md, rec, sizeof rec, 2000);
+		n = recv_rec(md, rec, sizeof rec);
 		T(n > 0);
 		if (rec[0] == 'B' && (int64_t)g64(rec + 4) == 9000 &&
 		    g64(rec + 12) == 0)
@@ -647,24 +658,25 @@ self_test(void *arg)
 	T(order(a, 40001, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 6) == 0);
 	T(wait_lost(venue_nsyms()) == 0);
 	(void)xtc_inject_detach("l2book.cancel_all.lost");
-	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'D' &&
+	T(recv_rec(a, rec, sizeof rec) > 0 && rec[0] == 'D' &&
 	    g64(rec + 1) == 40000);
-	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'A' &&
+	T(recv_rec(a, rec, sizeof rec) > 0 && rec[0] == 'A' &&
 	    g64(rec + 1) == 40001);
 	/* One that the books do, but whose answers are lost, is sent again
 	 * as well.  The books answer the copies and do it once only: each
 	 * time costs a walk over the orders. */
 	done = commands_done();
 	xtc_atomic_store_i32(&g_lost, 0, xtc_mo_seq_cst);
-	T(xtc_inject_attach("l2book.cancel_all.unanswered", count_lost,
-	    NULL) == XTC_OK);
+	T(xtc_inject_attach("l2book.cancel_all.unanswered", count_it,
+	    &g_lost) == XTC_OK);
 	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
 	T(wait_lost(3 * venue_nsyms()) == 0);
 	(void)xtc_inject_detach("l2book.cancel_all.unanswered");
 	T(expect(a, 'D', 40001, rec) > 0);
-	T(commands_done() - done == (uint64_t)venue_nsyms());
+	/* This order waits until every book has done it. */
 	T(order(a, 40004, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 5) == 0);
 	T(expect(a, 'A', 40004, rec) > 0);
+	T(commands_done() - done == (uint64_t)venue_nsyms() + 1);
 	/* The one of a session that ends is too, and until the books have
 	 * done it no other session gets its number, or its order.  The
 	 * connection closes at once. */
@@ -685,10 +697,10 @@ self_test(void *arg)
 	 * only, also while more reports wait for it: two connections in a
 	 * row are on the two loops, and both are answered. */
 	close(b);
-	T(xtc_inject_attach("l2book.session.write_waits", count_write_wait,
-	    NULL) == XTC_OK);
+	T(xtc_inject_attach("l2book.session.write_stuck", count_it,
+	    &g_write_stuck) == XTC_OK);
 	deaf = deaf_session();
-	(void)xtc_inject_detach("l2book.session.write_waits");
+	(void)xtc_inject_detach("l2book.session.write_stuck");
 	T(deaf >= 0);
 	T(order(a, 90000, 3, BOOK_BUY, BOOK_LIMIT, BOOK_IOC, 10450, 1000) == 0);
 	T(expect_n(a, 'E', 1000) == 0);
@@ -710,16 +722,21 @@ self_test(void *arg)
 		T(order(b, 1000 + (uint64_t)i, 3, BOOK_BUY, BOOK_LIMIT, BOOK_IOC,
 		    10450, 1000) == 0);
 		for (n = 0; n < 1000 && rec[0] != 'D'; n++)
-			T(recv_rec(b, rec, sizeof rec, 3000) > 0);
+			T(recv_rec(b, rec, sizeof rec) > 0);
 	}
 	close(b);
 	b = login_when_free(20, 1);
 	T(b >= 0);
 	/* So is one that does read, when a command of its own makes many
-	 * more reports than the session can write in time. */
+	 * more reports than the session can write in time.  Some hosts can
+	 * write them in time, so the session starts when it is too late. */
 	T(rest_many(b, 60000, 1 << 16) == 0);
-	T(send_rec(b, (const unsigned char *)"C", 1) == 0);
-	T(closed_by_venue(b));
+	T(xtc_inject_attach("l2book.cancel_all.sent", hold_until_lost,
+	    NULL) == XTC_OK);
+	n = send_rec(b, (const unsigned char *)"C", 1) == 0 &&
+	    closed_by_venue(b);
+	(void)xtc_inject_detach("l2book.cancel_all.sent");
+	T(n);
 	fprintf(stderr, "  self-test: order entry, fills both sides, "
 	    "ownership, cancel, market data, cancel-on-disconnect, every "
 	    "symbol on %d shard(s): OK\n", g_shards);
