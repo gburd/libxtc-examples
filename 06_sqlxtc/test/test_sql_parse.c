@@ -185,7 +185,8 @@ long_list(const char *pre, const char *item, const char *post, int n,
 	for (x_ = (head); x_ != NULL; x_ = x_->next) got++; } while (0)
 
 /* Each item of a list goes at its end without a walk to it: 100,000 of them
- * parse in milliseconds, where the walks took most of a minute. */
+ * parse in milliseconds, where the walks took most of a minute.  Valgrind
+ * takes up to 4 s for a list. */
 static void
 test_long_lists(void)
 {
@@ -197,6 +198,7 @@ test_long_lists(void)
 		{ "long_set", "UPDATE t SET a=1", ",a=1", "" },
 		{ "long_columns", "CREATE TABLE q(a", ",a", ")" },
 		{ "long_statements", "SELECT 1", ";SELECT 1", "" } };
+	double most = getenv("XTC_UNDER_VALGRIND") != NULL ? 20 : 2;
 	int i, got;
 
 	for (i = 0; i < 7; i++) {
@@ -216,7 +218,7 @@ test_long_lists(void)
 			COUNT(sql_coldef_t, r->u.create->cols);
 		else if (s >= 0)
 			COUNT(sql_stmt_t, r);
-		CHECK(got == 100001 && s < 2, L[i].name);
+		CHECK(got == 100001 && s < most, L[i].name);
 		sql_arena_destroy(a);
 	}
 }
