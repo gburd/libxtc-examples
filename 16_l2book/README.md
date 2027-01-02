@@ -229,6 +229,12 @@ the engine this one takes its feature set from, on the same host
   is 107 us.  The two venues do not do the same work per order; see
   COMPARISON.md.
 
+## Limits
+
+PROTOCOL.md lists what a book and a session may hold.  The 4,096 stops of
+a book are not shared out among the accounts: one client can take them
+all, and the venue then rejects every other client's stop on that symbol.
+
 ## Run it
 
 ```

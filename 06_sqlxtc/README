@@ -26,6 +26,12 @@ store and from the memory the process may use, so a run needs
 docs/KNOWN_ISSUES.md).  Numbers against SQLite and Turso:
 docs/examples/sqlxtc.md, "Benchmark".
 
+## Limits
+
+PROTOCOL.md lists the limits of a statement.  One is missing: what a
+statement keeps for its groups and its result has no limit of its own, so
+max() of a long value over 20,000 groups can take gigabytes.
+
 ## SQL-dialect compatibility with SQLite (measured, 1.58)
 
 sqlxtc is a from-scratch engine (no vendored sqlite3.c) speaking the
