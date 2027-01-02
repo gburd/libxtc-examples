@@ -36,6 +36,7 @@
 
 #include "venue.h"
 #include "xtc_exec.h"
+#include "xtc_inject.h"
 #include "xtc_loop.h"
 #include "xtc_net.h"
 #include "xtc_orc.h"
@@ -120,6 +121,9 @@ write_all(int fd, const void *buf, size_t n, int is_session)
 			if (xtc_atomic_load_i32(&venue_stopping,
 			        xtc_mo_seq_cst))
 				return -1;
+			/* The self-test waits for this. */
+			if (is_session)
+				XTC_INJECTION_POINT("l2book.session.write_waits");
 			/* Not woken by mail: the books keep sending reports
 			 * while the client reads none, and a wait that each
 			 * one ends at once would hold the whole loop. */

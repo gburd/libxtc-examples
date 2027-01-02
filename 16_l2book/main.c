@@ -76,8 +76,9 @@ wait_ready(void)
 		fprintf(stderr, "l2book: ready pipe\n");
 }
 
+/* Connect to port, with the TCP option opt on from the start (0: none). */
 static int
-dial(int port)
+dial_with(int port, int opt)
 {
 	struct sockaddr_in a;
 	int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
@@ -85,13 +86,21 @@ dial(int port)
 	a.sin_family = AF_INET;
 	a.sin_port = htons((uint16_t)port);
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+	if (fd < 0 || (opt != 0 && setsockopt(fd, IPPROTO_TCP, opt, &one,
+	    sizeof one) != 0) ||
+	    connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
 		if (fd >= 0)
 			close(fd);
 		return -1;
 	}
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 	return fd;
+}
+
+static int
+dial(int port)
+{
+	return dial_with(port, 0);
 }
 
 static int
@@ -420,51 +429,67 @@ rest_many(int fd, uint64_t base, int n)
 }
 
 #define DEAF_ICEBERGS	40	/* of 1000 shares, one shown */
+#define DEAF_ORDERS	1000000	/* sent before giving up */
+
+/* FreeBSD rounds the window a client offers up to the unit of its window
+ * scale, 256 bytes, so reports of 41 bytes never close it: the client's
+ * kernel takes them without end.  Without TCP options there is no scale.
+ * Linux has no such option, and does not need it. */
+#ifdef TCP_NOOPT
+#define DEAF_TCP	TCP_NOOPT
+#else
+#define DEAF_TCP	0
+#endif
+
+/* Times that a session's write has waited for its client (fibers.c). */
+static int g_write_waits;
+
+static void
+count_write_wait(const char *name, void *user)
+{
+	(void)name;
+	(void)user;
+	(void)xtc_atomic_fetch_add_i32(&g_write_waits, 1, xtc_mo_seq_cst);
+}
 
 /* A session, account 20, that rests icebergs on symbol 3, then sends
- * orders and cancels and never reads a report, until the venue stops
- * reading it too, or disconnects it.  Returns its socket, or -1. */
+ * orders and cancels on symbol 0 and never reads a report, until the
+ * venue's write to it waits.  It sends no more than the book has done, so
+ * few reports wait for it then.  Returns its socket, or -1. */
 static int
 deaf_session(void)
 {
-	unsigned char b[16 * (4 + 73 + 4 + 11)], *p;
-	struct pollfd pf = { -1, POLLOUT, 0 };
-	uint64_t cid = 0;
-	size_t off = sizeof b;
-	int i;
+	const uint64_t *done = &venue_sym_stats(0)->commands;
+	uint64_t cid = 0, want;
+	int fd = dial_with(g_oe_port, DEAF_TCP), i;
 
-	if ((pf.fd = dial(g_oe_port)) < 0 || login(pf.fd, 20) != 0)
-		return pf.fd;
+	if (fd < 0 || login(fd, 20) != 0)
+		goto fail;
 	while (cid < DEAF_ICEBERGS)
-		if (send_order(pf.fd, (struct oe){ .cid = ++cid, .sym = 3,
+		if (send_order(fd, (struct oe){ .cid = ++cid, .sym = 3,
 		    .side = BOOK_SELL, .price = 10450, .qty = 1000,
 		    .display = 1 }) != 0)
-			return pf.fd;
-	while (poll(&pf, 1, 300) == 1) {
-		ssize_t r;
-		if (off == sizeof b) {
-			memset(b, 0, sizeof b);
-			for (p = b, i = 0; i < 16; i++) {
-				p[0] = 73;
-				p[4] = 'O';
-				(void)p64(p + 5, ++cid);
-				(void)p64(p + 21, 9400);	/* price */
-				(void)p64(p + 37, 1);		/* quantity */
-				p[77] = 11;
-				p[81] = 'X';
-				(void)p64(p + 82, cid);
-				p += 4 + 73 + 4 + 11;
-			}
-			off = 0;
+			goto fail;
+	while (cid < DEAF_ORDERS) {
+		want = xtc_atomic_load_u64(done, xtc_mo_seq_cst) + 128;
+		for (i = 0; i < 64; i++)
+			if (order(fd, ++cid, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC,
+			    9400, 1) != 0 || cancel(fd, cid, 0) != 0)
+				goto fail;
+		for (i = 0; i < 300000 &&
+		    xtc_atomic_load_u64(done, xtc_mo_seq_cst) < want; i++) {
+			if (xtc_atomic_load_i32(&g_write_waits,
+			    xtc_mo_seq_cst) > 0)
+				return fd;
+			(void)usleep(10);
 		}
-		r = send(pf.fd, b + off, sizeof b - off,
-		    MSG_DONTWAIT | MSG_NOSIGNAL);
-		if (r < 0 && errno != EAGAIN)
-			break;
-		if (r > 0)
-			off += (size_t)r;
 	}
-	return pf.fd;
+	fprintf(stderr, "  self-test: this kernel takes the reports of %d "
+	    "orders that nobody reads\n", DEAF_ORDERS);
+fail:
+	if (fd >= 0)
+		close(fd);
+	return -1;
 }
 
 static void *
@@ -630,12 +655,18 @@ self_test(void *arg)
 	T(a >= 0 && cancel(a, 40002, 0) == 0);
 	T(expect(a, 'J', 40002, rec) > 0);
 	/* A client that does not read its reports holds up its own session
-	 * only: two connections in a row are on the two loops, and both
-	 * are answered. */
+	 * only, also while more reports wait for it: two connections in a
+	 * row are on the two loops, and both are answered. */
 	close(b);
+	T(xtc_inject_attach("l2book.session.write_waits", count_write_wait,
+	    NULL) == XTC_OK);
 	deaf = deaf_session();
+	(void)xtc_inject_detach("l2book.session.write_waits");
+	T(deaf >= 0);
+	T(order(a, 90000, 3, BOOK_BUY, BOOK_LIMIT, BOOK_IOC, 10450, 1000) == 0);
+	T(expect_n(a, 'E', 1000) == 0);
 	b = dial(g_oe_port);
-	T(deaf >= 0 && b >= 0 && login(b, 0) == 0);
+	T(b >= 0 && login(b, 0) == 0);
 	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
 	T(expect(b, 'A', 1, rec) > 0);
 	close(b);
@@ -643,9 +674,11 @@ self_test(void *arg)
 	T(b >= 0 && login(b, 0) == 0);
 	T(order(b, 1, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9300, 1) == 0);
 	T(expect(b, 'A', 1, rec) > 0);
-	/* Its icebergs fill, one share and one report at a time, until it
-	 * is too far behind.  Then it is disconnected, though it still
-	 * reads nothing, and another session can have its number. */
+	/* The rest of its icebergs fill, one share and one report at a
+	 * time, until it is too far behind.  Then it is disconnected,
+	 * though it still reads nothing, and another session can have its
+	 * number. */
+	T(login_refused(20));
 	for (i = 0, rec[0] = 0; rec[0] != 'D'; i++) {
 		T(order(b, 1000 + (uint64_t)i, 3, BOOK_BUY, BOOK_LIMIT, BOOK_IOC,
 		    10450, 1000) == 0);
