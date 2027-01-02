@@ -148,9 +148,9 @@ write_full(int fd, const void *buf, size_t n)
 }
 
 /* One length-prefixed frame (u32 LE length, then the record), to a
- * session's client. */
+ * session's client or to a market-data subscriber. */
 static int
-send_frame(int fd, const void *rec, uint32_t len)
+send_frame(int fd, const void *rec, uint32_t len, int is_session)
 {
 	unsigned char hdr[4] = { (unsigned char)len, (unsigned char)(len >> 8),
 	    (unsigned char)(len >> 16), (unsigned char)(len >> 24) };
@@ -169,12 +169,12 @@ send_frame(int fd, const void *rec, uint32_t len)
 	if (r < 0)
 		r = 0;
 	if ((size_t)r < 4) {
-		if (write_all(fd, hdr + r, 4 - (size_t)r, 1) != 0)
+		if (write_all(fd, hdr + r, 4 - (size_t)r, is_session) != 0)
 			return -1;
 		r = 0;
 	} else
 		r -= 4;
-	return write_all(fd, (const char *)rec + r, len - (size_t)r, 1);
+	return write_all(fd, (const char *)rec + r, len - (size_t)r, is_session);
 }
 
 /* Little-endian field access. */
@@ -369,7 +369,7 @@ session_drain(struct session *s, int64_t wait_ns)
 		} else if (sz == sizeof *r) {
 			uint32_t n = encode_report(r, rec);
 			if (n > 0 && s->fd >= 0)
-				rc = send_frame(s->fd, rec, n);
+				rc = send_frame(s->fd, rec, n, 1);
 		}
 		xtc_free(m);
 		if (rc != 0)
@@ -464,7 +464,7 @@ session_record(struct session *s, const unsigned char *rec, uint32_t len)
 		rj.client_id = c.client_id;
 		rj.symbol = (uint16_t)(sym < 0 ? 0 : sym);
 		rj.reason = BOOK_R_FULL;
-		return send_frame(s->fd, out, encode_report(&rj, out));
+		return send_frame(s->fd, out, encode_report(&rj, out), 1);
 	}
 	return 0;
 }
@@ -587,7 +587,7 @@ md_fiber(void *arg)
 		if (rc != XTC_OK)
 			break;
 		rc = sz == sizeof(struct venue_md) ?
-		    send_frame(fd, rec, encode_md(m, rec)) : 0;
+		    send_frame(fd, rec, encode_md(m, rec), 0) : 0;
 		xtc_free(m);
 		if (rc != 0)
 			break;
