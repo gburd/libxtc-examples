@@ -725,8 +725,9 @@ self_test(void *arg)
 		T(send_order(a, (struct oe){ .cid = 80000 + (uint64_t)i, .sym = 5,
 		    .price = 9000, .qty = 1,
 		    .oco = 80001 + (uint64_t)i }) == 0);
+		if (i % 64 == 0)	/* or the ring to the books fills */
+			T(expect_n(a, 'A', 128) == 0);
 	}
-	T(expect_n(a, 'A', 4096) == 0);
 	T(order(b, 260, 4, BOOK_SELL, BOOK_LIMIT, BOOK_GTC, 10200, 1) == 0);
 	T(order(b, 261, 4, BOOK_BUY, BOOK_LIMIT, BOOK_IOC, 10200, 1) == 0);
 	T(expect_n(a, 'A', 2048) == 0);		/* they rest now */
