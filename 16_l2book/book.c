@@ -1402,10 +1402,12 @@ enter_stop(book_t *b, const book_order_t *o, book_out_t *out)
 	emit_order(b, out, BOOK_EV_ACCEPTED, s, BOOK_R_NONE);
 }
 
-/* Fire every stop the last trade crossed, repeatedly (a triggered stop
- * can print a trade that triggers the next).  Trailing stops follow the
- * price first.  Each pass but the last fires a stop, and none is made
- * here, so there are at most BOOK_MAX_STOPS + 1. */
+/* Fire the stops that the last price crosses, one after another, until it
+ * crosses none.  Trailing stops follow the price first.  A stop that fires
+ * can trade and move the price: then the next ones are judged by the new
+ * price, so one that an earlier trade of the same command crossed may stay.
+ * Each pass but the last fires a stop, and none is made here, so there are
+ * at most BOOK_MAX_STOPS + 1. */
 static void
 trigger_stops(book_t *b, int64_t now_ns, book_out_t *out)
 {
@@ -2077,6 +2079,12 @@ book_check(const book_t *b)
 				return rc;
 			live += xl->lv.count;
 		}
+		/* The stops of a side are in trigger order: the first is the
+		 * only one that trigger_stops looks at. */
+		for (k = 0; k < b->n_stops[s]; k++)
+			if (b->pool[b->stops[s][k]].live != 2 || (k > 0 &&
+			    stop_before(b, s, b->stops[s][k], b->stops[s][k - 1])))
+				return 13;
 		live += b->n_stops[s];
 	}
 	if (live != b->n_live)

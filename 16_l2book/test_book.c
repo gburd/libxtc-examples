@@ -376,6 +376,61 @@ t_stops(void)
 	CHECK(book_check(b) == 0);
 }
 
+/* Each stop that fires trades at the next one's trigger, so the price
+ * moves each time, 200 times. */
+static void
+t_stops_move_the_price(void)
+{
+	book_t *b = mkbook(1024, 0, 0);
+	book_order_t o;
+	int i;
+
+	for (i = 0; i <= 200; i++) {
+		o = lim(1 + (uint64_t)i, BOOK_SELL, 10000 + i, 1);
+		book_submit(b, &o, 0, &out);
+	}
+	for (i = 0; i < 200; i++) {
+		o = lim(1000 + (uint64_t)i, BOOK_BUY, 0, 1);
+		o.type = BOOK_STOP;
+		o.stop = 10000 + i;
+		book_submit(b, &o, 0, &out);
+	}
+	CHECK(b->n_stops[0] == 200 && book_check(b) == 0);
+	o = lim(2000, BOOK_BUY, 10000, 1);
+	book_submit(b, &o, 0, &out);
+	CHECK(b->n_stops[0] == 0 && b->trades == 201 && b->n_live == 0);
+	CHECK(b->last_price == 10200 && book_check(b) == 0);
+}
+
+/* A trailing stop passes a fixed one as the price falls. */
+static void
+t_trailing_passes(void)
+{
+	book_t *b = mkbook(64, 0, 0);
+	book_order_t o;
+	int i;
+
+	for (i = 0; i < 2; i++) {	/* a trade at 10000, then at 9960 */
+		o = lim(10 + (uint64_t)i, BOOK_SELL, i ? 9960 : 10000, 1);
+		book_submit(b, &o, 0, &out);
+		o = lim(20 + (uint64_t)i, BOOK_BUY, i ? 9960 : 10000, 1);
+		book_submit(b, &o, 0, &out);
+		if (i == 1)
+			break;
+		o = lim(1, BOOK_BUY, 0, 1);
+		o.type = BOOK_TRAILING_STOP;
+		o.stop = 50;			/* fires at 10050 */
+		book_submit(b, &o, 0, &out);
+		o = lim(2, BOOK_BUY, 0, 1);
+		o.type = BOOK_STOP;
+		o.stop = 10020;
+		book_submit(b, &o, 0, &out);
+		CHECK(b->pool[b->stops[0][0]].id == 2 && book_check(b) == 0);
+	}
+	CHECK(b->pool[b->stops[0][0]].id == 1 && book_check(b) == 0);
+	CHECK(b->pool[b->stops[0][0]].stop == 10010);
+}
+
 /* No stop is fill-or-kill (see submit). */
 static void
 t_fok_stop(void)
@@ -1620,6 +1675,8 @@ main(int argc, char **argv)
 		{ "iceberg", t_iceberg },
 		{ "stp", t_stp },
 		{ "stops", t_stops },
+		{ "stops_move_the_price", t_stops_move_the_price },
+		{ "trailing_passes", t_trailing_passes },
 		{ "fok_stop", t_fok_stop },
 		{ "long_chains", t_long_chains },
 		{ "stop_limit_and_oco", t_stop_limit_and_oco },
