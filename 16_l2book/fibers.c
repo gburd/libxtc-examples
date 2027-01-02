@@ -121,15 +121,15 @@ write_all(int fd, const void *buf, size_t n, int is_session)
 			if (xtc_atomic_load_i32(&venue_stopping,
 			        xtc_mo_seq_cst))
 				return -1;
-			/* The self-test waits for this. */
-			if (is_session)
-				XTC_INJECTION_POINT("l2book.session.write_waits");
 			/* Not woken by mail: the books keep sending reports
 			 * while the client reads none, and a wait that each
 			 * one ends at once would hold the whole loop. */
 			(void)xtc_proc_wait_fd(fd,
 			    XTC_IO_WRITABLE | XTC_WAIT_FD_ONLY,
 			    200LL * 1000 * 1000, &rev);
+			/* The self-test waits for this. */
+			if (is_session && (rev & XTC_WAIT_TIMEOUT) != 0)
+				XTC_INJECTION_POINT("l2book.session.write_stuck");
 			if (is_session && session_lost_mail())
 				return -1;
 			continue;
@@ -417,6 +417,8 @@ cancel_all(struct session *s)
 			    venue_to_book(i, VT_CANCEL_ALL, &c) ==
 			    XTC_TNT_SEND_STALE_HANDLE)
 				s->unconfirmed &= ~(1ull << i);
+		/* The self-test holds the session here. */
+		XTC_INJECTION_POINT("l2book.cancel_all.sent");
 		until = (int64_t)c.t_ingress + CANCEL_ALL_RESEND_NS;
 		while (s->unconfirmed != 0 &&
 		    (left = until - (int64_t)venue_now_ns()) > 0) {
@@ -1021,7 +1023,8 @@ listener_fiber(void *arg)
 			/* Out of descriptors, most likely.  The connection
 			 * stays in the backlog, so a wait for the socket
 			 * would return at once: give one of ours time to
-			 * close. */
+			 * close.  The self-test counts these. */
+			XTC_INJECTION_POINT("l2book.accept.failed");
 			(void)xtc_proc_sleep(10LL * 1000 * 1000);
 		}
 	}
