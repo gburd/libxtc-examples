@@ -239,6 +239,17 @@ def main():
             check(name + " refused", why in str(e))
     cols, rows, n = c.query("SELECT count(*) FROM deep WHERE id = 9999")
     check("the refused INSERT stored nothing", rows == [[0]])
+    # That is for what is needed at once: a row that the filter drops keeps
+    # nothing.  Each statement puts more than 1 GiB of text through its
+    # filter, and one row passes.
+    for name, sql in (
+            ("a scan", "SELECT id FROM deep WHERE id || %s LIKE '7b%%'"),
+            ("a view's rows", "SELECT id FROM (SELECT id FROM deep) "
+             "WHERE id || %s LIKE '7b%%'"),
+            ("a join", "SELECT b.id FROM deep a JOIN deep b ON a.v = b.v "
+             "WHERE a.id = 1 AND a.v || b.id || %s LIKE '17b%%'")):
+        cols, rows, n = c.query(sql % grow(512, 1024))
+        check("a filter over 1 GiB in " + name, rows == [[7]])
     # A literal is copied each time it is compiled, so its length counts.
     try:
         c.query("SELECT '%s'%s" % ("a" * 400000, " BETWEEN '0' AND 'b'"

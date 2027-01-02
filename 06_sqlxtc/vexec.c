@@ -218,6 +218,20 @@ arena_reset(struct vx_arena_blk **head)
 	(*head)->total = (*head)->cap;
 }
 
+/* Give back what the arena took since it stood at block b, used bytes: a
+ * row that the filter drops keeps nothing. */
+static void
+arena_rewind(struct vx_arena_blk **head, struct vx_arena_blk *b, size_t used)
+{
+	if (b == NULL) { arena_reset(head); return; }
+	while (*head != b) {
+		struct vx_arena_blk *n = (*head)->next;
+		free(*head);
+		*head = n;
+	}
+	b->used = used;
+}
+
 /* ---- chunk (row-major) ------------------------------------------- */
 
 struct vx_chunk {
@@ -6987,6 +7001,8 @@ next_chunk(struct vx_stmt *st, int *done)
 
 	while (c->nrow < c->cap) {
 		int j;
+		struct vx_arena_blk *mark = c->arena;
+		size_t used = mark != NULL ? mark->used : 0;
 		if (st->derived_res != NULL) {
 			/* Derived table: take the next materialized inner row into
 			 * srcrow (a shallow copy; the bytes live in the inner result's
@@ -7007,7 +7023,7 @@ next_chunk(struct vx_stmt *st, int *done)
 		/* Filter (3-valued: only a TRUE keeps the row). */
 		if (st->filter != NULL) {
 			int b = eval_bool(st, st->filter, st->srcrow, &c->arena);
-			if (b != 1) continue;
+			if (b != 1) { arena_rewind(&c->arena, mark, used); continue; }
 		}
 
 		/* Project. */
@@ -7735,9 +7751,14 @@ join_emit_row(struct vx_stmt *st, vx_chunk_t *c)
 	 * too, and the statement fails with the cancel (nat_set_run_error). */
 	if ((++st->join_rows & 1023u) == 0 && xtc_cancel_requested())
 		return -1;
-	if (st->filter != NULL &&
-	    eval_bool(st, st->filter, st->srcrow, &c->arena) != 1)
-		return 0;
+	if (st->filter != NULL) {
+		struct vx_arena_blk *mark = c->arena;
+		size_t used = mark != NULL ? mark->used : 0;
+		if (eval_bool(st, st->filter, st->srcrow, &c->arena) != 1) {
+			arena_rewind(&c->arena, mark, used);
+			return 0;
+		}
+	}
 	dst = &c->cells[(size_t)c->nrow * (size_t)c->ncol];
 	for (j = 0; j < nemit; j++) {
 		eval(st, st->proj[j], st->srcrow, &c->arena, &dst[j]);
@@ -8640,6 +8661,9 @@ par_worker(xtc_task_t *self, void *user)
 				goto done;
 			}
 
+			/* What is kept of a row is copied: the last one's
+			 * memory can go. */
+			arena_reset(&rowarena);
 			read_rec_row(&w, rowid, rec, reclen, &rowarena);
 
 			if (w.filter != NULL &&
