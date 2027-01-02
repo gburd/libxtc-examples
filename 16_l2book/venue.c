@@ -143,6 +143,11 @@ typedef struct {
 	/* account -> session pid that last sent a command for it (reports
 	 * go there). */
 	xtc_pid_t	owner[VENUE_MAX_ACCTS];
+	/* account -> the last cancel-all done for it: whose, and which. */
+	struct {
+		xtc_pid_t	by;
+		uint64_t	seq;
+	} cancelled[VENUE_MAX_ACCTS];
 	book_event_t	ev[BOOK_EVBUF];
 	uint64_t	commands;
 } book_iso_t;
@@ -362,6 +367,11 @@ confirm_cancel_all(const book_iso_t *bi, const struct venue_cmd *c,
     uint64_t seq)
 {
 	struct venue_report r;
+	/* The self-test loses the answer here, as a full mailbox does. */
+	if (xtc_inject_check("l2book.cancel_all.unanswered")) {
+		xtc_inject_trigger("l2book.cancel_all.unanswered");
+		return;
+	}
 	memset(&r, 0, sizeof r);
 	r.kind = VENUE_RP_CANCEL_ALL_DONE;
 	r.symbol = (uint16_t)bi->sym;
@@ -400,6 +410,16 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	    xtc_inject_check("l2book.cancel_all.lost")) {
 		confirm_cancel_all(bi, c, c->aux - 1);
 		xtc_inject_trigger("l2book.cancel_all.lost");
+		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
+	}
+	/* A copy of a cancel-all that is done: the session sent it again
+	 * while the book was behind.  It has sent no order since (fibers.c,
+	 * cancel_all), so there is nothing to cancel, and the walk over the
+	 * pool for each copy would put the book further behind. */
+	if (msg->tag == VT_CANCEL_ALL && c->account < VENUE_MAX_ACCTS &&
+	    bi->cancelled[c->account].seq == c->aux &&
+	    xtc_pid_eq(bi->cancelled[c->account].by, c->reply)) {
+		confirm_cancel_all(bi, c, c->aux);
 		return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 	}
 	t0 = venue_now_ns();
@@ -454,8 +474,13 @@ book_handler(void *self, xtc_tnt_message_t *msg)
 	bi->commands++;
 	dispatch_events(bi, &out, c, t1);
 	publish_top(bi);
-	if (msg->tag == VT_CANCEL_ALL)
+	if (msg->tag == VT_CANCEL_ALL) {
+		if (c->account < VENUE_MAX_ACCTS) {
+			bi->cancelled[c->account].by = c->reply;
+			bi->cancelled[c->account].seq = c->aux;
+		}
 		confirm_cancel_all(bi, c, c->aux);
+	}
 	return XTC_TNT_TRANSITION_WAIT_MESSAGE;
 }
 
