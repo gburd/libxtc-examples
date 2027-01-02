@@ -450,6 +450,24 @@ case_autorowid(sx_db *db)
 	    sx_vexec_int64(r, 0, 0) == 3);
 	if (r != NULL)
 		sx_vexec_free(r);
+	/* Its workers keep nothing of a row they are done with: 2 GiB of text
+	 * goes through this filter, and a statement may use 256 MiB. */
+	CK(sx_exec(db, "CREATE TABLE wide(k INTEGER PRIMARY KEY, v INT)",
+	    NULL) == SX_OK);
+	CK(sx_exec(db, "INSERT INTO wide VALUES(0, 1)", NULL) == SX_OK);
+	for (i = 1; i < 4096; i *= 2) {
+		char sql[80];
+		(void)snprintf(sql, sizeof sql,
+		    "INSERT INTO wide SELECT k + %d, v FROM wide", i);
+		CK(sx_exec(db, sql, NULL) == SX_OK);
+	}
+	r = NULL;
+	CK(sx_vexec_try(db, "SELECT k FROM wide WHERE k || "
+	    "replace(printf('%1000s', ''), ' ', printf('%500s', '')) "
+	    "LIKE '7 %'", 4, &r) == 1 && r != NULL && sx_vexec_int64(r, 0, 0) == 7);
+	if (r != NULL)
+		sx_vexec_free(r);
+	CK(sx_exec(db, "DROP TABLE wide", NULL) == SX_OK);
 	printf("  ok   read errors: an auto-rowid INSERT in a transaction with "
 	    "each of %d reads failing fails, no row overwritten; a parallel "
 	    "scan whose bound read fails fails\n", errs);
