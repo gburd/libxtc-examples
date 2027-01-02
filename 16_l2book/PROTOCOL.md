@@ -37,7 +37,9 @@ a client never names another account's order.
 
 Every event of a command is reported, however many orders it fills or
 cancels.  A client that falls 32,768 reports behind is disconnected,
-which cancels its orders, rather than left with a gap.  A book makes
+which cancels its orders, rather than left with a gap.  What the client's
+kernel has taken counts as read, and that can be much: a few megabytes on
+Linux, and no limit seen on FreeBSD for reports this small.  A book makes
 reports faster than a session writes them, so one command with many more
 than that for one client (an order that fills 100,000 others, a
 cancel-all of as many) can disconnect a client that reads, too.
