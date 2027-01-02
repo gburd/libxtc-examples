@@ -349,7 +349,8 @@ login_refused(uint32_t account)
 	return closed;
 }
 
-/* The self-test's loss of cancel-alls (venue.c): how many, so far. */
+/* The self-test's loss of cancel-alls, or of the answers to them
+ * (venue.c): how many, so far. */
 static int g_lost;
 
 static void
@@ -368,13 +369,25 @@ lose_cancel_alls(void)
 	return xtc_inject_attach("l2book.cancel_all.lost", count_lost, NULL);
 }
 
-/* Wait until every book has lost one; 0, or -1 when they do not. */
+/* The commands all books have done. */
+static uint64_t
+commands_done(void)
+{
+	uint64_t n = 0;
+	int i;
+	for (i = 0; i < venue_nsyms(); i++)
+		n += xtc_atomic_load_u64(&venue_sym_stats(i)->commands,
+		    xtc_mo_seq_cst);
+	return n;
+}
+
+/* Wait until n are lost; 0, or -1 when they are not. */
 static int
-all_lost(void)
+wait_lost(int n)
 {
 	int i;
 	for (i = 0; i < 3000; i++) {
-		if (xtc_atomic_load_i32(&g_lost, xtc_mo_seq_cst) >= venue_nsyms())
+		if (xtc_atomic_load_i32(&g_lost, xtc_mo_seq_cst) >= n)
 			return 0;
 		(void)usleep(1000);
 	}
@@ -608,7 +621,7 @@ self_test(void *arg)
 	long ms = 0;
 	pthread_t readers[4];
 	void *bad = NULL;
-	uint64_t shard_cmds[VENUE_MAX_SHARDS];
+	uint64_t shard_cmds[VENUE_MAX_SHARDS], done;
 	(void)arg;
 
 	wait_ready();
@@ -768,12 +781,26 @@ self_test(void *arg)
 	T(lose_cancel_alls() == XTC_OK);
 	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
 	T(order(a, 40001, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 6) == 0);
-	T(all_lost() == 0);
+	T(wait_lost(venue_nsyms()) == 0);
 	(void)xtc_inject_detach("l2book.cancel_all.lost");
 	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'D' &&
 	    g64(rec + 1) == 40000);
 	T(recv_rec(a, rec, sizeof rec, 3000) > 0 && rec[0] == 'A' &&
 	    g64(rec + 1) == 40001);
+	/* One that the books do, but whose answers are lost, is sent again
+	 * as well.  The books answer the copies and do it once only: each
+	 * time costs a walk over the orders. */
+	done = commands_done();
+	xtc_atomic_store_i32(&g_lost, 0, xtc_mo_seq_cst);
+	T(xtc_inject_attach("l2book.cancel_all.unanswered", count_lost,
+	    NULL) == XTC_OK);
+	T(send_rec(a, (const unsigned char *)"C", 1) == 0);
+	T(wait_lost(3 * venue_nsyms()) == 0);
+	(void)xtc_inject_detach("l2book.cancel_all.unanswered");
+	T(expect(a, 'D', 40001, rec) > 0);
+	T(commands_done() - done == (uint64_t)venue_nsyms());
+	T(order(a, 40004, 0, BOOK_BUY, BOOK_LIMIT, BOOK_GTC, 9100, 5) == 0);
+	T(expect(a, 'A', 40004, rec) > 0);
 	/* The one of a session that ends is too, and until the books have
 	 * done it no other session gets its number, or its order.  The
 	 * connection closes at once. */
@@ -784,7 +811,7 @@ self_test(void *arg)
 	T(shutdown(a, SHUT_WR) == 0 && closed_by_venue(a));
 	close(a);
 	a = -1;
-	T(all_lost() == 0);
+	T(wait_lost(venue_nsyms()) == 0);
 	T(login_refused(11));
 	(void)xtc_inject_detach("l2book.cancel_all.lost");
 	a = login_when_free(11, 40003);
